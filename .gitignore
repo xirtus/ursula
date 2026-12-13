@@ -1,0 +1,10 @@
+target/
+*.pt
+*.npz
+__pycache__/
+.DS_Store
+/tmp/
+studio/renders/
+studio/ab_clips/
+models/ursula_flow2_22.bin
+

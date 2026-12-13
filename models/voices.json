@@ -1,0 +1,492 @@
+{
+  "schema": "ursula.voices/1.0",
+  "model_file": "ursula_flow2_29.bin",
+  "vocoder_file": "ursula_vocos_48k.bin",
+  "n_singers": 29,
+  "sample_rate": 48000,
+  "hop_length": 240,
+  "voices": [
+    {
+      "id": 0,
+      "slug": "natalie_2",
+      "display_name": "Natalie 2",
+      "category": "synthv2",
+      "language": "en",
+      "midi_range": [
+        57,
+        74
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Crisp SynthV 2 pop soprano"
+    },
+    {
+      "id": 1,
+      "slug": "hayden_2",
+      "display_name": "Hayden 2",
+      "category": "synthv2",
+      "language": "en",
+      "midi_range": [
+        48,
+        66
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Warm SynthV 2 pop/rock tenor"
+    },
+    {
+      "id": 2,
+      "slug": "ritchy_2",
+      "display_name": "Ritchy 2",
+      "category": "synthv2",
+      "language": "en",
+      "midi_range": [
+        48,
+        65
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Smooth SynthV 2 R&B/rap baritenor"
+    },
+    {
+      "id": 3,
+      "slug": "sheena_2",
+      "display_name": "Sheena 2",
+      "category": "synthv2",
+      "language": "en",
+      "midi_range": [
+        56,
+        72
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Bright SynthV 2 modern mezzo"
+    },
+    {
+      "id": 4,
+      "slug": "mo_xu",
+      "display_name": "Mo Xu",
+      "category": "synthv2",
+      "language": "en",
+      "midi_range": [
+        52,
+        69
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Expressive SynthV 2 tenor"
+    },
+    {
+      "id": 5,
+      "slug": "kevin",
+      "display_name": "Kevin",
+      "category": "synthv2",
+      "language": "en",
+      "midi_range": [
+        47,
+        65
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Rich SynthV 2 pop tenor"
+    },
+    {
+      "id": 6,
+      "slug": "nyl_ii",
+      "display_name": "NYL II",
+      "category": "synthv2",
+      "language": "en",
+      "midi_range": [
+        55,
+        72
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Clear SynthV 2 indie mezzo"
+    },
+    {
+      "id": 7,
+      "slug": "solaria",
+      "display_name": "SOLARIA",
+      "category": "synthv2",
+      "language": "en",
+      "midi_range": [
+        57,
+        76
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Powerhouse SynthV 2 soprano"
+    },
+    {
+      "id": 8,
+      "slug": "nus48e_ADIZ",
+      "display_name": "NUS-48E ADIZ",
+      "category": "nus48e",
+      "language": "en",
+      "midi_range": [
+        55,
+        70
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human dry studio female vocalist (ADIZ)"
+    },
+    {
+      "id": 9,
+      "slug": "nus48e_JLEE",
+      "display_name": "NUS-48E JLEE",
+      "category": "nus48e",
+      "language": "en",
+      "midi_range": [
+        54,
+        69
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human dry studio female vocalist (JLEE)"
+    },
+    {
+      "id": 10,
+      "slug": "nus48e_JTAN",
+      "display_name": "NUS-48E JTAN",
+      "category": "nus48e",
+      "language": "en",
+      "midi_range": [
+        48,
+        64
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human dry studio male vocalist (JTAN)"
+    },
+    {
+      "id": 11,
+      "slug": "nus48e_KENN",
+      "display_name": "NUS-48E KENN",
+      "category": "nus48e",
+      "language": "en",
+      "midi_range": [
+        47,
+        63
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human dry studio male vocalist (KENN)"
+    },
+    {
+      "id": 12,
+      "slug": "nus48e_MCUR",
+      "display_name": "NUS-48E MCUR",
+      "category": "nus48e",
+      "language": "en",
+      "midi_range": [
+        55,
+        70
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human dry studio female vocalist (MCUR)"
+    },
+    {
+      "id": 13,
+      "slug": "nus48e_MPOL",
+      "display_name": "NUS-48E MPOL",
+      "category": "nus48e",
+      "language": "en",
+      "midi_range": [
+        55,
+        70
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human dry studio female vocalist (MPOL)"
+    },
+    {
+      "id": 14,
+      "slug": "nus48e_MPUR",
+      "display_name": "NUS-48E MPUR",
+      "category": "nus48e",
+      "language": "en",
+      "midi_range": [
+        48,
+        64
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human dry studio male vocalist (MPUR)"
+    },
+    {
+      "id": 15,
+      "slug": "nus48e_NJAT",
+      "display_name": "NUS-48E NJAT",
+      "category": "nus48e",
+      "language": "en",
+      "midi_range": [
+        54,
+        69
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human dry studio female vocalist (NJAT)"
+    },
+    {
+      "id": 16,
+      "slug": "nus48e_PMAR",
+      "display_name": "NUS-48E PMAR",
+      "category": "nus48e",
+      "language": "en",
+      "midi_range": [
+        48,
+        64
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human dry studio male vocalist (PMAR)"
+    },
+    {
+      "id": 17,
+      "slug": "nus48e_SAMF",
+      "display_name": "NUS-48E SAMF",
+      "category": "nus48e",
+      "language": "en",
+      "midi_range": [
+        47,
+        63
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human dry studio male vocalist (SAMF)"
+    },
+    {
+      "id": 18,
+      "slug": "nus48e_VKOW",
+      "display_name": "NUS-48E VKOW",
+      "category": "nus48e",
+      "language": "en",
+      "midi_range": [
+        55,
+        70
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human dry studio female vocalist (VKOW)"
+    },
+    {
+      "id": 19,
+      "slug": "nus48e_ZHIY",
+      "display_name": "NUS-48E ZHIY",
+      "category": "nus48e",
+      "language": "en",
+      "midi_range": [
+        54,
+        69
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human dry studio female vocalist (ZHIY)"
+    },
+    {
+      "id": 20,
+      "slug": "gtsinger_EN-Alto-1",
+      "display_name": "GTSinger EN-Alto-1",
+      "category": "gtsinger",
+      "language": "en",
+      "midi_range": [
+        56,
+        72
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human multi-technique studio alto (7 techniques)"
+    },
+    {
+      "id": 21,
+      "slug": "gtsinger_EN-Tenor-1",
+      "display_name": "GTSinger EN-Tenor-1",
+      "category": "gtsinger",
+      "language": "en",
+      "midi_range": [
+        48,
+        67
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Real human multi-technique studio tenor (7 techniques)"
+    },
+    {
+      "id": 22,
+      "slug": "suno_anyone",
+      "display_name": "Suno Anyone",
+      "category": "suno",
+      "language": "en",
+      "midi_range": [
+        46,
+        57
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Deep warm English baritone character voice",
+      "corpus_phrases": 13,
+      "corpus_seconds": 121.3,
+      "val_metrics": {
+        "singer_id": 22,
+        "uid": "suno_anyone_010",
+        "frames": 2005,
+        "base_mel_l1": 1.2466,
+        "base_mel_l1_active": 1.2891,
+        "mel_l1_e2e": 1.3322,
+        "hf_mel_l1": 1.2603,
+        "f0_cents_mae": 66.36,
+        "uv_acc_pct": 77.16,
+        "energy_db_mae": 9.66,
+        "dur_log_mae": 0.0655
+      }
+    },
+    {
+      "id": 23,
+      "slug": "suno_silence",
+      "display_name": "Suno Silence",
+      "category": "suno",
+      "language": "en",
+      "midi_range": [
+        60,
+        71
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Crisp English pop female with hyper-clear SH/S/CH sibilance",
+      "corpus_phrases": 9,
+      "corpus_seconds": 76.7,
+      "val_metrics": {
+        "singer_id": 23,
+        "uid": "suno_silence_008",
+        "frames": 1841,
+        "base_mel_l1": 1.1199,
+        "base_mel_l1_active": 0.8809,
+        "mel_l1_e2e": 1.2486,
+        "hf_mel_l1": 1.0198,
+        "f0_cents_mae": 146.99,
+        "uv_acc_pct": 79.2,
+        "energy_db_mae": 4.32,
+        "dur_log_mae": 0.0318
+      }
+    },
+    {
+      "id": 24,
+      "slug": "suno_want",
+      "display_name": "Suno Want",
+      "category": "suno",
+      "language": "en",
+      "midi_range": [
+        50,
+        66
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Expressive dynamic English indie vocal",
+      "corpus_phrases": 35,
+      "corpus_seconds": 290.8,
+      "val_metrics": {
+        "singer_id": 24,
+        "uid": "suno_want_033",
+        "frames": 1766,
+        "base_mel_l1": 0.9461,
+        "base_mel_l1_active": 0.9523,
+        "mel_l1_e2e": 1.0391,
+        "hf_mel_l1": 1.1409,
+        "f0_cents_mae": 50.51,
+        "uv_acc_pct": 67.27,
+        "energy_db_mae": 4.94,
+        "dur_log_mae": 0.0597
+      }
+    },
+    {
+      "id": 25,
+      "slug": "suno_hereboy",
+      "display_name": "Suno Here Boy",
+      "category": "suno",
+      "language": "en",
+      "midi_range": [
+        59,
+        70
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Intimate clean English alto/mezzo character",
+      "corpus_phrases": 22,
+      "corpus_seconds": 190.7,
+      "val_metrics": {
+        "singer_id": 25,
+        "uid": "suno_hereboy_009",
+        "frames": 1656,
+        "base_mel_l1": 0.9566,
+        "base_mel_l1_active": 0.8086,
+        "mel_l1_e2e": 1.0874,
+        "hf_mel_l1": 1.0061,
+        "f0_cents_mae": 78.12,
+        "uv_acc_pct": 81.4,
+        "energy_db_mae": 3.53,
+        "dur_log_mae": 0.0862
+      }
+    },
+    {
+      "id": 26,
+      "slug": "suno_mystic",
+      "display_name": "Suno Mystic",
+      "category": "suno",
+      "language": "en",
+      "midi_range": [
+        53,
+        63
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Resonant theatrical English low-mid character",
+      "corpus_phrases": 35,
+      "corpus_seconds": 303.1,
+      "val_metrics": {
+        "singer_id": 26,
+        "uid": "suno_mystic_023",
+        "frames": 1766,
+        "base_mel_l1": 0.9055,
+        "base_mel_l1_active": 0.8556,
+        "mel_l1_e2e": 1.0642,
+        "hf_mel_l1": 1.0788,
+        "f0_cents_mae": 33.54,
+        "uv_acc_pct": 83.98,
+        "energy_db_mae": 4.19,
+        "dur_log_mae": 0.0431
+      }
+    },
+    {
+      "id": 27,
+      "slug": "suno_weekend",
+      "display_name": "Suno Weekend (SV)",
+      "category": "suno",
+      "language": "sv",
+      "midi_range": [
+        59,
+        68
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Crisp Swedish modern pop character voice",
+      "corpus_phrases": 17,
+      "corpus_seconds": 119.8,
+      "val_metrics": {
+        "singer_id": 27,
+        "uid": "suno_weekend_014",
+        "frames": 1191,
+        "base_mel_l1": 1.7764,
+        "base_mel_l1_active": 1.778,
+        "mel_l1_e2e": 1.879,
+        "hf_mel_l1": 2.7335,
+        "f0_cents_mae": 42.75,
+        "uv_acc_pct": 64.65,
+        "energy_db_mae": 7.51,
+        "dur_log_mae": 0.0518
+      }
+    },
+    {
+      "id": 28,
+      "slug": "suno_snalla",
+      "display_name": "Suno Snalla (SV)",
+      "category": "suno",
+      "language": "sv",
+      "midi_range": [
+        61,
+        72
+      ],
+      "recommended_clean_studio": 1.0,
+      "description": "Airy expressive Swedish soprano/mezzo character voice",
+      "corpus_phrases": 18,
+      "corpus_seconds": 143.5,
+      "val_metrics": {
+        "singer_id": 28,
+        "uid": "suno_snalla_008",
+        "frames": 1736,
+        "base_mel_l1": 0.7574,
+        "base_mel_l1_active": 0.7562,
+        "mel_l1_e2e": 0.8798,
+        "hf_mel_l1": 1.0244,
+        "f0_cents_mae": 42.59,
+        "uv_acc_pct": 90.61,
+        "energy_db_mae": 2.22,
+        "dur_log_mae": 0.0351
+      }
+    }
+  ]
+}
