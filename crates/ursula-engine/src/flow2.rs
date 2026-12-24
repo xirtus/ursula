@@ -33,7 +33,7 @@ use crate::flow::{
     TIME_EMB_DIM,
 };
 use crate::g2p::{is_pause_id, is_vowel_id, phoneme_to_id, PH_BR, PH_SIL};
-use crate::nn::{silu_inplace, Conv1d, DilatedResBlock, LayerNorm, Rng};
+use crate::nn::{linear_frame_major_f32, silu_inplace, Conv1d, DilatedResBlock, LayerNorm, Rng};
 use crate::vocos::{gelu_tanh, DepthwiseConv1d, Linear};
 
 pub const VOXFLOW2_MAGIC: &[u8; 8] = b"VOXFLOW2";
@@ -163,7 +163,7 @@ pub struct Flow2Params {
     pub clean_studio: f32,
     /// Number of RK2 Midpoint shallow-flow refinement steps (`0` = deterministic `base_mel` only).
     pub refine_steps: usize,
-    /// Initial Gaussian noise scale for the shallow flow refiner (default `0.20`).
+    /// Initial Gaussian noise scale for the shallow flow refiner (default `0.08`).
     pub refine_sigma: f32,
     /// Whether to apply the Duration Net scaling in `infer_score` (default `true`; set `false` for exact-duration notes).
     pub use_duration_net: bool,
@@ -273,8 +273,15 @@ impl ConformerBlock {
         // 1. Pre-LN RoPE Multi-Head Self-Attention + Residual
         // --------------------------------------------------------------------
         layer_norm_frame_major_into(&self.attn_norm, h, t_frames, &mut scratch.norm_buf);
-        self.qkv_proj
-            .forward_frame_major(&scratch.norm_buf, t_frames, &mut scratch.qkv);
+        linear_frame_major_f32(
+            &self.qkv_proj.weight,
+            &self.qkv_proj.bias,
+            &scratch.norm_buf,
+            t_frames,
+            self.qkv_proj.in_features,
+            self.qkv_proj.out_features,
+            &mut scratch.qkv,
+        );
 
         // Unpack [T, 3*d_model] into head-major Q, K, V [n_heads, T, head_dim] and apply RoPE to Q & K.
         let stride_qkv = 3 * d_model;
@@ -360,8 +367,15 @@ impl ConformerBlock {
             }
         }
 
-        self.out_proj
-            .forward_frame_major(&scratch.ctx, t_frames, &mut scratch.proj_out);
+        linear_frame_major_f32(
+            &self.out_proj.weight,
+            &self.out_proj.bias,
+            &scratch.ctx,
+            t_frames,
+            self.out_proj.in_features,
+            self.out_proj.out_features,
+            &mut scratch.proj_out,
+        );
         for i in 0..h.len() {
             h[i] += scratch.proj_out[i];
         }
@@ -370,8 +384,15 @@ impl ConformerBlock {
         // 2. Pre-LN GLU Depthwise Convolution + Residual
         // --------------------------------------------------------------------
         layer_norm_frame_major_into(&self.conv_norm, h, t_frames, &mut scratch.norm_buf);
-        self.conv_pw1
-            .forward_frame_major(&scratch.norm_buf, t_frames, &mut scratch.pw1_out);
+        linear_frame_major_f32(
+            &self.conv_pw1.weight,
+            &self.conv_pw1.bias,
+            &scratch.norm_buf,
+            t_frames,
+            self.conv_pw1.in_features,
+            self.conv_pw1.out_features,
+            &mut scratch.pw1_out,
+        );
 
         // GLU: a = pw1[..d_model], b = pw1[d_model..2*d_model], u = a * sigmoid(b)
         for t in 0..t_frames {
@@ -386,8 +407,15 @@ impl ConformerBlock {
             .forward_frame_major(&scratch.glu_out, t_frames, &mut scratch.dw_out);
         layer_norm_frame_major_inplace(&self.conv_ln, &mut scratch.dw_out, t_frames);
         silu_inplace(&mut scratch.dw_out);
-        self.conv_pw2
-            .forward_frame_major(&scratch.dw_out, t_frames, &mut scratch.proj_out);
+        linear_frame_major_f32(
+            &self.conv_pw2.weight,
+            &self.conv_pw2.bias,
+            &scratch.dw_out,
+            t_frames,
+            self.conv_pw2.in_features,
+            self.conv_pw2.out_features,
+            &mut scratch.proj_out,
+        );
         for i in 0..h.len() {
             h[i] += scratch.proj_out[i];
         }
@@ -396,13 +424,27 @@ impl ConformerBlock {
         // 3. Pre-LN GELU-tanh FFN + Residual
         // --------------------------------------------------------------------
         layer_norm_frame_major_into(&self.ffn_norm, h, t_frames, &mut scratch.norm_buf);
-        self.ffn_w1
-            .forward_frame_major(&scratch.norm_buf, t_frames, &mut scratch.ffn_hidden);
+        linear_frame_major_f32(
+            &self.ffn_w1.weight,
+            &self.ffn_w1.bias,
+            &scratch.norm_buf,
+            t_frames,
+            self.ffn_w1.in_features,
+            self.ffn_w1.out_features,
+            &mut scratch.ffn_hidden,
+        );
         for v in scratch.ffn_hidden[..t_frames * ff_dim].iter_mut() {
             *v = gelu_tanh(*v);
         }
-        self.ffn_w2
-            .forward_frame_major(&scratch.ffn_hidden, t_frames, &mut scratch.proj_out);
+        linear_frame_major_f32(
+            &self.ffn_w2.weight,
+            &self.ffn_w2.bias,
+            &scratch.ffn_hidden,
+            t_frames,
+            self.ffn_w2.in_features,
+            self.ffn_w2.out_features,
+            &mut scratch.proj_out,
+        );
         for i in 0..h.len() {
             h[i] += scratch.proj_out[i];
         }
@@ -533,8 +575,26 @@ impl VoxFlow2Model {
         let in_proj = Linear::read(data, &mut cur, cond_in_dim, header.d_model)?;
         let in_norm = LayerNorm::read(data, &mut cur, header.d_model, FLOW2_LN_EPS)?;
 
-        // Conformer Backbone
-        let mut layers = Vec::with_capacity(header.n_layers);
+        // Conformer Backbone (bound untrusted header count before preallocation)
+        const MAX_FLOW2_LAYERS: usize = 128;
+        if header.n_layers > MAX_FLOW2_LAYERS {
+            return Err(format!(
+                "VOXFLOW2 n_layers {} exceeds safety cap {}",
+                header.n_layers, MAX_FLOW2_LAYERS
+            ));
+        }
+        let min_layer_bytes = header.d_model.saturating_mul(2);
+        let rem_bytes = data.len().saturating_sub(cur);
+        if min_layer_bytes > 0 && header.n_layers > rem_bytes / min_layer_bytes {
+            return Err(format!(
+                "VOXFLOW2 n_layers {} exceeds remaining {} bytes",
+                header.n_layers, rem_bytes
+            ));
+        }
+        let mut layers = Vec::new();
+        layers
+            .try_reserve_exact(header.n_layers)
+            .map_err(|_| format!("VOXFLOW2 failed to allocate {} layers", header.n_layers))?;
         for _ in 0..header.n_layers {
             layers.push(ConformerBlock::read(
                 data,
@@ -770,7 +830,15 @@ impl VoxFlow2Model {
 
         // 1. Conformer Input projection + LayerNorm: [T, cond_in_dim] -> [T, d_model]
         let mut h = vec![0.0f32; n_frames * d_model];
-        self.in_proj.forward_frame_major(frame_feats, n_frames, &mut h);
+        linear_frame_major_f32(
+            &self.in_proj.weight,
+            &self.in_proj.bias,
+            frame_feats,
+            n_frames,
+            self.in_proj.in_features,
+            self.in_proj.out_features,
+            &mut h,
+        );
         layer_norm_frame_major_inplace(&self.in_norm, &mut h, n_frames);
 
         // 2. Precompute RoPE sin/cos tables (theta = 10000.0) and run n_layers ConformerBlocks
@@ -792,8 +860,15 @@ impl VoxFlow2Model {
         let enc_h = h; // [T, d_model]
 
         let mut pros_tm = vec![0.0f32; n_frames * PROS_DIM];
-        self.pros_head
-            .forward_frame_major(&enc_h, n_frames, &mut pros_tm);
+        linear_frame_major_f32(
+            &self.pros_head.weight,
+            &self.pros_head.bias,
+            &enc_h,
+            n_frames,
+            self.pros_head.in_features,
+            self.pros_head.out_features,
+            &mut pros_tm,
+        );
 
         // Concatenate [enc_h, pros_tm] per frame -> [T, d_model + 3]
         let base_in_dim = d_model + PROS_DIM;
@@ -804,72 +879,97 @@ impl VoxFlow2Model {
             dst[d_model..base_in_dim].copy_from_slice(&pros_tm[t * PROS_DIM..(t + 1) * PROS_DIM]);
         }
         let mut base_mel_tm = vec![0.0f32; n_frames * n_mels];
-        self.base_mel_head
-            .forward_frame_major(&base_in, n_frames, &mut base_mel_tm);
+        linear_frame_major_f32(
+            &self.base_mel_head.weight,
+            &self.base_mel_head.bias,
+            &base_in,
+            n_frames,
+            self.base_mel_head.in_features,
+            self.base_mel_head.out_features,
+            &mut base_mel_tm,
+        );
 
-        // Transpose prosody [3, T] and base_mel_norm [n_mels, T] to channel-major
+        // Transpose prosody [3, T] for FlowOutput and prosody_to_f0
         let prosody = transpose_frame_to_channel(&pros_tm, n_frames, PROS_DIM);
-        let base_mel_norm = transpose_frame_to_channel(&base_mel_tm, n_frames, n_mels);
 
-        // 4. Midpoint (RK2) Shallow Flow Refiner
-        let r = if refine_steps == 0 {
-            vec![0.0f32; n_mels * n_frames]
+        // 4. Midpoint (RK2) Shallow Flow Refiner (zero-alloc frame-major [T, C] scratch arena
+        //    + fused k=5 register-accumulated NEON Conv1d + contiguous LayerNorm).
+        let mut mel = vec![0.0f32; n_mels * n_frames];
+        if refine_steps == 0 {
+            for m in 0..n_mels {
+                let std = self.mel_std[m].max(1e-5);
+                let mean = self.mel_mean[m];
+                let base = m * n_frames;
+                for t in 0..n_frames {
+                    mel[base + t] = base_mel_tm[t * n_mels + m] * std + mean;
+                }
+            }
         } else {
-            let mut r = if let Some(x0) = x0_override {
-                x0.to_vec()
+            // Preserve exact channel-major RNG draw order for deterministic parity with prior runs.
+            let mut r_fm = if let Some(x0) = x0_override {
+                transpose_channel_to_frame(x0, n_mels, n_frames)
             } else {
                 let mut rng = Rng::new(seed ^ 0xA5A5_5A5A_1357_9BDF);
                 let mut buf = vec![0.0f32; n_mels * n_frames];
                 for v in buf.iter_mut() {
                     *v = rng.randn() * refine_sigma;
                 }
-                buf
+                transpose_channel_to_frame(&buf, n_mels, n_frames)
             };
 
-            let enc_h_ch = transpose_frame_to_channel(&enc_h, n_frames, d_model);
             let ref_in_dim = self.header.ref_in_dim();
-            let mut ref_inp = vec![0.0f32; ref_in_dim * n_frames];
+            let ref_ch = self.header.ref_ch;
+            let mut arena = RefinerArena::new(
+                n_frames,
+                ref_in_dim,
+                ref_ch,
+                n_mels,
+                &self.ref_blocks,
+            );
 
-            // Static concat: [r_t (n_mels), t_emb (16), base_mel_norm (n_mels), enc_h_ch (d_model), prosody (3)]
-            let t_off = n_mels * n_frames;
-            let base_off = (n_mels + TIME_EMB_DIM) * n_frames;
-            let enc_off = (n_mels + TIME_EMB_DIM + n_mels) * n_frames;
-            let pros_off = (n_mels + TIME_EMB_DIM + n_mels + d_model) * n_frames;
-
-            ref_inp[base_off..base_off + n_mels * n_frames].copy_from_slice(&base_mel_norm);
-            ref_inp[enc_off..enc_off + d_model * n_frames].copy_from_slice(&enc_h_ch);
-            ref_inp[pros_off..pros_off + PROS_DIM * n_frames].copy_from_slice(&prosody);
+            // Populate static frame-major conditioning slice:
+            // [r_t (n_mels), t_emb (16), base_mel_norm (n_mels), enc_h (d_model), prosody (3)]
+            let t_emb_off = n_mels;
+            let base_off = n_mels + TIME_EMB_DIM;
+            let enc_off = base_off + n_mels;
+            let pros_off = enc_off + d_model;
+            for t in 0..n_frames {
+                let row = &mut arena.ref_inp_fm[t * ref_in_dim..(t + 1) * ref_in_dim];
+                row[base_off..base_off + n_mels]
+                    .copy_from_slice(&base_mel_tm[t * n_mels..(t + 1) * n_mels]);
+                row[enc_off..enc_off + d_model].copy_from_slice(&enc_h[t * d_model..(t + 1) * d_model]);
+                row[pros_off..pros_off + PROS_DIM]
+                    .copy_from_slice(&pros_tm[t * PROS_DIM..(t + 1) * PROS_DIM]);
+            }
 
             let dt = 1.0f32 / (refine_steps as f32);
-            let mut r_mid = vec![0.0f32; n_mels * n_frames];
+            let half_dt = 0.5 * dt;
 
             for step in 0..refine_steps {
                 let t0 = (step as f32) * dt;
-                let t_mid = t0 + 0.5 * dt;
+                let t_mid = t0 + half_dt;
 
-                let v1 = self.eval_refiner(&mut ref_inp, &r, t0, t_off, n_frames);
-                let half_dt = 0.5 * dt;
-                for i in 0..r.len() {
-                    r_mid[i] = r[i] + half_dt * v1[i];
+                self.eval_refiner_fm(&mut arena, &r_fm, t0, t_emb_off, n_frames, n_mels);
+                for i in 0..r_fm.len() {
+                    arena.r_mid_fm[i] = r_fm[i] + half_dt * arena.vel_fm[i];
                 }
 
-                let v2 = self.eval_refiner(&mut ref_inp, &r_mid, t_mid, t_off, n_frames);
-                for i in 0..r.len() {
-                    r[i] += dt * v2[i];
+                // Copy r_mid_fm out of arena? No, swap via separate ref: split borrow via dedicated fields.
+                self.eval_refiner_fm_mid(&mut arena, t_mid, t_emb_off, n_frames, n_mels);
+                for i in 0..r_fm.len() {
+                    r_fm[i] += dt * arena.vel_fm[i];
                 }
             }
-            r
-        };
 
-        // 5. Denormalize: mel[m, t] = (base_mel_norm[m, t] + r[m, t]) * mel_std[m].max(1e-5) + mel_mean[m]
-        let mut mel = vec![0.0f32; n_mels * n_frames];
-        for m in 0..n_mels {
-            let std = self.mel_std[m].max(1e-5);
-            let mean = self.mel_mean[m];
-            let base = m * n_frames;
-            for t in 0..n_frames {
-                let idx = base + t;
-                mel[idx] = (base_mel_norm[idx] + r[idx]) * std + mean;
+            // 5. Denormalize directly from frame-major (base_mel_tm + r_fm) into channel-major mel.
+            for m in 0..n_mels {
+                let std = self.mel_std[m].max(1e-5);
+                let mean = self.mel_mean[m];
+                let base = m * n_frames;
+                for t in 0..n_frames {
+                    let fm_idx = t * n_mels + m;
+                    mel[base + t] = (base_mel_tm[fm_idx] + r_fm[fm_idx]) * std + mean;
+                }
             }
         }
 
@@ -887,26 +987,91 @@ impl VoxFlow2Model {
     }
 
     #[inline]
-    fn eval_refiner(
+    fn eval_refiner_fm(
         &self,
-        ref_inp: &mut [f32],
-        r_cur: &[f32],
+        arena: &mut RefinerArena,
+        r_cur_fm: &[f32],
         t_val: f32,
-        t_off: usize,
+        t_emb_off: usize,
         n_frames: usize,
-    ) -> Vec<f32> {
-        ref_inp[0..r_cur.len()].copy_from_slice(r_cur);
+        n_mels: usize,
+    ) {
+        let ref_in_dim = self.header.ref_in_dim();
         let t_emb = sinusoidal_time_embedding(t_val);
-        for (k, &tv) in t_emb.iter().enumerate() {
-            ref_inp[t_off + k * n_frames..t_off + (k + 1) * n_frames].fill(tv);
+        for t in 0..n_frames {
+            let row = &mut arena.ref_inp_fm[t * ref_in_dim..(t + 1) * ref_in_dim];
+            row[0..n_mels].copy_from_slice(&r_cur_fm[t * n_mels..(t + 1) * n_mels]);
+            row[t_emb_off..t_emb_off + TIME_EMB_DIM].copy_from_slice(&t_emb);
         }
-        let (mut h, _) = self.ref_in.forward(ref_inp, n_frames);
-        silu_inplace(&mut h);
-        for blk in &self.ref_blocks {
-            h = blk.forward(&h, n_frames);
+        self.run_refiner_body_fm(arena, n_frames);
+    }
+
+    #[inline]
+    fn eval_refiner_fm_mid(
+        &self,
+        arena: &mut RefinerArena,
+        t_val: f32,
+        t_emb_off: usize,
+        n_frames: usize,
+        n_mels: usize,
+    ) {
+        let ref_in_dim = self.header.ref_in_dim();
+        let t_emb = sinusoidal_time_embedding(t_val);
+        for t in 0..n_frames {
+            let row = &mut arena.ref_inp_fm[t * ref_in_dim..(t + 1) * ref_in_dim];
+            row[0..n_mels].copy_from_slice(&arena.r_mid_fm[t * n_mels..(t + 1) * n_mels]);
+            row[t_emb_off..t_emb_off + TIME_EMB_DIM].copy_from_slice(&t_emb);
         }
-        let (vel, _) = self.ref_out.forward(&h, n_frames);
-        vel
+        self.run_refiner_body_fm(arena, n_frames);
+    }
+
+    #[inline]
+    fn run_refiner_body_fm(&self, arena: &mut RefinerArena, n_frames: usize) {
+        // Pointwise ref_in (k=1, stride=1, pad=0): [T, ref_in_dim] -> [T, ref_ch]
+        linear_frame_major_f32(
+            &self.ref_in.weight,
+            &self.ref_in.bias,
+            &arena.ref_inp_fm,
+            n_frames,
+            self.ref_in.c_in,
+            self.ref_in.c_out,
+            &mut arena.h_a,
+        );
+        silu_inplace(&mut arena.h_a);
+
+        // Ping-pong across all dilated residual blocks with zero heap allocations.
+        let mut a_is_src = true;
+        for (idx, blk) in self.ref_blocks.iter().enumerate() {
+            let (src, dst) = if a_is_src {
+                (&arena.h_a, &mut arena.h_b)
+            } else {
+                (&arena.h_b, &mut arena.h_a)
+            };
+            if let Some((start, len)) = arena.packed_offsets.get(idx).copied().flatten() {
+                dilated_resblock_fm_fused(
+                    &arena.packed_weights[start..start + len],
+                    blk,
+                    src,
+                    n_frames,
+                    dst,
+                );
+            } else {
+                dilated_resblock_fm_generic(blk, src, n_frames, dst);
+            }
+            a_is_src = !a_is_src;
+        }
+
+        let final_h = if a_is_src { &arena.h_a } else { &arena.h_b };
+        // Pointwise ref_out (k=1, stride=1, pad=0): [T, ref_ch] -> [T, n_mels]
+        linear_frame_major_f32(
+            &self.ref_out.weight,
+            &self.ref_out.bias,
+            final_h,
+            n_frames,
+            self.ref_out.c_in,
+            self.ref_out.c_out,
+            &mut arena.vel_fm,
+        );
     }
 
     /// Full end-to-end `VOXFLOW2` inference from a phoneme score:
@@ -1332,6 +1497,392 @@ fn append_syllable_phonemes(
 }
 
 // ============================================================================
+// M5: Zero-Alloc Frame-Major RK2 Refiner Arena & Fused Register-Accumulated Conv1d
+// ============================================================================
+
+struct RefinerArena {
+    ref_inp_fm: Vec<f32>,
+    r_mid_fm: Vec<f32>,
+    vel_fm: Vec<f32>,
+    h_a: Vec<f32>,
+    h_b: Vec<f32>,
+    packed_weights: Vec<f32>,
+    packed_offsets: Vec<Option<(usize, usize)>>,
+}
+
+impl RefinerArena {
+    fn new(
+        n_frames: usize,
+        ref_in_dim: usize,
+        ref_ch: usize,
+        n_mels: usize,
+        ref_blocks: &[DilatedResBlock],
+    ) -> Self {
+        let mut total_packed = 0usize;
+        let mut packed_offsets = Vec::with_capacity(ref_blocks.len());
+        for blk in ref_blocks {
+            let conv = &blk.conv;
+            if conv.c_in == ref_ch
+                && conv.c_out == ref_ch
+                && conv.stride == 1
+                && ref_ch % 8 == 0
+                && ref_ch > 0
+                && conv.kernel_size > 0
+            {
+                let len = conv.c_out * conv.c_in * conv.kernel_size;
+                packed_offsets.push(Some((total_packed, len)));
+                total_packed += len;
+            } else {
+                packed_offsets.push(None);
+            }
+        }
+
+        let mut packed_weights = vec![0.0f32; total_packed];
+        for (blk, slot) in ref_blocks.iter().zip(packed_offsets.iter()) {
+            if let Some((start, len)) = *slot {
+                pack_conv1d_mb8(&blk.conv, &mut packed_weights[start..start + len]);
+            }
+        }
+
+        Self {
+            ref_inp_fm: vec![0.0f32; n_frames * ref_in_dim],
+            r_mid_fm: vec![0.0f32; n_frames * n_mels],
+            vel_fm: vec![0.0f32; n_frames * n_mels],
+            h_a: vec![0.0f32; n_frames * ref_ch],
+            h_b: vec![0.0f32; n_frames * ref_ch],
+            packed_weights,
+            packed_offsets,
+        }
+    }
+}
+
+/// Pack `[c_out, c_in, k]` Conv1d weights into `[c_out/8, k, c_in, 8]` for sequential
+/// register-accumulated NEON streaming across all kernel taps.
+fn pack_conv1d_mb8(conv: &Conv1d, dst: &mut [f32]) {
+    let c_out = conv.c_out;
+    let c_in = conv.c_in;
+    let k = conv.kernel_size;
+    assert_eq!(c_out % 8, 0);
+    assert_eq!(conv.weight.len(), c_out * c_in * k);
+    assert_eq!(dst.len(), c_out * c_in * k);
+    let m_blocks = c_out / 8;
+    for mb in 0..m_blocks {
+        for ki in 0..k {
+            for ic in 0..c_in {
+                let d_base = ((mb * k + ki) * c_in + ic) * 8;
+                for lane in 0..8 {
+                    let oc = mb * 8 + lane;
+                    dst[d_base + lane] = conv.weight[(oc * c_in + ic) * k + ki];
+                }
+            }
+        }
+    }
+}
+
+/// Fused frame-major `DilatedResBlock`: `out = x + SiLU(LayerNorm(Conv1d(x)))`.
+/// Keeps all output accumulators in registers across all `k` taps (`k=5` zero intermediate writes).
+#[cfg(target_arch = "aarch64")]
+fn dilated_resblock_fm_fused(
+    w_packed: &[f32],
+    blk: &DilatedResBlock,
+    x: &[f32],
+    t_len: usize,
+    out: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    let conv = &blk.conv;
+    let ln = &blk.norm;
+    let c = conv.c_in;
+    let k = conv.kernel_size;
+    assert_eq!(conv.c_out, c);
+    assert_eq!(conv.stride, 1);
+    assert_eq!(c % 8, 0);
+    assert_eq!(ln.channels, c);
+    assert_eq!(ln.weight.len(), c);
+    assert_eq!(ln.bias.len(), c);
+    assert_eq!(conv.bias.len(), c);
+    let expected_w = c
+        .checked_mul(c)
+        .and_then(|v| v.checked_mul(k))
+        .expect("conv weight overflow");
+    assert_eq!(w_packed.len(), expected_w);
+    let expected_x = t_len.checked_mul(c).expect("tensor size overflow");
+    assert_eq!(x.len(), expected_x);
+    assert_eq!(out.len(), expected_x);
+    if t_len == 0 || c == 0 {
+        return;
+    }
+
+    let pad = conv.padding as isize;
+    let dil = conv.dilation as isize;
+    let t_i = t_len as isize;
+    let m_blocks = c / 8;
+
+    // SAFETY: All dimensions and slice lengths were checked above with overflow guards;
+    // `x` and `out` are non-overlapping via Rust borrow rules; target is `aarch64` with
+    // mandatory NEON; `c % 8 == 0` guarantees `c` is a multiple of 4 for `ic += 4` stepping;
+    // every pointer load/store stays strictly within `0..t_len` and `0..c`.
+    // Loop order `t` outer (4 frames) keeps each 3 KiB output tile hot in L1D so
+    // LayerNorm + SiLU + Residual execute immediately on resident data with sequential writes.
+    let inv_c = 1.0f32 / (c as f32);
+    unsafe {
+        let wp_base = w_packed.as_ptr();
+        let xp = x.as_ptr();
+        let op = out.as_mut_ptr();
+        let bp = conv.bias.as_ptr();
+
+        let mut t = 0usize;
+        while t + 4 <= t_len {
+            for mb in 0..m_blocks {
+                let oc = mb * 8;
+                let bv0 = vld1q_f32(bp.add(oc));
+                let bv1 = vld1q_f32(bp.add(oc + 4));
+                let w_mb = wp_base.add(mb * k * c * 8);
+
+                let mut c00 = bv0;
+                let mut c01 = bv1;
+                let mut c10 = bv0;
+                let mut c11 = bv1;
+                let mut c20 = bv0;
+                let mut c21 = bv1;
+                let mut c30 = bv0;
+                let mut c31 = bv1;
+
+                let mut ki = 0usize;
+                while ki < k {
+                    let off = (ki as isize) * dil - pad;
+                    let w_ki = w_mb.add(ki * c * 8);
+                    let st0 = t as isize + off;
+                    let st3 = st0 + 3;
+                    if st0 >= 0 && st3 < t_i {
+                        let s0 = st0 as usize;
+                        let x0 = xp.add(s0 * c);
+                        let x1 = xp.add((s0 + 1) * c);
+                        let x2 = xp.add((s0 + 2) * c);
+                        let x3 = xp.add((s0 + 3) * c);
+                        let mut ic = 0usize;
+                        while ic < c {
+                            let xv0 = vld1q_f32(x0.add(ic));
+                            let xv1 = vld1q_f32(x1.add(ic));
+                            let xv2 = vld1q_f32(x2.add(ic));
+                            let xv3 = vld1q_f32(x3.add(ic));
+                            macro_rules! kstep {
+                                ($o:expr, $l:expr) => {{
+                                    let wp = w_ki.add((ic + $o) * 8);
+                                    let w0 = vld1q_f32(wp);
+                                    let w1 = vld1q_f32(wp.add(4));
+                                    c00 = vfmaq_laneq_f32(c00, w0, xv0, $l);
+                                    c01 = vfmaq_laneq_f32(c01, w1, xv0, $l);
+                                    c10 = vfmaq_laneq_f32(c10, w0, xv1, $l);
+                                    c11 = vfmaq_laneq_f32(c11, w1, xv1, $l);
+                                    c20 = vfmaq_laneq_f32(c20, w0, xv2, $l);
+                                    c21 = vfmaq_laneq_f32(c21, w1, xv2, $l);
+                                    c30 = vfmaq_laneq_f32(c30, w0, xv3, $l);
+                                    c31 = vfmaq_laneq_f32(c31, w1, xv3, $l);
+                                }};
+                            }
+                            kstep!(0, 0);
+                            kstep!(1, 1);
+                            kstep!(2, 2);
+                            kstep!(3, 3);
+                            ic += 4;
+                        }
+                    } else {
+                        for lane in 0..4 {
+                            let st = st0 + lane as isize;
+                            if st >= 0 && st < t_i {
+                                let x_ptr = xp.add((st as usize) * c);
+                                let (ca, cb) = match lane {
+                                    0 => (&mut c00, &mut c01),
+                                    1 => (&mut c10, &mut c11),
+                                    2 => (&mut c20, &mut c21),
+                                    _ => (&mut c30, &mut c31),
+                                };
+                                for ic in 0..c {
+                                    let wp = w_ki.add(ic * 8);
+                                    let xv = *x_ptr.add(ic);
+                                    *ca = vfmaq_n_f32(*ca, vld1q_f32(wp), xv);
+                                    *cb = vfmaq_n_f32(*cb, vld1q_f32(wp.add(4)), xv);
+                                }
+                            }
+                        }
+                    }
+                    ki += 1;
+                }
+
+                vst1q_f32(op.add(t * c + oc), c00);
+                vst1q_f32(op.add(t * c + oc + 4), c01);
+                vst1q_f32(op.add((t + 1) * c + oc), c10);
+                vst1q_f32(op.add((t + 1) * c + oc + 4), c11);
+                vst1q_f32(op.add((t + 2) * c + oc), c20);
+                vst1q_f32(op.add((t + 2) * c + oc + 4), c21);
+                vst1q_f32(op.add((t + 3) * c + oc), c30);
+                vst1q_f32(op.add((t + 3) * c + oc + 4), c31);
+            }
+
+            // Immediately fuse LayerNorm + SiLU + Residual on the 4 L1-hot output frames.
+            for lane in 0..4 {
+                let row = &mut out[(t + lane) * c..(t + lane + 1) * c];
+                let xrow = &x[(t + lane) * c..(t + lane + 1) * c];
+                let (mean, inv_std) = row_mean_inv_std(row, inv_c, ln.eps);
+                for ch in 0..c {
+                    let v = (row[ch] - mean) * inv_std * ln.weight[ch] + ln.bias[ch];
+                    row[ch] = xrow[ch] + v / (1.0 + (-v).exp());
+                }
+            }
+            t += 4;
+        }
+
+        while t < t_len {
+            for mb in 0..m_blocks {
+                let oc = mb * 8;
+                let w_mb = wp_base.add(mb * k * c * 8);
+                let mut c0 = vld1q_f32(bp.add(oc));
+                let mut c1 = vld1q_f32(bp.add(oc + 4));
+                for ki in 0..k {
+                    let st = t as isize + (ki as isize) * dil - pad;
+                    if st >= 0 && st < t_i {
+                        let w_ki = w_mb.add(ki * c * 8);
+                        let x_ptr = xp.add((st as usize) * c);
+                        for ic in 0..c {
+                            let wp = w_ki.add(ic * 8);
+                            let xv = *x_ptr.add(ic);
+                            c0 = vfmaq_n_f32(c0, vld1q_f32(wp), xv);
+                            c1 = vfmaq_n_f32(c1, vld1q_f32(wp.add(4)), xv);
+                        }
+                    }
+                }
+                vst1q_f32(op.add(t * c + oc), c0);
+                vst1q_f32(op.add(t * c + oc + 4), c1);
+            }
+            let row = &mut out[t * c..(t + 1) * c];
+            let xrow = &x[t * c..(t + 1) * c];
+            let (mean, inv_std) = row_mean_inv_std(row, inv_c, ln.eps);
+            for ch in 0..c {
+                let v = (row[ch] - mean) * inv_std * ln.weight[ch] + ln.bias[ch];
+                row[ch] = xrow[ch] + v / (1.0 + (-v).exp());
+            }
+            t += 1;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn dilated_resblock_fm_fused(
+    _w_packed: &[f32],
+    blk: &DilatedResBlock,
+    x: &[f32],
+    t_len: usize,
+    out: &mut [f32],
+) {
+    dilated_resblock_fm_generic(blk, x, t_len, out);
+}
+
+/// Zero-alloc portable frame-major `DilatedResBlock` fallback for arbitrary channel/kernel sizes.
+fn dilated_resblock_fm_generic(
+    blk: &DilatedResBlock,
+    x: &[f32],
+    t_len: usize,
+    out: &mut [f32],
+) {
+    let conv = &blk.conv;
+    let ln = &blk.norm;
+    let c = conv.c_in;
+    let k = conv.kernel_size;
+    let pad = conv.padding as isize;
+    let dil = conv.dilation as isize;
+    let t_i = t_len as isize;
+    debug_assert_eq!(conv.c_out, c);
+    debug_assert_eq!(conv.stride, 1);
+    debug_assert_eq!(x.len(), t_len * c);
+    debug_assert_eq!(out.len(), t_len * c);
+    if t_len == 0 || c == 0 {
+        return;
+    }
+
+    let inv_c = 1.0f32 / (c as f32);
+    for t in 0..t_len {
+        let dst = &mut out[t * c..(t + 1) * c];
+        dst.copy_from_slice(&conv.bias);
+        for ki in 0..k {
+            let st = t as isize + (ki as isize) * dil - pad;
+            if st >= 0 && st < t_i {
+                let src = &x[(st as usize) * c..((st as usize) + 1) * c];
+                for oc in 0..c {
+                    let mut acc = 0.0f32;
+                    let w_oc = oc * c * k + ki;
+                    for ic in 0..c {
+                        acc += src[ic] * conv.weight[w_oc + ic * k];
+                    }
+                    dst[oc] += acc;
+                }
+            }
+        }
+        let (mean, inv_std) = row_mean_inv_std(dst, inv_c, ln.eps);
+        let xrow = &x[t * c..(t + 1) * c];
+        for ch in 0..c {
+            let v = (dst[ch] - mean) * inv_std * ln.weight[ch] + ln.bias[ch];
+            dst[ch] = xrow[ch] + v / (1.0 + (-v).exp());
+        }
+    }
+}
+
+#[inline]
+fn row_mean_inv_std(row: &[f32], inv_c: f32, eps: f32) -> (f32, f32) {
+    let c = row.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let c_vec = c & !3;
+        let ptr = row.as_ptr();
+        // SAFETY: `c_vec <= c` and target is `aarch64` with mandatory NEON; `vld1q_f32`
+        // requires only `f32` alignment.
+        let (mean, var_sum) = unsafe {
+            let mut s_v = vdupq_n_f32(0.0);
+            let mut i = 0usize;
+            while i < c_vec {
+                s_v = vaddq_f32(s_v, vld1q_f32(ptr.add(i)));
+                i += 4;
+            }
+            let mut s = vaddvq_f32(s_v);
+            for j in c_vec..c {
+                s += *ptr.add(j);
+            }
+            let mean = s * inv_c;
+            let mean_v = vdupq_n_f32(mean);
+            let mut vs_v = vdupq_n_f32(0.0);
+            i = 0;
+            while i < c_vec {
+                let d = vsubq_f32(vld1q_f32(ptr.add(i)), mean_v);
+                vs_v = vfmaq_f32(vs_v, d, d);
+                i += 4;
+            }
+            let mut vs = vaddvq_f32(vs_v);
+            for j in c_vec..c {
+                let d = *ptr.add(j) - mean;
+                vs += d * d;
+            }
+            (mean, vs)
+        };
+        return (mean, 1.0f32 / (var_sum * inv_c + eps).sqrt());
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut sum = 0.0f32;
+        for &v in row {
+            sum += v;
+        }
+        let mean = sum * inv_c;
+        let mut var_sum = 0.0f32;
+        for &v in row {
+            let d = v - mean;
+            var_sum += d * d;
+        }
+        (mean, 1.0f32 / (var_sum * inv_c + eps).sqrt())
+    }
+}
+
+// ============================================================================
 // Pure-Rust Math Helpers (RoPE, LayerNorm, Sigmoid, Layout Transposes)
 // ============================================================================
 
@@ -1369,17 +1920,7 @@ fn layer_norm_frame_major_into(ln: &LayerNorm, input: &[f32], t_frames: usize, o
     for t in 0..t_frames {
         let src = &input[t * c..(t + 1) * c];
         let dst = &mut out[t * c..(t + 1) * c];
-        let mut sum = 0.0f32;
-        for &v in src {
-            sum += v;
-        }
-        let mean = sum * inv_c;
-        let mut var_sum = 0.0f32;
-        for &v in src {
-            let d = v - mean;
-            var_sum += d * d;
-        }
-        let inv_std = 1.0f32 / (var_sum * inv_c + ln.eps).sqrt();
+        let (mean, inv_std) = row_mean_inv_std(src, inv_c, ln.eps);
         for ch in 0..c {
             dst[ch] = (src[ch] - mean) * inv_std * ln.weight[ch] + ln.bias[ch];
         }
@@ -1393,17 +1934,7 @@ fn layer_norm_frame_major_inplace(ln: &LayerNorm, buf: &mut [f32], t_frames: usi
     let inv_c = 1.0f32 / (c as f32);
     for t in 0..t_frames {
         let row = &mut buf[t * c..(t + 1) * c];
-        let mut sum = 0.0f32;
-        for &v in row.iter() {
-            sum += v;
-        }
-        let mean = sum * inv_c;
-        let mut var_sum = 0.0f32;
-        for &v in row.iter() {
-            let d = v - mean;
-            var_sum += d * d;
-        }
-        let inv_std = 1.0f32 / (var_sum * inv_c + ln.eps).sqrt();
+        let (mean, inv_std) = row_mean_inv_std(row, inv_c, ln.eps);
         for ch in 0..c {
             row[ch] = (row[ch] - mean) * inv_std * ln.weight[ch] + ln.bias[ch];
         }
@@ -1434,4 +1965,75 @@ pub fn transpose_channel_to_frame(src: &[f32], channels: usize, t_frames: usize)
         }
     }
     dst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fused_dilated_resblock_parity_vs_channel_major() {
+        let mut rng = Rng::new(909);
+        for &(c, k, dil, t_len) in &[
+            (16usize, 5usize, 1usize, 1usize),
+            (16, 5, 2, 3),
+            (16, 5, 4, 7),
+            (192, 5, 1, 13),
+            (192, 5, 2, 37),
+            (24, 5, 4, 19),
+            (12, 5, 2, 11), // triggers generic non-%8 fallback
+        ] {
+            let pad = (k / 2) * dil;
+            let conv = Conv1d {
+                c_in: c,
+                c_out: c,
+                kernel_size: k,
+                stride: 1,
+                padding: pad,
+                dilation: dil,
+                weight: (0..c * c * k).map(|_| rng.randn() * 0.05).collect(),
+                bias: (0..c).map(|_| rng.randn() * 0.02).collect(),
+            };
+            let norm = LayerNorm {
+                channels: c,
+                eps: FLOW2_LN_EPS,
+                weight: (0..c).map(|_| 1.0 + rng.randn() * 0.1).collect(),
+                bias: (0..c).map(|_| rng.randn() * 0.02).collect(),
+            };
+            let blk = DilatedResBlock { conv, norm };
+            let x_cm: Vec<f32> = (0..c * t_len).map(|_| rng.randn() * 0.5).collect();
+            let ref_cm = blk.forward(&x_cm, t_len);
+            let ref_fm = transpose_channel_to_frame(&ref_cm, c, t_len);
+
+            let x_fm = transpose_channel_to_frame(&x_cm, c, t_len);
+            let mut got_fm = vec![0.0f32; t_len * c];
+            if c % 8 == 0 {
+                let mut packed = vec![0.0f32; c * c * k];
+                pack_conv1d_mb8(&blk.conv, &mut packed);
+                dilated_resblock_fm_fused(&packed, &blk, &x_fm, t_len, &mut got_fm);
+            } else {
+                dilated_resblock_fm_generic(&blk, &x_fm, t_len, &mut got_fm);
+            }
+
+            let max_err = ref_fm
+                .iter()
+                .zip(got_fm.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-5,
+                "fused DilatedResBlock mismatch for (c={}, k={}, d={}, t={}): max_err={}",
+                c,
+                k,
+                dil,
+                t_len,
+                max_err
+            );
+        }
+    }
+
+    #[test]
+    fn test_flow2_params_default_refine_sigma() {
+        assert!((Flow2Params::default().refine_sigma - 0.08).abs() < 1e-6);
+    }
 }

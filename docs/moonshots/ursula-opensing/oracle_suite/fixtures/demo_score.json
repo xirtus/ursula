@@ -1,0 +1,37 @@
+{
+  "format": "opensing/score/v1",
+  "title": "Oracle JSON Score",
+  "bpm": 120,
+  "time_signature": "4/4",
+  "key": "C",
+  "voice": "oracle-demo",
+  "defaults": {
+    "mode": "deadpan",
+    "auto_pitch": false
+  },
+  "tracks": [
+    {
+      "name": "lead",
+      "phrases": [
+        {
+          "bar": 1,
+          "lang": "en",
+          "notes": [
+            {"beat": 0.0, "dur": 1.0, "pitch": "A4", "lyric": "la"},
+            {"beat": 1.0, "dur": 1.0, "pitch": "C5", "lyric": "oh"},
+            {"beat": 2.0, "dur": 1.0, "pitch": "E5", "lyric": "ah"},
+            {"beat": 3.0, "dur": 1.0, "pitch": "G4", "lyric": "stay"}
+          ]
+        }
+      ]
+    },
+    {
+      "name": "double_l",
+      "derive_from": "lead",
+      "detune_cents": -5,
+      "delay_ms": 10,
+      "pan": -0.7,
+      "gain_db": -6.0
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+format: opensing/score/v1
+title: "Oracle Bilingual Demo"
+bpm: 120
+time_signature: "4/4"
+key: "Am"
+voice: "oracle-demo"
+defaults:
+  mode: "bright"
+  vibrato: 0.35
+  breathiness: 0.15
+  tension: 0.15
+  auto_pitch: true
+tracks:
+  - name: lead
+    phrases:
+      - bar: 1
+        lang: en
+        mode: bright
+        notes:
+          - [0.0, 1.0, "A4", "mid"]
+          - [1.0, 1.0, "C5", "night"]
+          - [2.0, 1.0, "E5", "glow", {vibrato: 0.5}]
+          - [3.0, 1.0, "D5", "-"]
+      - bar: 2
+        lang: ja
+        mode: power
+        notes:
+          - [0.0, 0.5, "C5", "きっ"]
+          - [0.5, 0.5, "D5", "て"]
+          - [1.0, 1.0, "E5", "ひ"]
+          - [2.0, 1.0, "D5", "び"]
+          - [3.0, 1.0, "C5", "け", {flip: false, vibrato: 0.0}]
+  - name: double_l
+    derive_from: lead
+    detune_cents: -7
+    delay_ms: 13
+    gender_offset: -0.04
+    pan: -0.65
+    gain_db: -6.0
+  - name: double_r
+    derive_from: lead
+    detune_cents: 7
+    delay_ms: 17
+    gender_offset: 0.04
+    pan: 0.65
+    gain_db: -6.0

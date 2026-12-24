@@ -1,0 +1,301 @@
+{
+  "ok": true,
+  "mode": "ursula",
+  "binary": "/Users/xmacbookm5/Projects/ursula/crates/ursula-engine/target/release/ursula",
+  "capabilities": {
+    "has_pack": true,
+    "has_validate": true,
+    "has_unpack": true,
+    "has_render": true,
+    "has_verify": true,
+    "has_play_note": true,
+    "has_ursula_sing": true,
+    "has_sing_take": true
+  },
+  "summary": {
+    "total": 29,
+    "passed": 29,
+    "failed": 0,
+    "skipped_unsupported": 0
+  },
+  "results": [
+    {
+      "test": "archive_pack_validate_roundtrip",
+      "status": "PASS",
+      "detail": "pack/validate/SHA256SUMS/unpack round-trip exact",
+      "metrics": {
+        "pack_ms": 41.68,
+        "validate_ms": 6.5
+      }
+    },
+    {
+      "test": "archive_binary_stored_rule",
+      "status": "PASS",
+      "detail": "art/icon.png stored with ZIP_STORED (0)",
+      "metrics": {}
+    },
+    {
+      "test": "archive_tamper_byte_flip",
+      "status": "PASS",
+      "detail": "Rejected tampered voice.json (rc=1)",
+      "metrics": {}
+    },
+    {
+      "test": "archive_tamper_stats_mismatch",
+      "status": "PASS",
+      "detail": "Rejected manifest stats mismatch (rc=1)",
+      "metrics": {}
+    },
+    {
+      "test": "archive_missing_required",
+      "status": "PASS",
+      "detail": "Rejected archive missing voice.json (rc=1)",
+      "metrics": {}
+    },
+    {
+      "test": "archive_path_traversal_rejection",
+      "status": "PASS",
+      "detail": "Rejected ../, /, \\, and duplicate entries",
+      "metrics": {}
+    },
+    {
+      "test": "archive_sha256_cavp_and_diff",
+      "status": "PASS",
+      "detail": "All 8 NIST CAVP + boundary vectors matched pack/validate and rejected 1-byte tampers",
+      "metrics": {
+        "vectors": 8
+      }
+    },
+    {
+      "test": "archive_deflate_dynamic_huffman",
+      "status": "PASS",
+      "detail": "BTYPE=2 dynamic-Huffman g2p/en.json (10923B -> 1386B) validated and unpacked bit-identically",
+      "metrics": {
+        "btype": 2,
+        "raw_bytes": 10923,
+        "deflated_bytes": 1386
+      }
+    },
+    {
+      "test": "archive_zip_bomb_rejection",
+      "status": "PASS",
+      "detail": "Rejected declared-257MiB and lied-header-64B bombs (compressed=261932B)",
+      "metrics": {
+        "bomb_compressed_bytes": 261932,
+        "bomb_expanded_bytes": 269484032
+      }
+    },
+    {
+      "test": "archive_corrupt_crc_and_truncated",
+      "status": "PASS",
+      "detail": "Rejected corrupt CRC-32 and 4 truncated ZIP cut points in validate+unpack",
+      "metrics": {}
+    },
+    {
+      "test": "archive_uppercase_sha256_rejection",
+      "status": "PASS",
+      "detail": "Rejected uppercase SHA-256 hex (rc=1): ['Invalid or non-lowercase SHA-256 hex for voice.json']",
+      "metrics": {}
+    },
+    {
+      "test": "archive_non_utf8_json_rejection",
+      "status": "PASS",
+      "detail": "Rejected non-UTF-8 voice.json and SHA256SUMS.json with structured JSON error",
+      "metrics": {}
+    },
+    {
+      "test": "score_render_yaml_bilingual",
+      "status": "PASS",
+      "detail": "3 stems + stereo mix + 1.0s preroll verified",
+      "metrics": {
+        "render_ms": 114.86
+      }
+    },
+    {
+      "test": "score_render_json_and_double",
+      "status": "PASS",
+      "detail": "JSON rendered; double_l delayed by 480 samples (~10ms)",
+      "metrics": {}
+    },
+    {
+      "test": "score_time_signature_bar_math",
+      "status": "PASS",
+      "detail": "3/4 and 6/8 bar 2 beat 1 both align at 3.0s (1.0s preroll + 2.0s)",
+      "metrics": {}
+    },
+    {
+      "test": "score_deterministic_seed",
+      "status": "PASS",
+      "detail": "Same seed bit-identical; different seed produces distinct take",
+      "metrics": {}
+    },
+    {
+      "test": "score_malformed_yaml_and_non_utf8_json",
+      "status": "PASS",
+      "detail": "Malformed YAML and non-UTF-8 .oscore JSON returned rc=1 with structured JSON error",
+      "metrics": {}
+    },
+    {
+      "test": "score_empty_notes_rejection",
+      "status": "PASS",
+      "detail": "Rejected empty track.notes / empty phrases with rc=1 and JSON error",
+      "metrics": {}
+    },
+    {
+      "test": "score_derive_from_cycle_rejection",
+      "status": "PASS",
+      "detail": "Rejected self-cycle and 2-node derive_from cycle with rc=1 JSON error",
+      "metrics": {}
+    },
+    {
+      "test": "backend_neural_onnx_clean_error",
+      "status": "PASS",
+      "detail": "neural-onnx rejected cleanly with rc=1 structured JSON error (render + sing-take)",
+      "metrics": {}
+    },
+    {
+      "test": "verify_clean_pass",
+      "status": "PASS",
+      "detail": "mean_abs_pitch_error_cents=0.0",
+      "metrics": {
+        "verify_ms": 12.21,
+        "mean_abs_cents": 0.0
+      }
+    },
+    {
+      "test": "verify_edge_cases_detection",
+      "status": "PASS",
+      "detail": "Detected all edge issues: ['below_voicebank_range', 'above_voicebank_range', 'silent_or_dropped', 'pitch_error_+120_cents']",
+      "metrics": {}
+    },
+    {
+      "test": "verify_clipping_detection",
+      "status": "PASS",
+      "detail": "Detected clipping_risk at peak=-0.04 dBFS (fixture=-0.04 dBFS)",
+      "metrics": {
+        "fixture_peak_dbfs": -0.04,
+        "reported_peak_dbfs": -0.04
+      }
+    },
+    {
+      "test": "verify_bass_below_110hz",
+      "status": "PASS",
+      "detail": "C2/F2/G2 verified; mean_abs_cents=0.0",
+      "metrics": {
+        "verify_ms": 17.86,
+        "mean_abs_cents": 0.0,
+        "measured_hz": [
+          65.41,
+          87.31,
+          98
+        ]
+      }
+    },
+    {
+      "test": "ursula_models_and_routing",
+      "status": "PASS",
+      "detail": "Headers valid (VOXFLOW2 22/29 + VOXVOC01 + VOXFLOW1/VOXNSF01 48kHz); routing=verified_0_21_to_22_and_22_28_to_29",
+      "metrics": {
+        "flow2_22_bytes": 12501424,
+        "flow2_29_bytes": 12501872,
+        "vocos_bytes": 19904720,
+        "vocos_n_harmonics": 16,
+        "retro_headers_verified": true,
+        "studio_refine_steps_default": 0,
+        "studio_routing": "verified_0_21_to_22_and_22_28_to_29"
+      }
+    },
+    {
+      "test": "ursula_play_note_48k_quality",
+      "status": "PASS",
+      "detail": "48 kHz PCM16 deterministic render + Phase 0 metrics captured",
+      "metrics": {
+        "sample_rate": 48000,
+        "num_samples": 81600,
+        "duration_sec": 1.7,
+        "peak_dbfs": -19.08,
+        "rms_dbfs": -26.92,
+        "zcr_hz": 1188.2,
+        "zcr_ratio_vs_ref": null,
+        "spectral_tilt_db_per_oct": -7.64,
+        "hnr_db_broadband": 10.74,
+        "hnr_db_by_band": {
+          "200-1k": 14.58,
+          "1-3k": 13.78,
+          "3-6k": 6.14,
+          "6-10k": -3.43
+        },
+        "band_energy_db": {
+          "<200": -51.94,
+          "200-1k": -0.87,
+          "1-3k": -4.3,
+          "3-6k": -18.68,
+          "6-10k": -30.69,
+          "10-16k": -35.17,
+          ">16k": -53.05
+        },
+        "channels": 1,
+        "bits_per_sample": 16,
+        "audio_format": 1,
+        "deterministic_seed": true,
+        "render_ms": 825.97,
+        "refine_steps": 0,
+        "model": "ursula_flow2_22.bin",
+        "singer": "natalie_2"
+      }
+    },
+    {
+      "test": "ursula_suno_29_render_quality",
+      "status": "PASS",
+      "detail": "sr=48000 rms=-27.8 peak=-12.78 zcr=1422.5 Hz",
+      "metrics": {
+        "sample_rate": 48000,
+        "num_samples": 67200,
+        "duration_sec": 1.4,
+        "peak_dbfs": -12.78,
+        "rms_dbfs": -27.8,
+        "zcr_hz": 1422.5,
+        "zcr_ratio_vs_ref": null,
+        "spectral_tilt_db_per_oct": -6.88,
+        "hnr_db_broadband": 10.65,
+        "hnr_db_by_band": {
+          "200-1k": 14.75,
+          "1-3k": 13.58,
+          "3-6k": 6.17,
+          "6-10k": -3.0
+        },
+        "band_energy_db": {
+          "<200": -48.2,
+          "200-1k": -1.8,
+          "1-3k": -2.8,
+          "3-6k": -16.33,
+          "6-10k": -29.15,
+          "10-16k": -31.8,
+          ">16k": -49.76
+        },
+        "render_ms": 605.39,
+        "refine_steps": 0,
+        "model": "ursula_flow2_29.bin",
+        "singer": "suno_silence"
+      }
+    },
+    {
+      "test": "ursula_legacy_sing_double_and_formats",
+      "status": "PASS",
+      "detail": "Legacy sing mono PCM16, stereo --double-track (distinct L/R), pcm24, and f32 all verified",
+      "metrics": {
+        "mono_render_ms": 872.1
+      }
+    },
+    {
+      "test": "ursula_sing_take_npz_and_flag_dispatch",
+      "status": "PASS",
+      "detail": "Real uncompressed .npz rendered via sing-take and sing --voice with bit-identical 48kHz output (100 frames)",
+      "metrics": {
+        "sing_take_ms": 256.09,
+        "sing_flag_ms": 315.79,
+        "frames": 100
+      }
+    }
+  ]
+}

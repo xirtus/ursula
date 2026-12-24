@@ -1,0 +1,10 @@
+{
+  "format": "opensing/v1",
+  "id": "oracle-demo",
+  "name": "Oracle Demo Voice",
+  "languages": ["en", "ja"],
+  "range": ["G3", "A5"],
+  "sweetSpot": ["C4", "F5"],
+  "modes": ["bright", "power", "soft", "deadpan"],
+  "license": "MIT"
+}

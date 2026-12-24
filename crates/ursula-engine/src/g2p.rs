@@ -5,6 +5,13 @@
 //! - Comprehensive letter-to-sound rule fallback for out-of-vocabulary words
 //! - Automatic unstressed function-word schwa (`ax`) reduction (`to, the, and, for, of, in, a`, ...)
 //! - Automatic phrase-initial breath (`br`) insertion
+//! - Optional `.osing` override dictionaries (`g2p/en.json`, `g2p/ja.json`, `g2p/sv.json`)
+//! - Japanese kana G2P (hiragana/katakana, digraphs, geminate `っ`, `ー` prolongation, kanji warnings)
+//! - Swedish `SWEDISH_WORD_MAP` lexicon + grapheme rules
+//! - OpenSing ARPAbet / `ja_*` -> Ursula 42-phoneme ID bridge
+
+use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Exact 42-phoneme table matching VOXFLOW1 (`n_phonemes = 42`).
 pub const PHONEMES: [&str; 42] = [
@@ -1019,4 +1026,1258 @@ fn rule_based_g2p(word: &str) -> Vec<&'static str> {
         out.push("ax");
     }
     out
+}
+
+// =============================================================================
+// Multilingual G2P (OpenSing v0.2.0 MIT-ported JA kana, internal SV map,
+// override dictionaries, explicit phoneme overrides, and 42-phoneme bridge)
+// =============================================================================
+
+/// Result of multilingual lyric-to-phoneme conversion.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct G2pResult {
+    pub phonemes: Vec<String>,
+    pub warnings: Vec<String>,
+    /// True if a Japanese geminate marker (`っ`/`ッ`/`cl`/`ja_cl`) was encountered.
+    pub geminate_hold: bool,
+    /// True if the lyric is a continuation token (`-`, `+`, `—`, `ー`) with no explicit override.
+    pub is_continuation: bool,
+}
+
+/// Optional per-language override dictionaries loaded from `g2p/{en,ja,sv}.json`.
+/// Entries ALWAYS take precedence over built-in lexicons and grapheme rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct G2pOverrides {
+    pub en: BTreeMap<String, Vec<String>>,
+    pub ja: BTreeMap<String, Vec<String>>,
+    pub sv: BTreeMap<String, Vec<String>>,
+}
+
+impl G2pOverrides {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parse a single language override JSON object (`{"word": ["P1", "P2"]}`).
+    pub fn from_json_str(lang: &str, json: &str) -> Result<Self, String> {
+        let mut overrides = Self::new();
+        overrides.load_lang_json(lang, json)?;
+        Ok(overrides)
+    }
+
+    /// Merge entries from a JSON string (`{"word": ["P1", "P2"]}`) into the given language map.
+    pub fn load_lang_json(&mut self, lang: &str, json: &str) -> Result<usize, String> {
+        let map = parse_override_json(json)?;
+        let count = map.len();
+        for (k, v) in map {
+            self.insert(lang, k, v);
+        }
+        Ok(count)
+    }
+
+    /// Load `en.json`, `ja.json`, and `sv.json` from a `g2p/` directory if present.
+    pub fn load_from_dir(dir: &Path) -> Result<Self, String> {
+        let mut overrides = Self::new();
+        for (lang, file) in [("en", "en.json"), ("ja", "ja.json"), ("sv", "sv.json")] {
+            let path = dir.join(file);
+            if path.is_file() {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+                overrides
+                    .load_lang_json(lang, &text)
+                    .map_err(|e| format!("invalid {}: {}", path.display(), e))?;
+            }
+        }
+        Ok(overrides)
+    }
+
+    /// Insert an override entry using language-appropriate key normalization.
+    pub fn insert(&mut self, lang: &str, key: impl Into<String>, phonemes: Vec<String>) {
+        let raw_key = key.into();
+        let trimmed = raw_key.trim();
+        match canonical_lang(lang) {
+            "ja" => {
+                self.ja.insert(kata_to_hira(trimmed), phonemes);
+            }
+            "sv" => {
+                self.sv.insert(trimmed.to_lowercase(), phonemes);
+            }
+            _ => {
+                self.en.insert(trimmed.to_ascii_lowercase(), phonemes);
+            }
+        }
+    }
+
+    /// Look up an override entry for `lang` and `key`.
+    pub fn get(&self, lang: &str, key: &str) -> Option<&[String]> {
+        let trimmed = key.trim();
+        match canonical_lang(lang) {
+            "ja" => self.ja.get(&kata_to_hira(trimmed)).map(|v| v.as_slice()),
+            "sv" => self.sv.get(&trimmed.to_lowercase()).map(|v| v.as_slice()),
+            _ => self.en.get(&trimmed.to_ascii_lowercase()).map(|v| v.as_slice()),
+        }
+    }
+}
+
+fn canonical_lang(lang: &str) -> &'static str {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "ja" | "jp" | "japanese" => "ja",
+        "sv" | "se" | "swedish" => "sv",
+        "en" | "eng" | "english" | "" => "en",
+        _ => "other",
+    }
+}
+
+/// Returns true if the lyric is an OpenSing continuation token (`-`, `+`, `—`, `ー`).
+#[inline]
+pub fn is_continue_lyric(lyric: &str) -> bool {
+    matches!(lyric.trim(), "-" | "+" | "\u{2014}" | "\u{30FC}")
+}
+
+/// Convert Katakana (`U+30A1..=U+30F6`) to Hiragana (`code - 0x60`).
+pub fn kata_to_hira(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let code = ch as u32;
+        if (0x30A1..=0x30F6).contains(&code) {
+            if let Some(h) = char::from_u32(code - 0x60) {
+                out.push(h);
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// MIT-licensed Japanese digraph table ported from OpenSing v0.2.0 (`opensing/g2p.py`).
+const KANA_DIGRAPHS: [(&str, &[&str]); 41] = [
+    ("きゃ", &["k", "y", "a"]),
+    ("きゅ", &["k", "y", "u"]),
+    ("きょ", &["k", "y", "o"]),
+    ("しゃ", &["sh", "a"]),
+    ("しゅ", &["sh", "u"]),
+    ("しょ", &["sh", "o"]),
+    ("ちゃ", &["ch", "a"]),
+    ("ちゅ", &["ch", "u"]),
+    ("ちょ", &["ch", "o"]),
+    ("にゃ", &["n", "y", "a"]),
+    ("にゅ", &["n", "y", "u"]),
+    ("にょ", &["n", "y", "o"]),
+    ("ひゃ", &["h", "y", "a"]),
+    ("ひゅ", &["h", "y", "u"]),
+    ("ひょ", &["h", "y", "o"]),
+    ("みゃ", &["m", "y", "a"]),
+    ("みゅ", &["m", "y", "u"]),
+    ("みょ", &["m", "y", "o"]),
+    ("りゃ", &["r", "y", "a"]),
+    ("りゅ", &["r", "y", "u"]),
+    ("りょ", &["r", "y", "o"]),
+    ("ぎゃ", &["g", "y", "a"]),
+    ("ぎゅ", &["g", "y", "u"]),
+    ("ぎょ", &["g", "y", "o"]),
+    ("じゃ", &["j", "a"]),
+    ("じゅ", &["j", "u"]),
+    ("じょ", &["j", "o"]),
+    ("びゃ", &["b", "y", "a"]),
+    ("びゅ", &["b", "y", "u"]),
+    ("びょ", &["b", "y", "o"]),
+    ("ぴゃ", &["p", "y", "a"]),
+    ("ぴゅ", &["p", "y", "u"]),
+    ("ぴょ", &["p", "y", "o"]),
+    ("ふぁ", &["f", "a"]),
+    ("ふぃ", &["f", "i"]),
+    ("ふぇ", &["f", "e"]),
+    ("ふぉ", &["f", "o"]),
+    ("てぃ", &["t", "i"]),
+    ("でぃ", &["d", "i"]),
+    ("ゔぁ", &["v", "a"]),
+    ("ゔぃ", &["v", "i"]),
+];
+
+fn lookup_kana_digraph(pair: &str) -> Option<&'static [&'static str]> {
+    KANA_DIGRAPHS
+        .iter()
+        .find_map(|&(k, v)| if k == pair { Some(v) } else { None })
+}
+
+/// MIT-licensed Japanese monograph table ported from OpenSing v0.2.0 (`opensing/g2p.py`).
+fn lookup_kana_mono(ch: char) -> Option<&'static [&'static str]> {
+    let res: &'static [&'static str] = match ch {
+        'あ' => &["a"],
+        'い' => &["i"],
+        'う' => &["u"],
+        'え' => &["e"],
+        'お' => &["o"],
+        'か' => &["k", "a"],
+        'き' => &["k", "i"],
+        'く' => &["k", "u"],
+        'け' => &["k", "e"],
+        'こ' => &["k", "o"],
+        'さ' => &["s", "a"],
+        'し' => &["sh", "i"],
+        'す' => &["s", "u"],
+        'せ' => &["s", "e"],
+        'そ' => &["s", "o"],
+        'た' => &["t", "a"],
+        'ち' => &["ch", "i"],
+        'つ' => &["ts", "u"],
+        'て' => &["t", "e"],
+        'と' => &["t", "o"],
+        'な' => &["n", "a"],
+        'に' => &["n", "i"],
+        'ぬ' => &["n", "u"],
+        'ね' => &["n", "e"],
+        'の' => &["n", "o"],
+        'は' => &["h", "a"],
+        'ひ' => &["h", "i"],
+        'ふ' => &["f", "u"],
+        'へ' => &["h", "e"],
+        'ほ' => &["h", "o"],
+        'ま' => &["m", "a"],
+        'み' => &["m", "i"],
+        'む' => &["m", "u"],
+        'め' => &["m", "e"],
+        'も' => &["m", "o"],
+        'や' => &["y", "a"],
+        'ゆ' => &["y", "u"],
+        'よ' => &["y", "o"],
+        'ら' => &["r", "a"],
+        'り' => &["r", "i"],
+        'る' => &["r", "u"],
+        'れ' => &["r", "e"],
+        'ろ' => &["r", "o"],
+        'わ' => &["w", "a"],
+        'を' => &["o"],
+        'ん' => &["N"],
+        'が' => &["g", "a"],
+        'ぎ' => &["g", "i"],
+        'ぐ' => &["g", "u"],
+        'げ' => &["g", "e"],
+        'ご' => &["g", "o"],
+        'ざ' => &["z", "a"],
+        'じ' => &["j", "i"],
+        'ず' => &["z", "u"],
+        'ぜ' => &["z", "e"],
+        'ぞ' => &["z", "o"],
+        'だ' => &["d", "a"],
+        'ぢ' => &["j", "i"],
+        'づ' => &["z", "u"],
+        'で' => &["d", "e"],
+        'ど' => &["d", "o"],
+        'ば' => &["b", "a"],
+        'び' => &["b", "i"],
+        'ぶ' => &["b", "u"],
+        'べ' => &["b", "e"],
+        'ぼ' => &["b", "o"],
+        'ぱ' => &["p", "a"],
+        'ぴ' => &["p", "i"],
+        'ぷ' => &["p", "u"],
+        'ぺ' => &["p", "e"],
+        'ぽ' => &["p", "o"],
+        'ゔ' => &["v", "u"],
+        'っ' => &["cl"],
+        'ー' => &[],
+        _ => return None,
+    };
+    Some(res)
+}
+
+#[inline]
+fn is_kanji(ch: char) -> bool {
+    let c = ch as u32;
+    matches!(
+        c,
+        0x3400..=0x4DBF   // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+        | 0x20000..=0x2EE5F // Extensions B..I
+        | 0x3005          // Ideographic iteration mark `々`
+    )
+}
+
+#[inline]
+fn is_ja_vowel_sym(s: &str) -> bool {
+    matches!(s, "a" | "i" | "u" | "e" | "o")
+}
+
+/// Convert a Japanese kana lyric into OpenSing romaji/phoneme tokens.
+/// Normalizes katakana to hiragana, handles digraphs, emits `"cl"` + `geminate_hold = true`
+/// for small `っ`, prolongs the preceding vowel for inline `ー`, and warns on kanji or
+/// unsupported characters instead of silently dropping them.
+pub fn lyric_to_phonemes_ja(lyric: &str, overrides: Option<&G2pOverrides>) -> G2pResult {
+    lyric_to_phonemes_ja_with_opts(lyric, overrides, false)
+}
+
+/// Japanese kana G2P with optional `おう` -> `o o` / `えい` -> `e e` long-vowel collapsing
+/// (used when preparing timeline/label sequences).
+pub fn lyric_to_phonemes_ja_with_opts(
+    lyric: &str,
+    overrides: Option<&G2pOverrides>,
+    collapse_long_vowels: bool,
+) -> G2pResult {
+    let clean = kata_to_hira(lyric.trim());
+    if clean.is_empty() {
+        return G2pResult::default();
+    }
+    if let Some(ov) = overrides.and_then(|o| o.get("ja", &clean)) {
+        let geminate_hold = ov.iter().any(|p| p == "cl" || p == "ja_cl");
+        return G2pResult {
+            phonemes: ov.to_vec(),
+            warnings: Vec::new(),
+            geminate_hold,
+            is_continuation: false,
+        };
+    }
+
+    let chars: Vec<char> = clean.chars().collect();
+    let mut phonemes: Vec<String> = Vec::with_capacity(chars.len() * 2);
+    let mut warnings: Vec<String> = Vec::new();
+    let mut kanji_dropped: Vec<char> = Vec::new();
+    let mut other_dropped: Vec<char> = Vec::new();
+    let mut geminate_hold = false;
+
+    let mut i = 0usize;
+    while i < chars.len() {
+        if i + 1 < chars.len() {
+            let mut pair = String::with_capacity(8);
+            pair.push(chars[i]);
+            pair.push(chars[i + 1]);
+            if let Some(dg) = lookup_kana_digraph(&pair) {
+                for &tok in dg {
+                    push_ja_token(&mut phonemes, tok, collapse_long_vowels);
+                }
+                i += 2;
+                continue;
+            }
+        }
+
+        let ch = chars[i];
+        if ch == 'ー' {
+            if let Some(prev_v) = phonemes.iter().rev().find(|s| is_ja_vowel_sym(s.as_str())) {
+                let held = prev_v.clone();
+                phonemes.push(held);
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some(mono) = lookup_kana_mono(ch) {
+            if ch == 'っ' {
+                geminate_hold = true;
+            }
+            for &tok in mono {
+                push_ja_token(&mut phonemes, tok, collapse_long_vowels);
+            }
+        } else if is_kanji(ch) {
+            kanji_dropped.push(ch);
+        } else if !ch.is_whitespace() && !is_ignorable_punct(ch) {
+            other_dropped.push(ch);
+        }
+        i += 1;
+    }
+
+    if !kanji_dropped.is_empty() {
+        let kstr: String = kanji_dropped.iter().collect();
+        warnings.push(format!(
+            "Unsupported kanji in Japanese lyric '{}' (convert to kana or add g2p/ja.json override): {}",
+            lyric.trim(),
+            kstr
+        ));
+    }
+    if !other_dropped.is_empty() {
+        let ostr: String = other_dropped.iter().collect();
+        warnings.push(format!(
+            "Dropped unsupported characters in Japanese lyric '{}': {}",
+            lyric.trim(),
+            ostr
+        ));
+    }
+    if phonemes.is_empty() {
+        phonemes.push("a".to_string());
+    }
+
+    G2pResult {
+        phonemes,
+        warnings,
+        geminate_hold,
+        is_continuation: false,
+    }
+}
+
+fn push_ja_token(out: &mut Vec<String>, tok: &str, collapse_long_vowels: bool) {
+    if collapse_long_vowels {
+        if let Some(prev) = out.last() {
+            if (prev == "o" && tok == "u") || (prev == "e" && tok == "i") {
+                let held = prev.clone();
+                out.push(held);
+                return;
+            }
+        }
+    }
+    out.push(tok.to_string());
+}
+
+#[inline]
+fn is_ignorable_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        ',' | '.' | '!' | '?' | ';' | ':' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}'
+            | '、' | '。' | '！' | '？' | '「' | '」' | '『' | '』' | '・'
+    )
+}
+
+/// Swedish singing word map harvested from Ursula `studio/ursula_server.py` (27 entries).
+pub const SWEDISH_WORD_MAP: [(&str, &[&str]); 27] = [
+    ("snälla", &["s", "n", "eh", "l", "aa"]),
+    ("skynda", &["sh", "uw", "n", "d", "aa"]),
+    ("inte", &["iy", "n", "t", "eh"]),
+    ("fredag", &["f", "r", "eh", "d", "aa", "g"]),
+    ("kväll", &["k", "v", "eh", "l"]),
+    ("staden", &["s", "t", "aa", "d", "eh", "n"]),
+    ("vaknar", &["v", "aa", "k", "n", "aa", "r"]),
+    ("jag", &["y", "aa", "g"]),
+    ("står", &["s", "t", "ao", "r"]),
+    ("hjärtat", &["y", "eh", "r", "t", "aa", "t"]),
+    ("drömmar", &["d", "r", "er", "m", "aa", "r"]),
+    ("stjärna", &["sh", "eh", "r", "n", "aa"]),
+    ("musik", &["m", "uw", "s", "iy", "k"]),
+    ("dansar", &["d", "aa", "n", "s", "aa", "r"]),
+    ("frihet", &["f", "r", "iy", "hh", "eh", "t"]),
+    ("luften", &["l", "uw", "f", "t", "eh", "n"]),
+    ("känn", &["sh", "eh", "n"]),
+    ("låt", &["l", "ao", "t"]),
+    ("mig", &["m", "eh", "y"]),
+    ("förstå", &["f", "er", "sh", "t", "ao"]),
+    ("sol", &["s", "ow", "l"]),
+    ("kaffe", &["k", "aa", "f", "eh"]),
+    ("vänner", &["v", "eh", "n", "er"]),
+    ("ler", &["l", "eh", "r"]),
+    ("röst", &["r", "er", "s", "t"]),
+    ("andas", &["aa", "n", "d", "aa", "s"]),
+    ("landa", &["l", "aa", "n", "d", "aa"]),
+];
+
+fn lookup_swedish_word(w: &str) -> Option<&'static [&'static str]> {
+    SWEDISH_WORD_MAP
+        .iter()
+        .find_map(|&(k, v)| if k == w { Some(v) } else { None })
+}
+
+#[inline]
+fn is_sv_front_vowel(ch: char) -> bool {
+    matches!(ch, 'e' | 'i' | 'y' | 'ä' | 'ö' | 'é')
+}
+
+#[inline]
+fn is_sv_vowel(ch: char) -> bool {
+    matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'å' | 'ä' | 'ö' | 'é')
+}
+
+fn sv_word_rules(word: &str) -> Vec<&'static str> {
+    let chars: Vec<char> = word.chars().collect();
+    let n = chars.len();
+    let mut out: Vec<&'static str> = Vec::with_capacity(n + 2);
+    let mut i = 0usize;
+
+    while i < n {
+        // Trigraphs
+        if i + 2 < n {
+            let tri = (chars[i], chars[i + 1], chars[i + 2]);
+            match tri {
+                ('s', 'k', 'j') | ('s', 't', 'j') | ('s', 'c', 'h') => {
+                    out.push("sh");
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        // Digraphs
+        if i + 1 < n {
+            let c0 = chars[i];
+            let c1 = chars[i + 1];
+            match (c0, c1) {
+                ('s', 'j') | ('t', 'j') | ('k', 'j') | ('c', 'h') => {
+                    out.push("sh");
+                    i += 2;
+                    continue;
+                }
+                ('s', 'k') if i + 2 < n && is_sv_front_vowel(chars[i + 2]) => {
+                    out.push("sh");
+                    i += 2;
+                    continue;
+                }
+                ('h', 'j') | ('l', 'j') | ('d', 'j') | ('g', 'j') if i == 0 => {
+                    out.push("y");
+                    i += 2;
+                    continue;
+                }
+                ('n', 'g') => {
+                    out.push("ng");
+                    i += 2;
+                    continue;
+                }
+                ('n', 'k') => {
+                    out.extend_from_slice(&["ng", "k"]);
+                    i += 2;
+                    continue;
+                }
+                ('c', 'k') => {
+                    out.push("k");
+                    i += 2;
+                    continue;
+                }
+                ('r', 's') => {
+                    out.push("sh");
+                    i += 2;
+                    continue;
+                }
+                ('p', 'h') => {
+                    out.push("f");
+                    i += 2;
+                    continue;
+                }
+                ('t', 'h') => {
+                    out.push("t");
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+            // Collapse double consonants
+            if c0 == c1 && !is_sv_vowel(c0) {
+                i += 1;
+                continue;
+            }
+        }
+
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+        match ch {
+            'a' => out.push("aa"),
+            'e' => out.push("eh"),
+            'é' => out.push("ey"),
+            'i' | 'y' => out.push("iy"),
+            'o' => out.push("ow"),
+            'u' => out.push("uw"),
+            'å' => out.push("ao"),
+            'ä' => out.push("eh"),
+            'ö' => out.push("er"),
+            'b' => out.push("b"),
+            'c' => {
+                if next.map(is_sv_front_vowel).unwrap_or(false) {
+                    out.push("s");
+                } else {
+                    out.push("k");
+                }
+            }
+            'd' => out.push("d"),
+            'f' => out.push("f"),
+            'g' => {
+                if i == 0 && next.map(is_sv_front_vowel).unwrap_or(false) {
+                    out.push("y");
+                } else {
+                    out.push("g");
+                }
+            }
+            'h' => out.push("hh"),
+            'j' => out.push("y"),
+            'k' => {
+                if i == 0 && next.map(is_sv_front_vowel).unwrap_or(false) {
+                    out.push("sh");
+                } else {
+                    out.push("k");
+                }
+            }
+            'l' => out.push("l"),
+            'm' => out.push("m"),
+            'n' => out.push("n"),
+            'p' => out.push("p"),
+            'q' => out.push("k"),
+            'r' => out.push("r"),
+            's' | 'z' => out.push("s"),
+            't' => out.push("t"),
+            'v' | 'w' => out.push("v"),
+            'x' => out.extend_from_slice(&["k", "s"]),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if out.is_empty() {
+        out.push("aa");
+    }
+    out
+}
+
+/// Convert a Swedish word or phrase into Ursula 42-phoneme symbols.
+/// Lookup order: `overrides` (`g2p/sv.json`) -> `SWEDISH_WORD_MAP` -> Swedish rule fallback.
+pub fn lyric_to_phonemes_sv(lyric: &str, overrides: Option<&G2pOverrides>) -> G2pResult {
+    let trimmed = lyric.trim();
+    if trimmed.is_empty() {
+        return G2pResult::default();
+    }
+
+    let lower_full = trimmed.to_lowercase();
+    if let Some(ov) = overrides.and_then(|o| o.get("sv", &lower_full)) {
+        return G2pResult {
+            phonemes: ov.to_vec(),
+            warnings: Vec::new(),
+            geminate_hold: false,
+            is_continuation: false,
+        };
+    }
+
+    let mut phonemes: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for raw_tok in trimmed.split_whitespace() {
+        let cleaned: String = raw_tok
+            .chars()
+            .filter(|c| c.is_alphabetic() || *c == '\'')
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if let Some(ov) = overrides.and_then(|o| o.get("sv", &cleaned)) {
+            phonemes.extend(ov.iter().cloned());
+        } else if let Some(phs) = lookup_swedish_word(&cleaned) {
+            phonemes.extend(phs.iter().map(|&s| s.to_string()));
+        } else {
+            let alpha: String = cleaned.chars().filter(|c| c.is_alphabetic()).collect();
+            if !alpha.is_empty() {
+                phonemes.extend(sv_word_rules(&alpha).into_iter().map(str::to_string));
+            }
+        }
+    }
+
+    if phonemes.is_empty() {
+        warnings.push(format!("No Swedish phonemes resolved for '{}'", trimmed));
+        phonemes.push("aa".to_string());
+    }
+
+    G2pResult {
+        phonemes,
+        warnings,
+        geminate_hold: false,
+        is_continuation: false,
+    }
+}
+
+/// Convert an English word or phrase into phonemes using `overrides` (`g2p/en.json`) first,
+/// then Ursula's built-in 475-entry lexicon and rule fallback (zero GPL `cmudict`).
+pub fn lyric_to_phonemes_en(lyric: &str, overrides: Option<&G2pOverrides>) -> G2pResult {
+    let trimmed = lyric.trim();
+    if trimmed.is_empty() {
+        return G2pResult::default();
+    }
+
+    let mut phonemes: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for raw_tok in trimmed.split_whitespace() {
+        let cleaned: String = raw_tok
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if let Some(ov) = overrides.and_then(|o| o.get("en", &cleaned)) {
+            phonemes.extend(ov.iter().cloned());
+        } else {
+            phonemes.extend(word_to_phonemes(&cleaned).into_iter().map(str::to_string));
+        }
+    }
+
+    if phonemes.is_empty() {
+        warnings.push(format!("No English phonemes resolved for '{}'", trimmed));
+        phonemes.push("aa".to_string());
+    }
+
+    G2pResult {
+        phonemes,
+        warnings,
+        geminate_hold: false,
+        is_continuation: false,
+    }
+}
+
+/// Unified multilingual lyric-to-phoneme front-end.
+/// Precedence:
+/// 1. `explicit_phonemes` (e.g. `phonemes: "K AO F"` in `.oscore`)
+/// 2. Continuation markers (`-`, `+`, `—`, `ー`)
+/// 3. Language override dictionary (`g2p/{en,ja,sv}.json`)
+/// 4. Built-in lexicon / kana tables / rule fallback
+pub fn lyric_to_phonemes_lang(
+    lyric: &str,
+    lang: &str,
+    overrides: Option<&G2pOverrides>,
+    explicit_phonemes: Option<&str>,
+) -> G2pResult {
+    if let Some(raw_ph) = explicit_phonemes {
+        let trimmed = raw_ph.trim();
+        if !trimmed.is_empty() {
+            let phonemes: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+            let geminate_hold = phonemes.iter().any(|p| p == "cl" || p == "ja_cl");
+            return G2pResult {
+                phonemes,
+                warnings: Vec::new(),
+                geminate_hold,
+                is_continuation: false,
+            };
+        }
+    }
+
+    if is_continue_lyric(lyric) {
+        return G2pResult {
+            phonemes: Vec::new(),
+            warnings: Vec::new(),
+            geminate_hold: false,
+            is_continuation: true,
+        };
+    }
+
+    match canonical_lang(lang) {
+        "ja" => lyric_to_phonemes_ja(lyric, overrides),
+        "sv" => lyric_to_phonemes_sv(lyric, overrides),
+        "en" => lyric_to_phonemes_en(lyric, overrides),
+        _ => {
+            let mut res = lyric_to_phonemes_en(lyric, overrides);
+            res.warnings.insert(
+                0,
+                format!(
+                    "Unsupported language '{}'; falling back to English G2P",
+                    lang
+                ),
+            );
+            res
+        }
+    }
+}
+
+/// Returns true if `token` is a vowel symbol in OpenSing ARPAbet, Japanese romaji/`ja_*`,
+/// or Ursula's 42-phoneme set (excluding `sil`/`br`).
+pub fn is_vowel_symbol(token: &str) -> bool {
+    let stripped = token
+        .trim()
+        .strip_prefix("ja_")
+        .unwrap_or(token.trim())
+        .trim_end_matches(|c: char| c.is_ascii_digit());
+    matches!(
+        stripped,
+        "a" | "i" | "u" | "e" | "o"
+    ) || matches!(
+        stripped.to_ascii_uppercase().as_str(),
+        "AA" | "AE" | "AH" | "AO" | "AW" | "AY" | "EH" | "ER" | "EY"
+            | "IH" | "IY" | "OW" | "OY" | "UH" | "UW" | "AX"
+    )
+}
+
+/// Map an OpenSing ARPAbet, `ja_*`, Japanese romaji, or Ursula phoneme token into
+/// Ursula's 42-phoneme IDs (`0..=41`).
+///
+/// - `SP`/`SIL`/`PAU` -> `[0]` (`sil`), `AP`/`BR`/`BREATH` -> `[1]` (`br`)
+/// - `cl`/`ja_cl` -> `Ok(vec![])` (geminate duration hold, not emitted)
+/// - `ja_ts`/`ts` -> `[35, 33]` (`t`, `s`)
+/// - Unknown symbols -> `Err(trimmed_token)` (never panics).
+pub fn opensing_token_to_ursula_ids_checked(token: &str) -> Result<Vec<usize>, String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Explicit Japanese `ja_*` tokens (per REA_ORACLE_SPEC.md §1.6.C)
+    if let Some(ja) = trimmed.strip_prefix("ja_") {
+        return match ja {
+            "a" => Ok(vec![2]),      // aa
+            "i" => Ok(vec![12]),     // iy
+            "u" => Ok(vec![16]),     // uw
+            "e" => Ok(vec![8]),      // eh
+            "o" => Ok(vec![13]),     // ow
+            "N" => Ok(vec![29]),     // n
+            "cl" => Ok(Vec::new()),  // geminate hold, not emitted
+            "ts" => Ok(vec![35, 33]),// t s
+            "sh" => Ok(vec![34]),    // sh
+            "ch" => Ok(vec![19]),    // ch
+            "j" => Ok(vec![25]),     // jh
+            "h" => Ok(vec![24]),     // hh
+            "r" => Ok(vec![32]),     // r
+            "k" => Ok(vec![26]),     // k
+            "g" => Ok(vec![23]),     // g
+            "s" => Ok(vec![33]),     // s
+            "z" => Ok(vec![40]),     // z
+            "t" => Ok(vec![35]),     // t
+            "d" => Ok(vec![20]),     // d
+            "n" => Ok(vec![29]),     // n
+            "b" => Ok(vec![18]),     // b
+            "p" => Ok(vec![31]),     // p
+            "m" => Ok(vec![28]),     // m
+            "y" => Ok(vec![39]),     // y
+            "w" => Ok(vec![38]),     // w
+            "f" => Ok(vec![22]),     // f
+            "v" => Ok(vec![37]),     // v
+            _ => Err(trimmed.to_string()),
+        };
+    }
+
+    // Exact bare Japanese romaji tokens emitted by `lyric_to_phonemes_ja`
+    match trimmed {
+        "a" => return Ok(vec![2]),       // aa
+        "i" => return Ok(vec![12]),      // iy
+        "u" => return Ok(vec![16]),      // uw
+        "e" => return Ok(vec![8]),       // eh
+        "o" => return Ok(vec![13]),      // ow
+        "N" => return Ok(vec![29]),      // n
+        "cl" => return Ok(Vec::new()),   // geminate hold, not emitted
+        "ts" => return Ok(vec![35, 33]), // t s
+        "j" => return Ok(vec![25]),      // jh
+        _ => {}
+    }
+
+    // OpenSing ARPAbet / Ursula 42-phoneme symbols (case-insensitive, stress digits stripped)
+    let stripped = trimmed.trim_end_matches(|c: char| c.is_ascii_digit());
+    let lower = stripped.to_ascii_lowercase();
+    match lower.as_str() {
+        "sp" | "sil" | "pau" => Ok(vec![PH_SIL]),
+        "ap" | "br" | "breath" => Ok(vec![PH_BR]),
+        "h" => Ok(vec![24]), // hh
+        other => PHONEMES
+            .iter()
+            .position(|&p| p == other)
+            .map(|id| vec![id])
+            .ok_or_else(|| trimmed.to_string()),
+    }
+}
+
+/// Lossy, panic-free wrapper returning Ursula 42-phoneme IDs (`vec![]` for `cl`/`ja_cl` or unknown tokens).
+pub fn opensing_token_to_ursula_ids(token: &str) -> Vec<usize> {
+    opensing_token_to_ursula_ids_checked(token).unwrap_or_default()
+}
+
+/// Convert a slice of OpenSing/JA/SV/Ursula phoneme symbols into `(ursula_ids, warnings)`.
+pub fn phonemes_to_ursula_ids(tokens: &[String]) -> (Vec<usize>, Vec<String>) {
+    let mut ids = Vec::with_capacity(tokens.len());
+    let mut warnings = Vec::new();
+    for tok in tokens {
+        match opensing_token_to_ursula_ids_checked(tok) {
+            Ok(mut mapped) => ids.append(&mut mapped),
+            Err(unknown) => warnings.push(format!(
+                "Unknown phoneme symbol '{}' skipped in 42-phoneme bridge",
+                unknown
+            )),
+        }
+    }
+    (ids, warnings)
+}
+
+// =============================================================================
+// Minimal Zero-Dependency RFC 8259 Parser for `g2p/{en,ja,sv}.json`
+// =============================================================================
+
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b) if b == expected => {
+                self.pos += 1;
+                Ok(())
+            }
+            Some(b) => Err(format!(
+                "expected '{}' at byte {}, found '{}'",
+                expected as char, self.pos, b as char
+            )),
+            None => Err(format!(
+                "expected '{}' at byte {}, found EOF",
+                expected as char, self.pos
+            )),
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated \\uXXXX escape".to_string());
+        }
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err(format!("invalid hex digit '{}' in \\u escape", b as char)),
+            };
+            val = (val << 4) | digit;
+        }
+        Ok(val)
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.expect_byte(b'"')?;
+        let mut out = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(out);
+            }
+            if b == b'\\' {
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| "truncated escape sequence".to_string())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err("unpaired high UTF-16 surrogate".to_string());
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low UTF-16 surrogate".to_string());
+                            }
+                            let cp = 0x10000
+                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| "invalid Unicode codepoint".to_string())?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("unpaired low UTF-16 surrogate".to_string());
+                        } else {
+                            let ch = char::from_u32(code as u32)
+                                .ok_or_else(|| "invalid Unicode codepoint".to_string())?;
+                            out.push(ch);
+                        }
+                    }
+                    other => {
+                        return Err(format!("invalid escape '\\{}' at byte {}", other as char, self.pos))
+                    }
+                }
+            } else if b < 0x20 {
+                return Err(format!("unescaped control character 0x{:02X}", b));
+            } else if b < 0x80 {
+                out.push(b as char);
+            } else {
+                // Re-decode a valid UTF-8 sequence starting at self.pos - 1.
+                let start = self.pos - 1;
+                let width = if b & 0xE0 == 0xC0 {
+                    2
+                } else if b & 0xF0 == 0xE0 {
+                    3
+                } else if b & 0xF8 == 0xF0 {
+                    4
+                } else {
+                    return Err(format!("invalid UTF-8 lead byte 0x{:02X}", b));
+                };
+                let end = start + width;
+                let slice = self
+                    .bytes
+                    .get(start..end)
+                    .ok_or_else(|| "truncated UTF-8 sequence".to_string())?;
+                let s = std::str::from_utf8(slice)
+                    .map_err(|_| "invalid UTF-8 sequence in JSON string".to_string())?;
+                out.push_str(s);
+                self.pos = end;
+            }
+        }
+        Err("unterminated JSON string".to_string())
+    }
+
+    fn parse_string_array(&mut self) -> Result<Vec<String>, String> {
+        self.expect_byte(b'[')?;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(items);
+        }
+        loop {
+            items.push(self.parse_string()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(items);
+                }
+                Some(b) => {
+                    return Err(format!(
+                        "expected ',' or ']' at byte {}, found '{}'",
+                        self.pos, b as char
+                    ))
+                }
+                None => return Err("unterminated JSON array".to_string()),
+            }
+        }
+    }
+}
+
+fn parse_override_json(json: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut cur = JsonCursor::new(json);
+    cur.expect_byte(b'{')?;
+    cur.skip_ws();
+    let mut map = BTreeMap::new();
+    if cur.peek() == Some(b'}') {
+        cur.pos += 1;
+        cur.skip_ws();
+        if cur.pos != cur.bytes.len() {
+            return Err("trailing characters after JSON object".to_string());
+        }
+        return Ok(map);
+    }
+    loop {
+        let key = cur.parse_string()?;
+        cur.expect_byte(b':')?;
+        let vals = cur.parse_string_array()?;
+        map.insert(key, vals);
+        cur.skip_ws();
+        match cur.peek() {
+            Some(b',') => {
+                cur.pos += 1;
+            }
+            Some(b'}') => {
+                cur.pos += 1;
+                cur.skip_ws();
+                if cur.pos != cur.bytes.len() {
+                    return Err("trailing characters after JSON object".to_string());
+                }
+                return Ok(map);
+            }
+            Some(b) => {
+                return Err(format!(
+                    "expected ',' or '}}' at byte {}, found '{}'",
+                    cur.pos, b as char
+                ))
+            }
+            None => return Err("unterminated JSON object".to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_existing_en_lexicon_and_override_precedence() {
+        assert_eq!(word_to_phonemes("midnight"), vec!["m", "ih", "d", "n", "ay", "t"]);
+        assert_eq!(word_to_phonemes("the"), vec!["dh", "ax"]);
+        assert_eq!(word_to_phonemes("she"), vec!["sh", "iy"]);
+        assert_eq!(lyrics_to_phonemes("sing the song").first(), Some(&"br"));
+
+        let ov = G2pOverrides::from_json_str(
+            "en",
+            r#"{"midnight": ["M", "AY", "T"], "through": ["TH", "R", "UW"], "coffee": ["K", "AO", "F", "IY"]}"#,
+        )
+        .expect("en override json parse failed");
+
+        let r1 = lyric_to_phonemes_lang("Midnight", "en", Some(&ov), None);
+        assert_eq!(r1.phonemes, vec!["M", "AY", "T"]);
+        assert!(r1.warnings.is_empty());
+
+        let r2 = lyric_to_phonemes_lang("through", "en", Some(&ov), None);
+        assert_eq!(r2.phonemes, vec!["TH", "R", "UW"]);
+
+        let r3 = lyric_to_phonemes_lang("coffee", "en", Some(&ov), None);
+        assert_eq!(r3.phonemes, vec!["K", "AO", "F", "IY"]);
+
+        // Explicit phonemes override even override dictionary and continuation tokens
+        let r4 = lyric_to_phonemes_lang("-", "en", Some(&ov), Some("K AO F"));
+        assert_eq!(r4.phonemes, vec!["K", "AO", "F"]);
+        assert!(!r4.is_continuation);
+
+        // Continuation marker with no explicit override
+        let r5 = lyric_to_phonemes_lang("-", "en", Some(&ov), None);
+        assert!(r5.is_continuation);
+        assert!(r5.phonemes.is_empty());
+    }
+
+    #[test]
+    fn test_ja_hiragana_katakana_digraphs_geminate_prolong_and_kanji_warning() {
+        assert_eq!(kata_to_hira("キャシュチョ"), "きゃしゅちょ");
+
+        let r1 = lyric_to_phonemes_ja("ひびけ", None);
+        assert_eq!(r1.phonemes, vec!["h", "i", "b", "i", "k", "e"]);
+        assert!(!r1.geminate_hold);
+        assert!(r1.warnings.is_empty());
+
+        let r2 = lyric_to_phonemes_ja("きゃしゅちょ", None);
+        assert_eq!(r2.phonemes, vec!["k", "y", "a", "sh", "u", "ch", "o"]);
+
+        // Katakana + digraph normalization
+        let r3 = lyric_to_phonemes_ja("シャ", None);
+        assert_eq!(r3.phonemes, vec!["sh", "a"]);
+
+        // Small tsu geminate marker & flag
+        let r4 = lyric_to_phonemes_ja("きって", None);
+        assert_eq!(r4.phonemes, vec!["k", "i", "cl", "t", "e"]);
+        assert!(r4.geminate_hold);
+
+        // `ん` + `ー` vowel prolongation
+        let r5 = lyric_to_phonemes_ja("ラーメン", None);
+        assert_eq!(r5.phonemes, vec!["r", "a", "a", "m", "e", "N"]);
+        assert!(r5.warnings.is_empty());
+
+        // Long-vowel collapsing option (`おう` -> `o o`, `えい` -> `e e`)
+        let r_raw = lyric_to_phonemes_ja_with_opts("おうえい", None, false);
+        assert_eq!(r_raw.phonemes, vec!["o", "u", "e", "i"]);
+        let r_col = lyric_to_phonemes_ja_with_opts("おうえい", None, true);
+        assert_eq!(r_col.phonemes, vec!["o", "o", "e", "e"]);
+
+        // Kanji warning instead of silent corruption
+        let r_kanji = lyric_to_phonemes_ja("愛", None);
+        assert_eq!(r_kanji.phonemes, vec!["a"]);
+        assert!(!r_kanji.warnings.is_empty());
+        assert!(r_kanji.warnings[0].contains("kanji"));
+
+        // JA override handles kanji cleanly without warning
+        let ov = G2pOverrides::from_json_str("ja", "{\"愛\": [\"a\", \"i\"]}")
+            .expect("ja override json parse failed");
+        let r_ov = lyric_to_phonemes_lang("愛", "ja", Some(&ov), None);
+        assert_eq!(r_ov.phonemes, vec!["a", "i"]);
+        assert!(r_ov.warnings.is_empty());
+
+        // Escaped unicode override key
+        let ov_u = G2pOverrides::from_json_str("ja", r#"{"\u3042\u3044": ["a", "i"]}"#)
+            .expect("escaped unicode json parse failed");
+        assert_eq!(ov_u.get("ja", "あい"), Some(&["a".to_string(), "i".to_string()][..]));
+    }
+
+    #[test]
+    fn test_sv_word_map_rules_and_overrides() {
+        assert_eq!(SWEDISH_WORD_MAP.len(), 27);
+        for &(word, expected) in &SWEDISH_WORD_MAP {
+            let res = lyric_to_phonemes_lang(word, "sv", None, None);
+            let exp: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+            assert_eq!(res.phonemes, exp, "SWEDISH_WORD_MAP mismatch for '{}'", word);
+            for p in &res.phonemes {
+                assert!(
+                    phoneme_to_id(p).is_some(),
+                    "Swedish phoneme '{}' for '{}' not in 42-phoneme set",
+                    p,
+                    word
+                );
+            }
+        }
+
+        // Case-insensitive + Unicode `å/ä/ö`
+        let r_caps = lyric_to_phonemes_sv("SNÄLLA", None);
+        assert_eq!(r_caps.phonemes, vec!["s", "n", "eh", "l", "aa"]);
+
+        // Rule fallback for unknown Swedish word
+        let r_oov = lyric_to_phonemes_sv("stjärnor", None);
+        assert_eq!(r_oov.phonemes[0], "sh");
+        for p in &r_oov.phonemes {
+            assert!(phoneme_to_id(p).is_some());
+        }
+
+        // Override beats SWEDISH_WORD_MAP
+        let ov = G2pOverrides::from_json_str("sv", r#"{"sol": ["s", "ao", "l"]}"#)
+            .expect("sv override parse failed");
+        let r_ov = lyric_to_phonemes_lang("sol", "sv", Some(&ov), None);
+        assert_eq!(r_ov.phonemes, vec!["s", "ao", "l"]);
+    }
+
+    #[test]
+    fn test_opensing_to_ursula_42_phoneme_bridge_and_json_errors() {
+        assert_eq!(opensing_token_to_ursula_ids("SP"), vec![PH_SIL]);
+        assert_eq!(opensing_token_to_ursula_ids("AP"), vec![PH_BR]);
+        assert_eq!(opensing_token_to_ursula_ids("H"), vec![24]);
+        assert_eq!(opensing_token_to_ursula_ids("AA1"), vec![2]);
+        assert_eq!(opensing_token_to_ursula_ids("ZH"), vec![41]);
+        assert_eq!(opensing_token_to_ursula_ids("ja_a"), vec![2]);
+        assert_eq!(opensing_token_to_ursula_ids("ja_i"), vec![12]);
+        assert_eq!(opensing_token_to_ursula_ids("ja_u"), vec![16]);
+        assert_eq!(opensing_token_to_ursula_ids("ja_e"), vec![8]);
+        assert_eq!(opensing_token_to_ursula_ids("ja_o"), vec![13]);
+        assert_eq!(opensing_token_to_ursula_ids("ja_N"), vec![29]);
+        assert_eq!(opensing_token_to_ursula_ids("ja_ts"), vec![35, 33]);
+        assert_eq!(opensing_token_to_ursula_ids("ja_j"), vec![25]);
+        assert_eq!(opensing_token_to_ursula_ids("ja_h"), vec![24]);
+        assert_eq!(opensing_token_to_ursula_ids("ja_cl"), Vec::<usize>::new());
+        assert_eq!(opensing_token_to_ursula_ids("cl"), Vec::<usize>::new());
+
+        // Unknown symbol safety: zero panics, returns Err / warning
+        assert!(opensing_token_to_ursula_ids_checked("UNKNOWN_XYZ").is_err());
+        assert!(opensing_token_to_ursula_ids("UNKNOWN_XYZ").is_empty());
+        let (ids, warns) = phonemes_to_ursula_ids(&[
+            "K".to_string(),
+            "NOPE".to_string(),
+            "ja_cl".to_string(),
+            "AO0".to_string(),
+        ]);
+        assert_eq!(ids, vec![26, 5]);
+        assert_eq!(warns.len(), 1);
+
+        // Malformed JSON error safety
+        assert!(G2pOverrides::from_json_str("en", "{bad}").is_err());
+        assert!(G2pOverrides::from_json_str("en", r#"{"a": "not-array"}"#).is_err());
+        assert!(G2pOverrides::from_json_str("en", r#"{"a": ["ok"]} trailing"#).is_err());
+        assert!(G2pOverrides::from_json_str("en", r#"["array"]"#).is_err());
+        assert!(G2pOverrides::from_json_str("en", r#"{"a": ["\uD800"]}"#).is_err());
+
+        // Directory loader (`g2p/{en,ja,sv}.json`)
+        let dir = std::env::temp_dir().join(format!("ursula-g2p-ov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir temp g2p dir");
+        std::fs::write(dir.join("en.json"), r#"{"hola": ["HH", "OW", "L", "AA"]}"#)
+            .expect("write en.json");
+        std::fs::write(dir.join("ja.json"), r#"{"ハシ": ["h", "a", "sh", "i"]}"#)
+            .expect("write ja.json");
+        std::fs::write(dir.join("sv.json"), r#"{"kaffe": ["k", "ae", "f", "eh"]}"#)
+            .expect("write sv.json");
+        let loaded = G2pOverrides::load_from_dir(&dir).expect("load_from_dir failed");
+        assert_eq!(
+            lyric_to_phonemes_lang("hola", "en", Some(&loaded), None).phonemes,
+            vec!["HH", "OW", "L", "AA"]
+        );
+        assert_eq!(
+            lyric_to_phonemes_lang("はし", "ja", Some(&loaded), None).phonemes,
+            vec!["h", "a", "sh", "i"]
+        );
+        assert_eq!(
+            lyric_to_phonemes_lang("kaffe", "sv", Some(&loaded), None).phonemes,
+            vec!["k", "ae", "f", "eh"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

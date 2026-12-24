@@ -1,12 +1,18 @@
 //! Pure-Rust Zero-Dependency `vox-neural` (`VOXFLOW1` + `VOXFLOW2` + `VOXNSF01` NSF-HiFiGAN + `VOXVOC01` HNM-Vocos)
 //! 48 kHz Neural Singing Voice Inference Engine.
 
+pub mod expression;
 pub mod f16;
 pub mod flow;
 pub mod flow2;
 pub mod g2p;
+pub mod json;
 pub mod nn;
 pub mod nsf;
+pub mod oscore;
+pub mod osing;
+pub mod synth_dsp;
+pub mod verify;
 pub mod vocos;
 pub mod wav;
 

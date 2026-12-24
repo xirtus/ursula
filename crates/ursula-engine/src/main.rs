@@ -1,25 +1,29 @@
-//! `vox-neural` CLI Binary — Pure-Rust Zero-Dependency 48 kHz Neural Singing Synthesizer.
+//! `ursula` (`vox-neural`) CLI Binary — Pure-Rust Zero-Dependency 48 kHz Neural & OpenSing v1 Synthesizer.
 //!
-//! Subcommands:
-//!   vox-neural sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> ["<lyrics>" <midi_csv>] <out.wav>
-//!       [--seed N] [--double-track] [--breath 0..1] [--tension -1..1] [--tempo BPM]
-//!       [--clean-studio 0..1] [--refine-steps N] [--refine-sigma F] [--phonemes-score "<lines>"]
-//!       (auto-detects `VOXFLOW2` vs `VOXFLOW1` and `VOXVOC01` vs `VOXNSF01`)
-//!   vox-neural play-note <vox_flow.bin> <vox_vocoder.bin> <singer> <vowel_ph> <midi> <dur_s> <out.wav>
-//!       [--breath F] [--tension F] [--seed N] [--double-track]
-//!       [--clean-studio F] [--refine-steps N] [--refine-sigma F]
-//!   vox-neural verify-flow2 <vox_flow2.bin> <frame_feats_f32.bin> <score_f0_f32.bin> <x0_f32.bin> <n_frames> <out_mel_f32.bin> <out_pros_f32.bin>
-//!       [--refine-steps N] [--refine-sigma F] [--seed N] [--frame-major]
-//!   vox-neural vocode-npy <vox_nsf.bin> <mel_f32.bin> <f0_f32.bin> <n_frames> <out.wav>
-//!       [--seed N]
-//!   vox-neural vocode-vocos <vox_vocos.bin> <mel_f32.bin> <f0_f32.bin> <n_frames> <out.wav>
-//!       [--seed N] [--noise-f32 <noise_f32.bin>]
+//! OpenSing v1 subcommands (each supports `--json`, exit `0` on success / `1` on error or verify failure):
+//!   ursula pack <voice-dir> <out.osing> [--json]
+//!   ursula validate <voice.osing> [--json]
+//!   ursula unpack <voice.osing> <out-dir> [--json]
+//!   ursula render <song.oscore> --voice <voice.osing> --out <out-dir> [--seed N] [--wav-format pcm16|pcm24|f32] [--json]
+//!   ursula verify <song.oscore> <track.wav> [--voice <voice.osing>] [--track <name>] [--preroll-sec F] [--quality] [--json]
+//!   ursula sing-take <take.npz|take.npy|take.json> --voice <voice.osing> --out <out.wav> [--wav-format pcm16|pcm24|f32] [--json]
+//!   ursula sing <take.npz|take.npy|take.json> --voice <voice.osing> --out <out.wav> [--wav-format pcm16|pcm24|f32] [--json]
+//!
+//! Legacy Ursula subcommands (preserved verbatim):
+//!   ursula sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> ["<lyrics>" <midi_csv>] <out.wav> [--wav-format pcm16|pcm24|f32]
+//!   ursula play-note <vox_flow.bin> <vox_vocoder.bin> <singer> <vowel_ph> <midi> <dur_s> <out.wav> [--wav-format pcm16|pcm24|f32]
+//!   ursula verify-flow2 <vox_flow2.bin> <frame_feats_f32.bin> <score_f0_f32.bin> <x0_f32.bin> <n_frames> <out_mel_f32.bin> <out_pros_f32.bin>
+//!   ursula vocode-npy <vox_nsf.bin> <mel_f32.bin> <f0_f32.bin> <n_frames> <out.wav>
+//!   ursula vocode-vocos <vox_vocos.bin> <mel_f32.bin> <f0_f32.bin> <n_frames> <out.wav>
 
 use std::env;
+use std::f64::consts::PI;
 use std::fs;
+use std::path::Path;
 use std::process;
 use std::time::Instant;
 
+use ursula_engine::expression::{generate_note_f0_curve_seeded, track_seed, SplitMix64};
 use ursula_engine::f16::{read_f32_vec, write_f32_slice};
 use ursula_engine::flow::{
     align_lyrics_and_midi, resolve_singer_id, FlowOutput, FlowParams, ScorePhoneme, VoxFlowModel,
@@ -29,9 +33,25 @@ use ursula_engine::flow2::{
     build_play_note_score, parse_phonemes_score, transpose_frame_to_channel, Flow2Params,
     VoxFlow2Model, VOXFLOW2_MAGIC,
 };
+use ursula_engine::g2p::{
+    is_pause_id, lyric_to_phonemes_lang, phonemes_to_ursula_ids, G2pOverrides, PH_BR, PH_SIL,
+};
+use ursula_engine::json::{self, Value as JsonValue};
 use ursula_engine::nsf::{VoxNsfModel, VOXNSF01_MAGIC};
-use ursula_engine::vocos::{VoxVocosModel, VOXVOC01_MAGIC};
-use ursula_engine::wav::{write_wav_mono, write_wav_stereo};
+use ursula_engine::oscore::{
+    is_vowel, midi_to_hz as midi_to_hz_f64, note_name_to_midi, parse_oscore_bytes, plan_timeline,
+    ArenaScratch, ArticulationTable, Score, Track, DEFAULT_TAIL_SEC, PREROLL_SEC,
+};
+use ursula_engine::osing::{
+    self, crc32, inflate_rfc1951, parse_zip, OsingArchive, DEFAULT_MAX_MEMBER_BYTES,
+    MANIFEST_NAME, VOICE_CONFIG_NAME, ZIP_METHOD_DEFLATED, ZIP_METHOD_STORED,
+};
+use ursula_engine::synth_dsp::{synth_track_dsp, DspDefaults, DspNote, DspProfile, DspTrackParams};
+use ursula_engine::verify::{verify_wav_file, VerifyConfig, VerifyNote};
+use ursula_engine::vocos::{VoxVocosModel, VOXVOC01_MAGIC, VOXVOC02_MAGIC};
+use ursula_engine::wav::{
+    write_wav_mono, write_wav_mono_format, write_wav_stereo_format, WavFormat,
+};
 
 enum AcousticModel {
     Flow1(VoxFlowModel),
@@ -50,24 +70,28 @@ struct AcousticSynthOpts {
 }
 
 impl AcousticModel {
-    fn from_file(path: &str) -> Result<Self, String> {
-        let data = fs::read(path)
-            .map_err(|e| format!("failed to read acoustic model file '{}': {}", path, e))?;
+    fn from_bytes(data: &[u8], label: &str) -> Result<Self, String> {
         if data.len() < 8 {
             return Err(format!(
-                "acoustic model file '{}' too short ({} bytes)",
-                path,
+                "acoustic model '{}' too short ({} bytes)",
+                label,
                 data.len()
             ));
         }
         match &data[0..8] {
-            m if m == VOXFLOW2_MAGIC => Ok(Self::Flow2(VoxFlow2Model::from_bytes(&data)?)),
-            m if m == VOXFLOW1_MAGIC => Ok(Self::Flow1(VoxFlowModel::from_bytes(&data)?)),
+            m if m == VOXFLOW2_MAGIC => Ok(Self::Flow2(VoxFlow2Model::from_bytes(data)?)),
+            m if m == VOXFLOW1_MAGIC => Ok(Self::Flow1(VoxFlowModel::from_bytes(data)?)),
             other => Err(format!(
                 "unknown acoustic model magic {:?} in '{}' (expected VOXFLOW2 or VOXFLOW1)",
-                other, path
+                other, label
             )),
         }
+    }
+
+    fn from_file(path: &str) -> Result<Self, String> {
+        let data = fs::read(path)
+            .map_err(|e| format!("failed to read acoustic model file '{}': {}", path, e))?;
+        Self::from_bytes(&data, path)
     }
 
     fn tag(&self) -> &'static str {
@@ -144,30 +168,42 @@ enum Vocoder {
 }
 
 impl Vocoder {
-    fn from_file(path: &str) -> Result<Self, String> {
-        let data = fs::read(path)
-            .map_err(|e| format!("failed to read vocoder file '{}': {}", path, e))?;
+    fn from_bytes(data: &[u8], label: &str) -> Result<Self, String> {
         if data.len() < 8 {
             return Err(format!(
-                "vocoder file '{}' too short ({} bytes)",
-                path,
+                "vocoder '{}' too short ({} bytes)",
+                label,
                 data.len()
             ));
         }
         match &data[0..8] {
-            m if m == VOXVOC01_MAGIC => Ok(Self::Vocos(VoxVocosModel::from_bytes(&data)?)),
-            m if m == VOXNSF01_MAGIC => Ok(Self::Nsf(VoxNsfModel::from_bytes(&data)?)),
+            m if m == VOXVOC01_MAGIC || m == VOXVOC02_MAGIC => {
+                Ok(Self::Vocos(VoxVocosModel::from_bytes(data)?))
+            }
+            m if m == VOXNSF01_MAGIC => Ok(Self::Nsf(VoxNsfModel::from_bytes(data)?)),
             other => Err(format!(
-                "unknown vocoder magic {:?} in '{}' (expected VOXVOC01 or VOXNSF01)",
-                other, path
+                "unknown vocoder magic {:?} in '{}' (expected VOXVOC01, VOXVOC02, or VOXNSF01)",
+                other, label
             )),
         }
+    }
+
+    fn from_file(path: &str) -> Result<Self, String> {
+        let data = fs::read(path)
+            .map_err(|e| format!("failed to read vocoder file '{}': {}", path, e))?;
+        Self::from_bytes(&data, path)
     }
 
     fn tag(&self) -> &'static str {
         match self {
             Self::Nsf(_) => "VOXNSF01",
-            Self::Vocos(_) => "VOXVOC01",
+            Self::Vocos(m) => {
+                if m.header.is_v2() {
+                    "VOXVOC02"
+                } else {
+                    "VOXVOC01"
+                }
+            }
         }
     }
 
@@ -204,13 +240,13 @@ fn validate_model_pair(
     acoustic: &AcousticModel,
     vocoder: &Vocoder,
     singer_id: usize,
-    flow_path: &str,
+    flow_label: &str,
 ) -> Result<(), String> {
     if singer_id >= acoustic.n_singers() {
         return Err(format!(
             "singer_id {} out of range for model '{}' (n_singers={})",
             singer_id,
-            flow_path,
+            flow_label,
             acoustic.n_singers()
         ));
     }
@@ -239,6 +275,7 @@ fn render_and_write_wav(
     score: &[ScorePhoneme],
     opts: &AcousticSynthOpts,
     double_track: bool,
+    wav_format: WavFormat,
     out_wav: &str,
     t0: Instant,
 ) -> Result<(), String> {
@@ -258,13 +295,14 @@ fn render_and_write_wav(
         };
         let flow_r = acoustic.infer_score(score, &opts_r)?;
         let wav_r = vocoder.vocode(&flow_r.mel, &flow_r.f0_hz, seed_r)?;
-        write_wav_stereo(out_wav, &wav_l, &wav_r, sr)?;
+        write_wav_stereo_format(out_wav, &wav_l, &wav_r, sr, wav_format)?;
         let dur_s = (wav_l.len().max(wav_r.len()) as f64) / (sr as f64);
         let elapsed = t0.elapsed().as_secs_f64();
         println!(
-            "Synthesized stereo double-track [{}+{}] -> {} ({:.2}s @ {} Hz, {} frames, RTF={:.3}x)",
+            "Synthesized stereo double-track [{}+{}] ({}) -> {} ({:.2}s @ {} Hz, {} frames, RTF={:.3}x)",
             acoustic.tag(),
             vocoder.tag(),
+            wav_format.as_str(),
             out_wav,
             dur_s,
             sr,
@@ -272,13 +310,14 @@ fn render_and_write_wav(
             elapsed / dur_s.max(1e-6)
         );
     } else {
-        write_wav_mono(out_wav, &wav_l, sr)?;
+        write_wav_mono_format(out_wav, &wav_l, sr, wav_format)?;
         let dur_s = (wav_l.len() as f64) / (sr as f64);
         let elapsed = t0.elapsed().as_secs_f64();
         println!(
-            "Synthesized mono [{}+{}] -> {} ({:.2}s @ {} Hz, {} frames, RTF={:.3}x)",
+            "Synthesized mono [{}+{}] ({}) -> {} ({:.2}s @ {} Hz, {} frames, RTF={:.3}x)",
             acoustic.tag(),
             vocoder.tag(),
+            wav_format.as_str(),
             out_wav,
             dur_s,
             sr,
@@ -291,12 +330,44 @@ fn render_and_write_wav(
 
 fn print_usage() {
     eprintln!(
-        "vox-neural — Pure-Rust Zero-Dependency VOXFLOW2 / VOXFLOW1 + VOXVOC01 / VOXNSF01 48 kHz Singing Engine\n\
+        "ursula — Pure-Rust Zero-Dependency OpenSing v1 & VOXFLOW2/VOXFLOW1 + VOXVOC01/VOXVOC02/VOXNSF01 48 kHz Singing Engine\n\
          \n\
-         USAGE:\n\
-           vox-neural sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> \"<lyrics>\" <midi_csv> <out.wav> [OPTIONS]\n\
-           vox-neural sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> <out.wav> --phonemes-score \"<lines>\" [OPTIONS]\n\
-               Auto-detects VOXFLOW2 vs VOXFLOW1 and VOXVOC01 vs VOXNSF01.\n\
+         OPENSING v1 USAGE (all accept --json, exit 0 on ok / 1 on error or verify failure):\n\
+           ursula pack <voice-dir> <out.osing> [--json]\n\
+               Pack a voicebank directory into a verified opensing/v1 .osing archive (ZIP_STORED binaries).\n\
+           ursula validate <voice.osing> [--json]\n\
+               Validate manifest, stats, path safety, SHA256SUMS.json, and backend layout.\n\
+           ursula unpack <voice.osing> <out-dir> [--json]\n\
+               Safely extract a .osing archive with zip-slip protection.\n\
+           ursula render <song.oscore> --voice <voice.osing> --out <out-dir> [OPTIONS]\n\
+               Render .oscore (YAML or JSON) stems + stereo mix.wav with 1.0s preroll.\n\
+               --seed N                  Deterministic PRNG seed (default: 42)\n\
+               --wav-format FMT          Output WAV format: pcm16|pcm24|f32 (default: pcm16)\n\
+               --clean-studio 0..1       Override ursula-hnm studio cleanliness\n\
+               --refine-steps N          Override ursula-hnm RK2 shallow-flow steps\n\
+               --refine-sigma F          Override ursula-hnm shallow-flow init noise sigma\n\
+               --json                    Emit structured JSON report on stdout\n\
+           ursula verify <song.oscore> <track.wav> [OPTIONS]\n\
+               Verify pitch/range/silence/clipping via MPM-FFT (60..1200 Hz).\n\
+               --voice <voice.osing>     Voicebank for range and articulation vowel spans\n\
+               --track <name>            Track name (default: lead; resolves derive_from chains)\n\
+               --preroll-sec F           Leading preroll offset in seconds (default: 1.0)\n\
+               --pitch-tol F             Pitch error tolerance in cents (default: 45.0)\n\
+               --fmin F --fmax F         Pitch tracker bounds in Hz (default: 60..1200)\n\
+               --ref <ref.wav>           Reference WAV for ZCR ratio comparison\n\
+               --quality                 Include Phase 0 quality metrics (ZCR, HNR, tilt, 7 bands)\n\
+               --refine-steps N --refine-sigma F  Echo render settings into JSON report\n\
+               --json                    Emit structured JSON report on stdout\n\
+           ursula sing-take <take.npz|take.npy|take.json> --voice <voice.osing> --out <out.wav> [OPTIONS]\n\
+               Render a frame-level take (no preroll) using an ursula-hnm .osing archive.\n\
+               --seed N --wav-format pcm16|pcm24|f32 --clean-studio F --refine-steps N --refine-sigma F --json\n\
+         \n\
+         LEGACY USAGE:\n\
+           ursula sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> \"<lyrics>\" <midi_csv> <out.wav> [OPTIONS]\n\
+           ursula sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> <out.wav> --phonemes-score \"<lines>\" [OPTIONS]\n\
+           ursula sing <take.npz|take.npy|take.json> --voice <voice.osing> --out <out.wav> [OPTIONS]\n\
+               Auto-detects VOXFLOW2 vs VOXFLOW1 and VOXVOC01/VOXVOC02 vs VOXNSF01.\n\
+               When --voice is present, routes directly to sing-take.\n\
                --seed N                  Deterministic PRNG seed (default: 42)\n\
                --double-track            Render stereo double-tracked takes using 2 distinct retake seeds\n\
                --breath 0..1             Breathiness control in [0, 1] (default: 0.2)\n\
@@ -304,26 +375,1777 @@ fn print_usage() {
                --tempo BPM               Score tempo in BPM (default: 100.0)\n\
                --clean-studio 0..1       VOXFLOW2 studio cleanliness control (default: 1.0)\n\
                --refine-steps N          VOXFLOW2 RK2 shallow-flow steps (default: 8; 0 = base_mel only)\n\
-               --refine-sigma F          VOXFLOW2 shallow-flow init noise sigma (default: 0.20)\n\
+               --refine-sigma F          VOXFLOW2 shallow-flow init noise sigma (default: 0.08)\n\
+               --wav-format FMT          Output WAV format: pcm16|pcm24|f32 (default: pcm16)\n\
                --phonemes-score \"<...>\"  Explicit phoneme score ('ph1 ph2 ... <midi> <dur_s>; ...')\n\
          \n\
-           vox-neural play-note <vox_flow.bin> <vox_vocoder.bin> <singer> <vowel_ph> <midi> <dur_s> <out.wav> [OPTIONS]\n\
+           ursula play-note <vox_flow.bin> <vox_vocoder.bin> <singer> <vowel_ph> <midi> <dur_s> <out.wav> [OPTIONS]\n\
                Playable sustained vocal note ('aa', 'iy', 'uw', 'm', 'sh aa', 's iy', etc.).\n\
-               --breath F --tension F --seed N --double-track --clean-studio F --refine-steps N --refine-sigma F\n\
+               --breath F --tension F --seed N --double-track --clean-studio F --refine-steps N --refine-sigma F --wav-format pcm16|pcm24|f32\n\
          \n\
-           vox-neural verify-flow2 <vox_flow2.bin> <frame_feats_f32.bin> <score_f0_f32.bin> <x0_f32.bin> <n_frames> <out_mel_f32.bin> <out_pros_f32.bin> [OPTIONS]\n\
+           ursula verify-flow2 <vox_flow2.bin> <frame_feats_f32.bin> <score_f0_f32.bin> <x0_f32.bin> <n_frames> <out_mel_f32.bin> <out_pros_f32.bin> [OPTIONS]\n\
                Deterministic PyTorch-vs-Rust VOXFLOW2 parity harness (frame_feats is [cond_in_dim, n_frames] channel-major).\n\
-               --refine-steps N (default: 8) --refine-sigma F (default: 0.20) --seed N (default: 42) --frame-major\n\
+               --refine-steps N (default: 8) --refine-sigma F (default: 0.08) --seed N (default: 42) --frame-major\n\
          \n\
-           vox-neural vocode-npy <vox_nsf.bin> <mel_f32.bin> <f0_f32.bin> <n_frames> <out.wav> [--seed N]\n\
+           ursula vocode-npy <vox_nsf.bin> <mel_f32.bin> <f0_f32.bin> <n_frames> <out.wav> [--seed N]\n\
                Vocode raw little-endian f32 mel [80, n_frames] + f0 [n_frames] via VOXNSF01 into 48 kHz WAV.\n\
          \n\
-           vox-neural vocode-vocos <vox_vocos.bin> <mel_f32.bin> <f0_f32.bin> <n_frames> <out.wav> [--seed N] [--noise-f32 <noise_f32.bin>]\n\
-               Vocode raw little-endian f32 mel [n_mels, n_frames] + f0 [n_frames] via VOXVOC01 into 48 kHz WAV."
+           ursula vocode-vocos <vox_vocos.bin> <mel_f32.bin> <f0_f32.bin> <n_frames> <out.wav> [--seed N] [--noise-f32 <noise_f32.bin>]\n\
+               Vocode raw little-endian f32 mel [n_mels, n_frames] + f0 [n_frames] via VOXVOC01/VOXVOC02 into 48 kHz WAV."
     );
 }
 
-fn cmd_sing(args: &[String]) -> Result<(), String> {
+fn emit_json_ok(val: &JsonValue) {
+    println!("{}", json::to_string_pretty_sorted(val));
+}
+
+fn emit_json_err(err: &str) {
+    let v = JsonValue::Object(vec![
+        ("ok".to_string(), JsonValue::Bool(false)),
+        ("error".to_string(), JsonValue::String(err.to_string())),
+    ]);
+    println!("{}", json::to_string_compact(&v));
+}
+
+fn round3(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    }
+}
+
+fn safe_track_filename(name: &str) -> Result<String, String> {
+    if name.is_empty() {
+        return Err("track name cannot be empty".to_string());
+    }
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            return Err(format!(
+                "unsafe track name {:?} (only ASCII letters, digits, '_', '-' allowed)",
+                name
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn load_g2p_overrides_from_archive(
+    archive: &OsingArchive,
+    warnings: &mut Vec<String>,
+) -> Result<G2pOverrides, String> {
+    let mut overrides = G2pOverrides::new();
+    for (lang, member) in [
+        ("en", "g2p/en.json"),
+        ("ja", "g2p/ja.json"),
+        ("sv", "g2p/sv.json"),
+    ] {
+        if archive.contains(member) {
+            let bytes = archive.read_member_bytes(member)?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|e| format!("invalid UTF-8 in archive member '{member}': {e}"))?;
+            match overrides.load_lang_json(lang, text) {
+                Ok(_) => {}
+                Err(e) => warnings.push(format!("failed to load {member}: {e}")),
+            }
+        }
+    }
+    Ok(overrides)
+}
+
+fn load_archive_or_disk_model(
+    archive: &OsingArchive,
+    member_or_path: &str,
+) -> Result<Option<(Vec<u8>, String)>, String> {
+    if archive.contains(member_or_path) {
+        let bytes = archive.read_member_bytes(member_or_path)?;
+        return Ok(Some((bytes.into_owned(), member_or_path.to_string())));
+    }
+    let p = Path::new(member_or_path);
+    if p.is_file() {
+        let bytes = fs::read(p)
+            .map_err(|e| format!("failed to read external model '{}': {}", member_or_path, e))?;
+        return Ok(Some((bytes, member_or_path.to_string())));
+    }
+    Ok(None)
+}
+
+fn load_ursula_hnm_models(
+    archive: &OsingArchive,
+    voice_cfg: &JsonValue,
+    singer_id: usize,
+) -> Result<(AcousticModel, Vocoder, String), String> {
+    let routing = voice_cfg.get("routing");
+    let mut acoustic_candidates: Vec<String> = Vec::new();
+    if let Some(r) = routing {
+        if singer_id <= 21 {
+            if let Some(p) = r.get("model22").and_then(JsonValue::as_str) {
+                acoustic_candidates.push(p.to_string());
+            }
+        } else if let Some(p) = r.get("model29").and_then(JsonValue::as_str) {
+            acoustic_candidates.push(p.to_string());
+        }
+    }
+    if let Some(p) = voice_cfg
+        .get("acousticModel")
+        .or_else(|| voice_cfg.get("acousticPath"))
+        .and_then(JsonValue::as_str)
+    {
+        acoustic_candidates.push(p.to_string());
+    }
+    if singer_id <= 21 {
+        acoustic_candidates.push("model/acoustic_22.bin".to_string());
+    } else {
+        acoustic_candidates.push("model/acoustic_29.bin".to_string());
+    }
+    acoustic_candidates.push("model/acoustic.bin".to_string());
+    acoustic_candidates.push("model/acoustic_29.bin".to_string());
+    acoustic_candidates.push("model/acoustic_22.bin".to_string());
+
+    let mut loaded_acoustic: Option<(AcousticModel, String)> = None;
+    for cand in &acoustic_candidates {
+        if let Some((bytes, label)) = load_archive_or_disk_model(archive, cand)? {
+            let model = AcousticModel::from_bytes(&bytes, &label)?;
+            if singer_id < model.n_singers() {
+                loaded_acoustic = Some((model, label));
+                break;
+            }
+        }
+    }
+    let (acoustic, acoustic_label) = loaded_acoustic.ok_or_else(|| {
+        format!(
+            "no compatible ursula-hnm acoustic model found for singer_id={singer_id} (tried {:?})",
+            acoustic_candidates
+        )
+    })?;
+
+    let mut vocoder_candidates: Vec<String> = Vec::new();
+    if let Some(p) = voice_cfg
+        .get("vocoderModel")
+        .or_else(|| voice_cfg.get("vocoderPath"))
+        .and_then(JsonValue::as_str)
+    {
+        vocoder_candidates.push(p.to_string());
+    }
+    vocoder_candidates.push("model/vocoder.bin".to_string());
+
+    let mut loaded_vocoder: Option<Vocoder> = None;
+    for cand in &vocoder_candidates {
+        if let Some((bytes, label)) = load_archive_or_disk_model(archive, cand)? {
+            loaded_vocoder = Some(Vocoder::from_bytes(&bytes, &label)?);
+            break;
+        }
+    }
+    let vocoder = loaded_vocoder.ok_or_else(|| {
+        format!(
+            "no ursula-hnm vocoder model found (tried {:?})",
+            vocoder_candidates
+        )
+    })?;
+
+    validate_model_pair(&acoustic, &vocoder, singer_id, &acoustic_label)?;
+    Ok((acoustic, vocoder, acoustic_label))
+}
+
+fn resolve_voice_singer_id(voice_cfg: &JsonValue, singer_override: Option<&str>) -> Result<usize, String> {
+    if let Some(ov) = singer_override {
+        return resolve_singer_id(ov);
+    }
+    if let Some(id) = voice_cfg.get("singerId").and_then(JsonValue::as_usize) {
+        return Ok(id);
+    }
+    if let Some(slug) = voice_cfg.get("singerSlug").and_then(JsonValue::as_str) {
+        return resolve_singer_id(slug);
+    }
+    Ok(0)
+}
+
+fn parse_voice_range(manifest: &JsonValue) -> Result<Option<(i32, i32)>, String> {
+    let Some(range_val) = manifest.get("range") else {
+        return Ok(None);
+    };
+    if range_val.is_null() {
+        return Ok(None);
+    }
+    let arr = range_val
+        .as_array()
+        .ok_or_else(|| "opensing.json 'range' must be a 2-element array".to_string())?;
+    if arr.len() != 2 {
+        return Err("opensing.json 'range' must contain exactly 2 pitch names".to_string());
+    }
+    let lo_name = arr[0]
+        .as_str()
+        .ok_or_else(|| "opensing.json 'range[0]' must be a string".to_string())?;
+    let hi_name = arr[1]
+        .as_str()
+        .ok_or_else(|| "opensing.json 'range[1]' must be a string".to_string())?;
+    Ok(Some((
+        note_name_to_midi(lo_name)?,
+        note_name_to_midi(hi_name)?,
+    )))
+}
+
+fn apply_peak_safety_mono(samples: &mut [f32]) {
+    let mut peak = 0.0f32;
+    for s in samples.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+        } else {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+    }
+    if peak > 0.92 {
+        let g = 0.89 / peak;
+        for s in samples.iter_mut() {
+            *s *= g;
+        }
+    }
+}
+
+fn apply_peak_safety_stereo(left: &mut [f32], right: &mut [f32]) {
+    let mut peak = 0.0f32;
+    for s in left.iter_mut().chain(right.iter_mut()) {
+        if !s.is_finite() {
+            *s = 0.0;
+        } else {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+    }
+    if peak > 0.92 {
+        let g = 0.89 / peak;
+        for s in left.iter_mut().chain(right.iter_mut()) {
+            *s *= g;
+        }
+    }
+}
+
+fn prepend_zeros(samples: Vec<f32>, count: usize) -> Vec<f32> {
+    if count == 0 {
+        return samples;
+    }
+    let mut out = Vec::with_capacity(count.saturating_add(samples.len()));
+    out.resize(count, 0.0);
+    out.extend_from_slice(&samples);
+    out
+}
+
+// ============================================================================
+// OpenSing v1 Subcommands
+// ============================================================================
+
+fn cmd_pack(args: &[String]) -> Result<i32, String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut want_json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => want_json = true,
+            other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
+            pos => positional.push(pos),
+        }
+    }
+    if positional.len() != 2 {
+        return Err("usage: ursula pack <voice-dir> <out.osing> [--json]".to_string());
+    }
+    let report = osing::pack_osing(Path::new(positional[0]), Path::new(positional[1]))?;
+    if want_json {
+        emit_json_ok(&report.to_json());
+    } else {
+        println!(
+            "Packed {} files (models={}, art={}) -> {}",
+            report.files, report.stats.models, report.stats.art_assets, report.path
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_validate(args: &[String]) -> Result<i32, String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut want_json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => want_json = true,
+            other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
+            pos => positional.push(pos),
+        }
+    }
+    if positional.len() != 1 {
+        return Err("usage: ursula validate <voice.osing> [--json]".to_string());
+    }
+    let report = osing::validate_osing(Path::new(positional[0]))?;
+    if want_json {
+        emit_json_ok(&report.to_json());
+    } else if report.ok {
+        println!(
+            "VALID {} (id={}, backend={}, warnings={})",
+            positional[0],
+            report.id,
+            report.backend,
+            report.warnings.len()
+        );
+        for w in &report.warnings {
+            eprintln!("warning: {w}");
+        }
+    } else {
+        eprintln!(
+            "INVALID {} ({} error(s))",
+            positional[0],
+            report.errors.len()
+        );
+        for e in &report.errors {
+            eprintln!("error: {e}");
+        }
+    }
+    Ok(if report.ok { 0 } else { 1 })
+}
+
+fn cmd_unpack(args: &[String]) -> Result<i32, String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut want_json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => want_json = true,
+            other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
+            pos => positional.push(pos),
+        }
+    }
+    if positional.len() != 2 {
+        return Err("usage: ursula unpack <voice.osing> <out-dir> [--json]".to_string());
+    }
+    let report = osing::unpack_osing(Path::new(positional[0]), Path::new(positional[1]))?;
+    if want_json {
+        emit_json_ok(&report.to_json());
+    } else {
+        println!("Unpacked {} files -> {}", report.files, report.path);
+    }
+    Ok(0)
+}
+
+fn render_track_formant_dsp(
+    score: &Score,
+    resolved: &Track,
+    sr: u32,
+    profile: &DspProfile,
+    g2p_overrides: &G2pOverrides,
+    track_seed_val: u64,
+) -> Vec<f32> {
+    let preroll_samples = (PREROLL_SEC * sr as f64).round().max(0.0) as usize;
+    let delay_samples = if resolved.delay_ms.is_finite() && resolved.delay_ms > 0.0 {
+        (resolved.delay_ms * 0.001 * sr as f64).round().max(0.0) as usize
+    } else {
+        0
+    };
+    if resolved.notes.is_empty() {
+        return vec![0.0f32; preroll_samples.saturating_add(delay_samples)];
+    }
+
+    let defaults = DspDefaults {
+        mode: score.defaults.mode.clone(),
+        vibrato: score.defaults.vibrato,
+        breathiness: score.defaults.breathiness,
+        tension: score.defaults.tension,
+        gender: score.defaults.gender,
+        auto_pitch: score.defaults.auto_pitch,
+    };
+    let dsp_notes: Vec<DspNote> = resolved
+        .notes
+        .iter()
+        .map(|n| {
+            let ph_override = if n.phonemes.is_empty() {
+                None
+            } else {
+                Some(n.phonemes.join(" "))
+            };
+            DspNote {
+                start_beat: n.start_beat(),
+                duration: n.duration,
+                midi: n.midi,
+                lyric: n.lyric.clone(),
+                lang: n.lang.clone(),
+                mode: n.mode.clone(),
+                phonemes: ph_override,
+                vibrato: n.vibrato,
+                breathiness: n.breathiness,
+                tension: n.tension,
+                gender: n.gender,
+                flip: n.flip,
+                scoop: n.scoop,
+                gain_db: n.gain_db,
+            }
+        })
+        .collect();
+    // `resolved.notes` are already transposed by `Score::resolve_track`; pass transpose = 0.
+    let tp = DspTrackParams {
+        detune_cents: resolved.detune_cents,
+        gender_offset: resolved.gender_offset,
+        transpose: 0,
+        seed: track_seed_val,
+    };
+    let body = synth_track_dsp(
+        &dsp_notes,
+        score.bpm,
+        sr,
+        &defaults,
+        profile,
+        Some(g2p_overrides),
+        &tp,
+    );
+    prepend_zeros(body, preroll_samples.saturating_add(delay_samples))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_track_ursula_hnm(
+    score: &Score,
+    resolved: &Track,
+    acoustic: &AcousticModel,
+    vocoder: &Vocoder,
+    art: &ArticulationTable,
+    g2p_overrides: &G2pOverrides,
+    opts: &AcousticSynthOpts,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<f32>, String> {
+    let sr = vocoder.sample_rate() as u32;
+    let hop = vocoder.hop_length();
+    let frame_sec = art.target_frame_sec;
+    let preroll_samples = (PREROLL_SEC * sr as f64).round().max(0.0) as usize;
+    let delay_samples = if resolved.delay_ms.is_finite() && resolved.delay_ms > 0.0 {
+        (resolved.delay_ms * 0.001 * sr as f64).round().max(0.0) as usize
+    } else {
+        0
+    };
+    if resolved.notes.is_empty() {
+        warnings.push(format!("track '{}' has no notes; emitted silence", resolved.name));
+        return Ok(vec![0.0f32; preroll_samples.saturating_add(delay_samples)]);
+    }
+
+    let mut arena = ArenaScratch::with_capacity(resolved.notes.len());
+    let mut g2p_warn_seen: Vec<String> = Vec::new();
+    let timeline = plan_timeline(
+        &resolved.notes,
+        score.bpm,
+        art,
+        0.0,
+        DEFAULT_TAIL_SEC,
+        &mut arena,
+        |lyric, lang| {
+            let res = lyric_to_phonemes_lang(lyric, lang, Some(g2p_overrides), None);
+            for w in res.warnings {
+                if !g2p_warn_seen.contains(&w) {
+                    g2p_warn_seen.push(w);
+                }
+            }
+            res.phonemes
+        },
+    );
+    warnings.extend(g2p_warn_seen);
+
+    if timeline.phonemes.is_empty() {
+        return Ok(vec![0.0f32; preroll_samples.saturating_add(delay_samples)]);
+    }
+
+    // Build exact ScorePhoneme sequence from planned timeline spans (duration net disabled).
+    let mut score_ph: Vec<ScorePhoneme> = Vec::with_capacity(timeline.phonemes.len());
+    let mut ph_warn_seen: Vec<String> = Vec::new();
+    for (idx, span) in timeline.phonemes.iter().enumerate() {
+        let len_frames = (span.end - span.start).max(1) as f64;
+        let mid_frame = span.start + (span.end - span.start) / 2;
+        let (ids, w_list) = phonemes_to_ursula_ids(std::slice::from_ref(&span.token));
+        for w in w_list {
+            if !ph_warn_seen.contains(&w) {
+                ph_warn_seen.push(w);
+            }
+        }
+        let mapped_ids: Vec<usize> = if ids.is_empty() {
+            // Skip unmapped / geminate-only markers while retaining timing via silence if needed
+            vec![PH_SIL]
+        } else {
+            ids
+        };
+        let pitch_midi = timeline
+            .pitches
+            .iter()
+            .find(|p| mid_frame >= p.start && mid_frame < p.end)
+            .map(|p| p.midi as f32)
+            .unwrap_or(0.0);
+        let note_idx = timeline
+            .spans
+            .iter()
+            .find(|ns| mid_frame >= ns.start && mid_frame < ns.end)
+            .map(|ns| ns.note_index)
+            .unwrap_or(0);
+        let is_last = idx + 1 == timeline.phonemes.len();
+        let dur_each_s = ((len_frames * frame_sec) / mapped_ids.len() as f64) as f32;
+        for ph_id in mapped_ids {
+            let midi_val = if is_pause_id(ph_id) { 0.0 } else { pitch_midi };
+            score_ph.push(ScorePhoneme {
+                ph_id,
+                midi: midi_val,
+                base_dur_s: dur_each_s.max(0.01),
+                note_dur_s: (len_frames * frame_sec) as f32,
+                stress: if is_pause_id(ph_id) { 0.0 } else { 1.0 },
+                is_phrase_end: is_last,
+                note_index: note_idx,
+            });
+        }
+    }
+    warnings.extend(ph_warn_seen);
+
+    if score_ph.is_empty() {
+        return Ok(vec![0.0f32; preroll_samples.saturating_add(delay_samples)]);
+    }
+
+    let mut flow = acoustic.infer_score(&score_ph, opts)?;
+
+    // Apply expressive OpenSing F0 curves (deadpan/vibrato/scoop/flip/detune) on voiced frames
+    // inside each planned note span, preserving exact frame count.
+    let mut rng = SplitMix64::new(opts.seed);
+    let mut gain_per_frame = vec![1.0f32; flow.n_frames];
+    let mut frame_cursor = 0usize;
+    let mut ph_start_frames: Vec<usize> = Vec::with_capacity(score_ph.len());
+    for sp in &score_ph {
+        ph_start_frames.push(frame_cursor);
+        let nf = ((sp.base_dur_s / frame_sec as f32).round() as usize).max(2);
+        frame_cursor = frame_cursor.saturating_add(nf);
+    }
+    for sp_idx in 0..score_ph.len() {
+        let sp = &score_ph[sp_idx];
+        let f_start = ph_start_frames[sp_idx];
+        let f_end = ph_start_frames
+            .get(sp_idx + 1)
+            .copied()
+            .unwrap_or(flow.n_frames)
+            .min(flow.n_frames);
+        let nf = f_end.saturating_sub(f_start);
+        if nf == 0 || is_pause_id(sp.ph_id) {
+            continue;
+        }
+        if let Some(note) = resolved.notes.get(sp.note_index) {
+            let prev_n = sp.note_index.checked_sub(1).and_then(|i| resolved.notes.get(i));
+            let next_n = resolved.notes.get(sp.note_index + 1);
+            let curve = generate_note_f0_curve_seeded(
+                note,
+                prev_n,
+                next_n,
+                nf,
+                frame_sec,
+                &score.defaults,
+                resolved.detune_cents,
+                0, // already transposed by resolve_track
+                &mut rng,
+                0.0,
+            );
+            let g_lin = 10.0_f64.powf(note.gain_db / 20.0) as f32;
+            for (k, hz) in curve.into_iter().enumerate() {
+                let idx = f_start + k;
+                if idx < flow.f0_hz.len() && flow.f0_hz[idx] > 0.0 && hz.is_finite() && hz > 0.0 {
+                    flow.f0_hz[idx] = hz as f32;
+                }
+                if idx < gain_per_frame.len() {
+                    gain_per_frame[idx] = g_lin;
+                }
+            }
+        }
+    }
+
+    let mut wav = vocoder.vocode(&flow.mel, &flow.f0_hz, opts.seed)?;
+    for (frame_idx, &g) in gain_per_frame.iter().enumerate() {
+        if (g - 1.0).abs() > 1e-4 {
+            let s0 = frame_idx * hop;
+            let s1 = (s0 + hop).min(wav.len());
+            for s in &mut wav[s0..s1] {
+                *s *= g;
+            }
+        }
+    }
+    apply_peak_safety_mono(&mut wav);
+    Ok(prepend_zeros(wav, preroll_samples.saturating_add(delay_samples)))
+}
+
+fn cmd_render(args: &[String]) -> Result<i32, String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut voice_path: Option<&str> = None;
+    let mut out_dir_str: Option<&str> = None;
+    let mut seed: u64 = 42;
+    let mut wav_format = WavFormat::Pcm16;
+    let mut clean_override: Option<f32> = None;
+    let mut refine_steps_override: Option<usize> = None;
+    let mut refine_sigma_override: Option<f32> = None;
+    let mut want_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--voice" => {
+                i += 1;
+                voice_path = Some(args.get(i).ok_or("--voice requires a path")?.as_str());
+            }
+            "--out" => {
+                i += 1;
+                out_dir_str = Some(args.get(i).ok_or("--out requires a directory path")?.as_str());
+            }
+            "--seed" => {
+                i += 1;
+                let v = args.get(i).ok_or("--seed requires an integer")?;
+                seed = v.parse::<u64>().map_err(|_| format!("invalid --seed '{v}'"))?;
+            }
+            "--wav-format" | "--format" => {
+                i += 1;
+                let v = args.get(i).ok_or("--wav-format requires pcm16|pcm24|f32")?;
+                wav_format = WavFormat::from_str_name(v)?;
+            }
+            "--clean-studio" => {
+                i += 1;
+                let v = args.get(i).ok_or("--clean-studio requires a float")?;
+                clean_override = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --clean-studio '{v}'"))?
+                        .clamp(0.0, 1.0),
+                );
+            }
+            "--refine-steps" => {
+                i += 1;
+                let v = args.get(i).ok_or("--refine-steps requires an integer")?;
+                refine_steps_override = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --refine-steps '{v}'"))?,
+                );
+            }
+            "--refine-sigma" => {
+                i += 1;
+                let v = args.get(i).ok_or("--refine-sigma requires a float")?;
+                refine_sigma_override = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --refine-sigma '{v}'"))?
+                        .max(0.0),
+                );
+            }
+            "--json" => want_json = true,
+            other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
+            pos => positional.push(pos),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 1 {
+        return Err(
+            "usage: ursula render <song.oscore> --voice <voice.osing> --out <out-dir> [--seed N] [--wav-format pcm16|pcm24|f32] [--json]"
+                .to_string(),
+        );
+    }
+    let score_path = positional[0];
+    let voice_path = voice_path.ok_or("render requires --voice <voice.osing>")?;
+    let out_dir_str = out_dir_str.ok_or("render requires --out <out-dir>")?;
+    let out_dir = Path::new(out_dir_str);
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed to create output directory {:?}: {}", out_dir, e))?;
+
+    let score_bytes =
+        fs::read(score_path).map_err(|e| format!("failed to read score '{score_path}': {e}"))?;
+    let score = parse_oscore_bytes(&score_bytes)?;
+
+    let archive = OsingArchive::open(Path::new(voice_path))?;
+    let manifest = archive.read_member_json(MANIFEST_NAME)?;
+    let voice_cfg = archive.read_member_json(VOICE_CONFIG_NAME)?;
+    let voice_id = manifest
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let backend = voice_cfg
+        .get("backend")
+        .or_else(|| manifest.get("backend"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("formant-dsp")
+        .to_string();
+
+    if backend == "neural-onnx" {
+        return Err(
+            "backend 'neural-onnx' is not supported in zero-dependency pure-Rust ursula (no onnxruntime)"
+                .to_string(),
+        );
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    let g2p_overrides = load_g2p_overrides_from_archive(&archive, &mut warnings)?;
+
+    let mut resolved_tracks: Vec<Track> = Vec::with_capacity(score.tracks.len());
+    for t in &score.tracks {
+        resolved_tracks.push(score.resolve_track(&t.name)?);
+    }
+
+    let mut stem_wavs: Vec<Vec<f32>> = Vec::with_capacity(resolved_tracks.len());
+    let mut stem_reports: Vec<JsonValue> = Vec::with_capacity(resolved_tracks.len());
+    let mut track_names: Vec<JsonValue> = Vec::with_capacity(resolved_tracks.len());
+    let sample_rate: u32;
+
+    match backend.as_str() {
+        "formant-dsp" => {
+            sample_rate = voice_cfg
+                .get("sampleRate")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(48_000);
+            let mut profile = DspProfile::default();
+            if archive.contains("model/profile.json") {
+                let prof_json = archive.read_member_json("model/profile.json")?;
+                if let Some(sc) = prof_json.get("formantScale").and_then(JsonValue::as_f64) {
+                    if sc.is_finite() && sc > 0.0 {
+                        profile.formant_scale = sc;
+                    }
+                }
+            }
+            for (idx, resolved) in resolved_tracks.iter().enumerate() {
+                let safe_name = safe_track_filename(&resolved.name)?;
+                let wav = render_track_formant_dsp(
+                    &score,
+                    resolved,
+                    sample_rate,
+                    &profile,
+                    &g2p_overrides,
+                    track_seed(seed, idx),
+                );
+                let out_path = out_dir.join(format!("{safe_name}.wav"));
+                write_wav_mono_format(&out_path, &wav, sample_rate, wav_format)?;
+                let dur_sec = round3(wav.len() as f64 / sample_rate as f64);
+                track_names.push(JsonValue::String(resolved.name.clone()));
+                stem_reports.push(JsonValue::Object(vec![
+                    ("track".to_string(), JsonValue::String(resolved.name.clone())),
+                    (
+                        "file".to_string(),
+                        JsonValue::String(out_path.display().to_string()),
+                    ),
+                    (
+                        "notes".to_string(),
+                        JsonValue::Number(resolved.notes.len() as f64),
+                    ),
+                    ("duration_sec".to_string(), JsonValue::Number(dur_sec)),
+                ]));
+                stem_wavs.push(wav);
+            }
+        }
+        "ursula-hnm" => {
+            let singer_id = resolve_voice_singer_id(&voice_cfg, None)?;
+            let (acoustic, vocoder, _label) =
+                load_ursula_hnm_models(&archive, &voice_cfg, singer_id)?;
+            sample_rate = vocoder.sample_rate() as u32;
+            let hop = vocoder.hop_length();
+            let voice_json_raw =
+                String::from_utf8(archive.read_member_bytes(VOICE_CONFIG_NAME)?.into_owned())
+                    .map_err(|e| format!("invalid UTF-8 in {VOICE_CONFIG_NAME}: {e}"))?;
+            let art = match ArticulationTable::from_voice_json_str(
+                &voice_json_raw,
+                sample_rate as f64,
+                hop as f64,
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    warnings.push(format!("using default articulation table ({e})"));
+                    ArticulationTable::default_for_target(sample_rate as f64, hop as f64)?
+                }
+            };
+            let clean_studio = clean_override.unwrap_or_else(|| {
+                voice_cfg
+                    .get("recommendedCleanStudio")
+                    .and_then(JsonValue::as_f64)
+                    .map(|v| (v as f32).clamp(0.0, 1.0))
+                    .unwrap_or(1.0)
+            });
+            let refine_steps = refine_steps_override.unwrap_or_else(|| {
+                voice_cfg
+                    .get("recommendedRefineSteps")
+                    .and_then(JsonValue::as_usize)
+                    .unwrap_or(0)
+            });
+            let refine_sigma = refine_sigma_override.unwrap_or_else(|| {
+                voice_cfg
+                    .get("recommendedRefineSigma")
+                    .and_then(JsonValue::as_f64)
+                    .map(|v| (v as f32).max(0.0))
+                    .unwrap_or(0.08)
+            });
+
+            for (idx, resolved) in resolved_tracks.iter().enumerate() {
+                let safe_name = safe_track_filename(&resolved.name)?;
+                let opts = AcousticSynthOpts {
+                    singer_id,
+                    seed: track_seed(seed, idx),
+                    breath: (score.defaults.breathiness as f32).clamp(0.0, 1.0),
+                    tension: (score.defaults.tension as f32).clamp(-1.0, 1.0),
+                    clean_studio,
+                    refine_steps,
+                    refine_sigma,
+                    use_duration_net: false,
+                };
+                let wav = render_track_ursula_hnm(
+                    &score,
+                    resolved,
+                    &acoustic,
+                    &vocoder,
+                    &art,
+                    &g2p_overrides,
+                    &opts,
+                    &mut warnings,
+                )?;
+                let out_path = out_dir.join(format!("{safe_name}.wav"));
+                write_wav_mono_format(&out_path, &wav, sample_rate, wav_format)?;
+                let dur_sec = round3(wav.len() as f64 / sample_rate as f64);
+                track_names.push(JsonValue::String(resolved.name.clone()));
+                stem_reports.push(JsonValue::Object(vec![
+                    ("track".to_string(), JsonValue::String(resolved.name.clone())),
+                    (
+                        "file".to_string(),
+                        JsonValue::String(out_path.display().to_string()),
+                    ),
+                    (
+                        "notes".to_string(),
+                        JsonValue::Number(resolved.notes.len() as f64),
+                    ),
+                    ("duration_sec".to_string(), JsonValue::Number(dur_sec)),
+                ]));
+                stem_wavs.push(wav);
+            }
+        }
+        other => {
+            return Err(format!("unknown backend '{other}'"));
+        }
+    }
+
+    // Equal-power stereo mix across all tracks
+    let mix_path = if !stem_wavs.is_empty() {
+        let max_len = stem_wavs.iter().map(|w| w.len()).max().unwrap_or(0);
+        let mut mix_l = vec![0.0f32; max_len];
+        let mut mix_r = vec![0.0f32; max_len];
+        for (resolved, wav) in resolved_tracks.iter().zip(stem_wavs.iter()) {
+            let gain = 10.0_f64.powf(resolved.gain_db / 20.0);
+            let pan = resolved.pan.clamp(-1.0, 1.0);
+            let angle = (pan + 1.0) * PI * 0.25;
+            let lg = (angle.cos() * gain) as f32;
+            let rg = (angle.sin() * gain) as f32;
+            for (k, &s) in wav.iter().enumerate() {
+                mix_l[k] += s * lg;
+                mix_r[k] += s * rg;
+            }
+        }
+        apply_peak_safety_stereo(&mut mix_l, &mut mix_r);
+        let mp = out_dir.join("mix.wav");
+        write_wav_stereo_format(&mp, &mix_l, &mix_r, sample_rate, wav_format)?;
+        Some(mp.display().to_string())
+    } else {
+        None
+    };
+
+    let report = JsonValue::Object(vec![
+        ("ok".to_string(), JsonValue::Bool(true)),
+        ("voice".to_string(), JsonValue::String(voice_id.clone())),
+        ("backend".to_string(), JsonValue::String(backend.clone())),
+        (
+            "sample_rate".to_string(),
+            JsonValue::Number(sample_rate as f64),
+        ),
+        ("preroll_sec".to_string(), JsonValue::Number(PREROLL_SEC)),
+        (
+            "wav_format".to_string(),
+            JsonValue::String(wav_format.as_str().to_string()),
+        ),
+        ("seed".to_string(), JsonValue::Number(seed as f64)),
+        ("stems".to_string(), JsonValue::Array(stem_reports)),
+        ("tracks".to_string(), JsonValue::Array(track_names)),
+        (
+            "mix".to_string(),
+            mix_path.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
+        ),
+        (
+            "warnings".to_string(),
+            JsonValue::Array(warnings.into_iter().map(JsonValue::String).collect()),
+        ),
+    ]);
+
+    if want_json {
+        emit_json_ok(&report);
+    } else {
+        println!(
+            "Rendered {} track(s) [{} / {} / {}] -> {} (preroll={:.1}s, seed={})",
+            resolved_tracks.len(),
+            voice_id,
+            backend,
+            wav_format.as_str(),
+            out_dir.display(),
+            PREROLL_SEC,
+            seed
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_verify(args: &[String]) -> Result<i32, String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut voice_path: Option<&str> = None;
+    let mut track_name = "lead".to_string();
+    let mut ref_path: Option<&str> = None;
+    let mut cfg = VerifyConfig::default();
+    let mut want_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--voice" => {
+                i += 1;
+                voice_path = Some(args.get(i).ok_or("--voice requires a path")?.as_str());
+            }
+            "--track" => {
+                i += 1;
+                track_name = args.get(i).ok_or("--track requires a track name")?.clone();
+            }
+            "--preroll-sec" => {
+                i += 1;
+                let v = args.get(i).ok_or("--preroll-sec requires a float")?;
+                cfg.preroll_sec = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --preroll-sec '{v}'"))?;
+            }
+            "--pitch-tol" => {
+                i += 1;
+                let v = args.get(i).ok_or("--pitch-tol requires a float")?;
+                cfg.pitch_tol_cents = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --pitch-tol '{v}'"))?;
+            }
+            "--fmin" => {
+                i += 1;
+                let v = args.get(i).ok_or("--fmin requires a float")?;
+                cfg.fmin_hz = v.parse::<f64>().map_err(|_| format!("invalid --fmin '{v}'"))?;
+            }
+            "--fmax" => {
+                i += 1;
+                let v = args.get(i).ok_or("--fmax requires a float")?;
+                cfg.fmax_hz = v.parse::<f64>().map_err(|_| format!("invalid --fmax '{v}'"))?;
+            }
+            "--ref" => {
+                i += 1;
+                ref_path = Some(args.get(i).ok_or("--ref requires a WAV path")?.as_str());
+            }
+            "--quality" => {
+                cfg.quality = true;
+            }
+            "--refine-steps" => {
+                i += 1;
+                let v = args.get(i).ok_or("--refine-steps requires an integer")?;
+                cfg.refine_steps = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("invalid --refine-steps '{v}'"))?,
+                );
+            }
+            "--refine-sigma" => {
+                i += 1;
+                let v = args.get(i).ok_or("--refine-sigma requires a float")?;
+                cfg.refine_sigma = Some(
+                    v.parse::<f64>()
+                        .map_err(|_| format!("invalid --refine-sigma '{v}'"))?,
+                );
+            }
+            "--json" => want_json = true,
+            other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
+            pos => positional.push(pos),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 2 {
+        return Err(
+            "usage: ursula verify <song.oscore> <track.wav> [--voice <voice.osing>] [--track <name>] [--preroll-sec F] [--quality] [--json]"
+                .to_string(),
+        );
+    }
+    let score_path = positional[0];
+    let wav_path = positional[1];
+
+    let score_bytes =
+        fs::read(score_path).map_err(|e| format!("failed to read score '{score_path}': {e}"))?;
+    let score = parse_oscore_bytes(&score_bytes)?;
+    let resolved = score.resolve_track(&track_name)?;
+
+    cfg.track_name = resolved.name.clone();
+    cfg.bpm = score.bpm;
+    // `resolved.notes` already carries accumulated `transpose`, so keep `cfg.transpose = 0`.
+    cfg.transpose = 0;
+    cfg.detune_cents = resolved.detune_cents;
+    cfg.delay_ms = resolved.delay_ms;
+
+    if let Some(rp) = ref_path {
+        let (_rsr, ref_mono) = ursula_engine::wav::read_wav_mono(rp)?;
+        cfg.ref_mono = Some(ref_mono);
+    }
+
+    // Optional voicebank range & articulation vowel spans.
+    let mut vowel_spans: Vec<Option<(f64, f64)>> = vec![None; resolved.notes.len()];
+    if let Some(vp) = voice_path {
+        let archive = OsingArchive::open(Path::new(vp))?;
+        let manifest = archive.read_member_json(MANIFEST_NAME)?;
+        cfg.voice_range_midi = parse_voice_range(&manifest)?;
+
+        let voice_json_raw =
+            String::from_utf8(archive.read_member_bytes(VOICE_CONFIG_NAME)?.into_owned())
+                .map_err(|e| format!("invalid UTF-8 in {VOICE_CONFIG_NAME}: {e}"))?;
+        let voice_cfg = json::parse(&voice_json_raw)?;
+        if voice_cfg.get("articulationMs").is_some() || voice_cfg.get("articulation").is_some() {
+            let sr = voice_cfg
+                .get("sampleRate")
+                .and_then(JsonValue::as_f64)
+                .filter(|&v| v > 0.0)
+                .unwrap_or(48_000.0);
+            let hop = voice_cfg
+                .get("hopSize")
+                .and_then(JsonValue::as_f64)
+                .filter(|&v| v > 0.0)
+                .unwrap_or(if (sr - 44_100.0).abs() < 1.0 {
+                    512.0
+                } else {
+                    240.0
+                });
+            if let Ok(art) = ArticulationTable::from_voice_json_str(&voice_json_raw, sr, hop) {
+                let mut warn_tmp = Vec::new();
+                let g2p_overrides = load_g2p_overrides_from_archive(&archive, &mut warn_tmp)?;
+                let mut arena = ArenaScratch::with_capacity(resolved.notes.len());
+                let timeline = plan_timeline(
+                    &resolved.notes,
+                    score.bpm,
+                    &art,
+                    cfg.preroll_sec,
+                    DEFAULT_TAIL_SEC,
+                    &mut arena,
+                    |lyric, lang| lyric_to_phonemes_lang(lyric, lang, Some(&g2p_overrides), None).phonemes,
+                );
+                let frame_sec = art.target_frame_sec;
+                for ns in &timeline.spans {
+                    let mut best: Option<(i32, i32, i32)> = None;
+                    for ph in &timeline.phonemes {
+                        if !is_vowel(&ph.token) {
+                            continue;
+                        }
+                        let s = ph.start.max(ns.start);
+                        let e = ph.end.min(ns.end);
+                        let ov = e - s;
+                        if ov > 0 && best.map(|b| ov > b.0).unwrap_or(true) {
+                            best = Some((ov, s, e));
+                        }
+                    }
+                    if let (Some((_, s, e)), Some(slot)) = (best, vowel_spans.get_mut(ns.note_index)) {
+                        *slot = Some((s as f64 * frame_sec, e as f64 * frame_sec));
+                    }
+                }
+            }
+        }
+    }
+
+    let verify_notes: Vec<VerifyNote> = resolved
+        .notes
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| VerifyNote {
+            bar: n.bar as i64,
+            beat: n.beat,
+            start_beat: n.start_beat(),
+            duration_beats: n.duration,
+            midi: n.midi,
+            pitch_name: n.pitch.clone(),
+            lyric: n.lyric.clone(),
+            vowel_span_sec: vowel_spans[idx],
+        })
+        .collect();
+
+    let report = verify_wav_file(wav_path, &verify_notes, &cfg)?;
+    if want_json {
+        println!("{}", report.to_json());
+    } else if report.ok {
+        println!(
+            "VERIFY OK track={} notes={} mean_abs_cents={:?} peak={:.2} dBFS rms={:.2} dBFS",
+            report.track,
+            report.notes_checked,
+            report.mean_abs_pitch_error_cents,
+            report.peak_dbfs,
+            report.rms_dbfs
+        );
+    } else {
+        eprintln!(
+            "VERIFY FAIL track={} issues={} peak={:.2} dBFS",
+            report.track, report.issue_count, report.peak_dbfs
+        );
+        for iss in &report.issues {
+            eprintln!("  note={:?} code={}", iss.note_index, iss.code);
+        }
+    }
+    Ok(if report.ok { 0 } else { 1 })
+}
+
+// ============================================================================
+// Pure-Rust Minimal `.npy` / `.npz` Take Loader (reuses `crate::osing` ZIP/Inflate)
+// ============================================================================
+
+struct NpyArray {
+    descr: String,
+    shape: Vec<usize>,
+    raw: Vec<u8>,
+}
+
+fn find_header_value<'a>(hdr: &'a str, key: &str) -> Option<&'a str> {
+    let patterns = [format!("'{key}'"), format!("\"{key}\"")];
+    for pat in patterns {
+        if let Some(pos) = hdr.find(&pat) {
+            let rest = &hdr[pos + pat.len()..];
+            let after_colon = rest.split_once(':')?.1.trim_start();
+            return Some(after_colon);
+        }
+    }
+    None
+}
+
+fn parse_quoted_str(s: &str) -> Result<String, String> {
+    let bytes = s.as_bytes();
+    let quote = *bytes
+        .first()
+        .ok_or_else(|| "empty value in .npy header".to_string())?;
+    if quote != b'\'' && quote != b'"' {
+        return Err(format!("expected quoted string in .npy header, got {s:?}"));
+    }
+    let rest = &s[1..];
+    let end = rest
+        .find(quote as char)
+        .ok_or_else(|| "unterminated string in .npy header".to_string())?;
+    Ok(rest[..end].to_string())
+}
+
+fn parse_npy_shape(s: &str) -> Result<Vec<usize>, String> {
+    let after_open = s
+        .strip_prefix('(')
+        .ok_or_else(|| format!("expected '(' for .npy shape, got {s:?}"))?;
+    let inside = after_open
+        .split_once(')')
+        .ok_or_else(|| "unterminated tuple in .npy shape".to_string())?
+        .0
+        .trim();
+    if inside.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut dims = Vec::new();
+    for part in inside.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let d = trimmed
+            .parse::<usize>()
+            .map_err(|_| format!("invalid .npy shape dimension {trimmed:?}"))?;
+        dims.push(d);
+    }
+    Ok(dims)
+}
+
+fn parse_npy(bytes: &[u8]) -> Result<NpyArray, String> {
+    if bytes.len() < 10 || &bytes[0..6] != b"\x93NUMPY" {
+        return Err("invalid .npy magic header".to_string());
+    }
+    let major = bytes[6];
+    let (hdr_len, hdr_start) = match major {
+        1 => {
+            let len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+            (len, 10usize)
+        }
+        2 | 3 => {
+            if bytes.len() < 12 {
+                return Err("truncated .npy v2/v3 header".to_string());
+            }
+            let len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            (len, 12usize)
+        }
+        other => return Err(format!("unsupported .npy format version {other}")),
+    };
+    let data_start = hdr_start
+        .checked_add(hdr_len)
+        .ok_or_else(|| ".npy header length overflow".to_string())?;
+    if data_start > bytes.len() {
+        return Err("truncated .npy header payload".to_string());
+    }
+    let hdr_bytes = &bytes[hdr_start..data_start];
+    let hdr_str = std::str::from_utf8(hdr_bytes)
+        .map_err(|e| format!("invalid UTF-8 in .npy header: {e}"))?;
+
+    let descr_raw =
+        find_header_value(hdr_str, "descr").ok_or_else(|| "missing 'descr' in .npy header".to_string())?;
+    let descr = parse_quoted_str(descr_raw)?;
+    let fortran_raw = find_header_value(hdr_str, "fortran_order")
+        .ok_or_else(|| "missing 'fortran_order' in .npy header".to_string())?;
+    let fortran_order = fortran_raw.starts_with("True");
+    let shape_raw =
+        find_header_value(hdr_str, "shape").ok_or_else(|| "missing 'shape' in .npy header".to_string())?;
+    let shape = parse_npy_shape(shape_raw)?;
+    if fortran_order && shape.len() > 1 {
+        return Err("fortran_order=True multi-dimensional .npy arrays are unsupported".to_string());
+    }
+    let elem_count = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| ".npy element count overflow".to_string())?;
+    let elem_size = match descr.as_str() {
+        "<f4" | "f4" | "=f4" | "<i4" | "i4" | "=i4" | "<u4" | "u4" | "=u4" => 4usize,
+        "<f8" | "f8" | "=f8" | "<i8" | "i8" | "=i8" | "<u8" | "u8" | "=u8" => 8usize,
+        "<i2" | "i2" | "=i2" | "<u2" | "u2" | "=u2" => 2usize,
+        "<i1" | "i1" | "|i1" | "<u1" | "u1" | "|u1" => 1usize,
+        other => return Err(format!("unsupported .npy dtype {other:?}")),
+    };
+    let need_bytes = elem_count
+        .checked_mul(elem_size)
+        .ok_or_else(|| ".npy data byte count overflow".to_string())?;
+    let payload = &bytes[data_start..];
+    if payload.len() < need_bytes {
+        return Err(format!(
+            "truncated .npy data: need {need_bytes} bytes, got {}",
+            payload.len()
+        ));
+    }
+    Ok(NpyArray {
+        descr,
+        shape,
+        raw: payload[..need_bytes].to_vec(),
+    })
+}
+
+fn npy_to_f64_vec(arr: &NpyArray) -> Result<Vec<f64>, String> {
+    let mut out = Vec::new();
+    match arr.descr.as_str() {
+        "<f4" | "f4" | "=f4" => {
+            for c in arr.raw.chunks_exact(4) {
+                out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64);
+            }
+        }
+        "<f8" | "f8" | "=f8" => {
+            for c in arr.raw.chunks_exact(8) {
+                out.push(f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+            }
+        }
+        "<i2" | "i2" | "=i2" => {
+            for c in arr.raw.chunks_exact(2) {
+                out.push(i16::from_le_bytes([c[0], c[1]]) as f64);
+            }
+        }
+        "<i4" | "i4" | "=i4" => {
+            for c in arr.raw.chunks_exact(4) {
+                out.push(i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64);
+            }
+        }
+        "<i8" | "i8" | "=i8" => {
+            for c in arr.raw.chunks_exact(8) {
+                out.push(i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f64);
+            }
+        }
+        "<u1" | "u1" | "|u1" => {
+            for &b in &arr.raw {
+                out.push(b as f64);
+            }
+        }
+        "<u2" | "u2" | "=u2" => {
+            for c in arr.raw.chunks_exact(2) {
+                out.push(u16::from_le_bytes([c[0], c[1]]) as f64);
+            }
+        }
+        "<u4" | "u4" | "=u4" => {
+            for c in arr.raw.chunks_exact(4) {
+                out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64);
+            }
+        }
+        "<u8" | "u8" | "=u8" => {
+            for c in arr.raw.chunks_exact(8) {
+                out.push(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f64);
+            }
+        }
+        other => return Err(format!("unsupported .npy numeric dtype {other:?}")),
+    }
+    Ok(out)
+}
+
+fn npy_to_i64_vec(arr: &NpyArray) -> Result<Vec<i64>, String> {
+    let vals = npy_to_f64_vec(arr)?;
+    vals.into_iter()
+        .map(|v| {
+            if v.is_finite() {
+                Ok(v.round() as i64)
+            } else {
+                Err("non-finite integer value in .npy array".to_string())
+            }
+        })
+        .collect()
+}
+
+struct TakeData {
+    ph_ids: Vec<usize>,
+    f0_hz: Vec<f32>,
+    loud: Option<Vec<f32>>,
+}
+
+fn load_take(path: &Path) -> Result<TakeData, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read take file {:?}: {}", path, e))?;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if ext == "json" {
+        let val = json::parse_bytes(&bytes)?;
+        let ph_arr = val
+            .get("ph_ids")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| "take.json missing 'ph_ids' array".to_string())?;
+        let mut ph_ids = Vec::with_capacity(ph_arr.len());
+        for v in ph_arr {
+            let id = v
+                .as_usize()
+                .ok_or_else(|| "take.json 'ph_ids' elements must be non-negative integers".to_string())?;
+            if id >= 42 {
+                return Err(format!("ph_id {id} out of range 0..41"));
+            }
+            ph_ids.push(id);
+        }
+        let f0_hz: Vec<f32> = if let Some(f0_arr) = val.get("f0_hz").and_then(JsonValue::as_array) {
+            f0_arr
+                .iter()
+                .map(|v| v.as_f64().unwrap_or(0.0) as f32)
+                .collect()
+        } else if let Some(s_arr) = val.get("semis").and_then(JsonValue::as_array) {
+            s_arr
+                .iter()
+                .map(|v| {
+                    let s = v.as_f64().unwrap_or(0.0);
+                    if s > 0.0 {
+                        midi_to_hz_f64(s) as f32
+                    } else {
+                        0.0
+                    }
+                })
+                .collect()
+        } else {
+            return Err("take.json requires either 'semis' or 'f0_hz'".to_string());
+        };
+        if f0_hz.len() != ph_ids.len() {
+            return Err(format!(
+                "take.json length mismatch: ph_ids={} vs f0/semis={}",
+                ph_ids.len(),
+                f0_hz.len()
+            ));
+        }
+        let loud = val.get("loud").and_then(JsonValue::as_array).map(|arr| {
+            arr.iter()
+                .map(|v| v.as_f64().unwrap_or(1.0) as f32)
+                .collect()
+        });
+        return Ok(TakeData {
+            ph_ids,
+            f0_hz,
+            loud,
+        });
+    }
+
+    if ext == "npy" {
+        let _ = parse_npy(&bytes)?;
+        return Err(
+            "single .npy file lacks paired ph_ids + semis/f0_hz arrays; supply a .npz or .json take"
+                .to_string(),
+        );
+    }
+
+    // Default: `.npz` (ZIP archive of `.npy` arrays) reusing `osing::parse_zip` & `osing::inflate_rfc1951`
+    let entries = parse_zip(&bytes).map_err(|e| format!("invalid .npz archive: {e}"))?;
+    let read_npy_entry = |key: &str| -> Result<Option<NpyArray>, String> {
+        let target = format!("{key}.npy");
+        let Some(entry) = entries.iter().find(|e| e.name == target) else {
+            return Ok(None);
+        };
+        let raw = match entry.method {
+            ZIP_METHOD_STORED => entry.data.to_vec(),
+            ZIP_METHOD_DEFLATED => inflate_rfc1951(entry.data, DEFAULT_MAX_MEMBER_BYTES)?,
+            other => {
+                return Err(format!(
+                    "unsupported ZIP compression method {other} for '{target}' in .npz"
+                ));
+            }
+        };
+        if crc32(&raw) != entry.crc32 {
+            return Err(format!("CRC-32 mismatch for '{target}' in .npz"));
+        }
+        if raw.len() as u64 != entry.uncomp_size {
+            return Err(format!("size mismatch for '{target}' in .npz"));
+        }
+        Ok(Some(parse_npy(&raw)?))
+    };
+
+    let ph_arr = read_npy_entry("ph_ids")?
+        .ok_or_else(|| ".npz take missing required 'ph_ids.npy'".to_string())?;
+    if ph_arr.shape.len() > 2 || (ph_arr.shape.len() == 2 && ph_arr.shape[0] != 1) {
+        return Err(format!("unsupported ph_ids shape {:?}", ph_arr.shape));
+    }
+    let ph_raw = npy_to_i64_vec(&ph_arr)?;
+    let mut ph_ids = Vec::with_capacity(ph_raw.len());
+    for id in ph_raw {
+        if !(0..42).contains(&id) {
+            return Err(format!("ph_id {id} out of range 0..41 in .npz"));
+        }
+        ph_ids.push(id as usize);
+    }
+
+    let f0_hz: Vec<f32> = if let Some(f0_arr) = read_npy_entry("f0_hz")? {
+        npy_to_f64_vec(&f0_arr)?
+            .into_iter()
+            .map(|v| if v.is_finite() && v > 0.0 { v as f32 } else { 0.0 })
+            .collect()
+    } else if let Some(s_arr) = read_npy_entry("semis")? {
+        npy_to_f64_vec(&s_arr)?
+            .into_iter()
+            .map(|s| {
+                if s.is_finite() && s > 0.0 {
+                    midi_to_hz_f64(s) as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    } else {
+        return Err(".npz take requires either 'semis.npy' or 'f0_hz.npy'".to_string());
+    };
+    if f0_hz.len() != ph_ids.len() {
+        return Err(format!(
+            ".npz length mismatch: ph_ids={} vs f0/semis={}",
+            ph_ids.len(),
+            f0_hz.len()
+        ));
+    }
+
+    let loud = if let Some(l_arr) = read_npy_entry("loud")? {
+        let vals = npy_to_f64_vec(&l_arr)?;
+        if vals.len() != ph_ids.len() {
+            return Err(format!(
+                ".npz length mismatch: ph_ids={} vs loud={}",
+                ph_ids.len(),
+                vals.len()
+            ));
+        }
+        Some(vals.into_iter().map(|v| v as f32).collect())
+    } else {
+        None
+    };
+
+    Ok(TakeData {
+        ph_ids,
+        f0_hz,
+        loud,
+    })
+}
+
+fn cmd_sing_take(args: &[String]) -> Result<i32, String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut voice_path: Option<&str> = None;
+    let mut out_wav: Option<&str> = None;
+    let mut seed: u64 = 42;
+    let mut wav_format = WavFormat::Pcm16;
+    let mut clean_override: Option<f32> = None;
+    let mut refine_steps_override: Option<usize> = None;
+    let mut refine_sigma_override: Option<f32> = None;
+    let mut want_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--voice" => {
+                i += 1;
+                voice_path = Some(args.get(i).ok_or("--voice requires a path")?.as_str());
+            }
+            "--out" => {
+                i += 1;
+                out_wav = Some(args.get(i).ok_or("--out requires a WAV path")?.as_str());
+            }
+            "--seed" => {
+                i += 1;
+                let v = args.get(i).ok_or("--seed requires an integer")?;
+                seed = v.parse::<u64>().map_err(|_| format!("invalid --seed '{v}'"))?;
+            }
+            "--wav-format" | "--format" => {
+                i += 1;
+                let v = args.get(i).ok_or("--wav-format requires pcm16|pcm24|f32")?;
+                wav_format = WavFormat::from_str_name(v)?;
+            }
+            "--clean-studio" => {
+                i += 1;
+                let v = args.get(i).ok_or("--clean-studio requires a float")?;
+                clean_override = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --clean-studio '{v}'"))?
+                        .clamp(0.0, 1.0),
+                );
+            }
+            "--refine-steps" => {
+                i += 1;
+                let v = args.get(i).ok_or("--refine-steps requires an integer")?;
+                refine_steps_override = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --refine-steps '{v}'"))?,
+                );
+            }
+            "--refine-sigma" => {
+                i += 1;
+                let v = args.get(i).ok_or("--refine-sigma requires a float")?;
+                refine_sigma_override = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --refine-sigma '{v}'"))?
+                        .max(0.0),
+                );
+            }
+            "--json" => want_json = true,
+            other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
+            pos => positional.push(pos),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 1 {
+        return Err(
+            "usage: ursula sing-take <take.npz|take.npy|take.json> --voice <voice.osing> --out <out.wav> [--seed N] [--wav-format pcm16|pcm24|f32] [--json]"
+                .to_string(),
+        );
+    }
+    let take_path = Path::new(positional[0]);
+    let voice_path = voice_path.ok_or("sing-take requires --voice <voice.osing>")?;
+    let out_wav = out_wav.ok_or("sing-take requires --out <out.wav>")?;
+
+    let archive = OsingArchive::open(Path::new(voice_path))?;
+    let manifest = archive.read_member_json(MANIFEST_NAME)?;
+    let voice_cfg = archive.read_member_json(VOICE_CONFIG_NAME)?;
+    let voice_id = manifest
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let backend = voice_cfg
+        .get("backend")
+        .or_else(|| manifest.get("backend"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("formant-dsp");
+
+    if backend == "neural-onnx" {
+        return Err(
+            "backend 'neural-onnx' is not supported in zero-dependency pure-Rust ursula (no onnxruntime)"
+                .to_string(),
+        );
+    }
+    if backend != "ursula-hnm" {
+        return Err(format!(
+            "sing-take requires an 'ursula-hnm' voicebank (got '{backend}')"
+        ));
+    }
+
+    let take = load_take(take_path)?;
+    let n_frames = take.ph_ids.len();
+    if n_frames == 0 {
+        return Err("take contains 0 frames".to_string());
+    }
+
+    let singer_id = resolve_voice_singer_id(&voice_cfg, None)?;
+    let (acoustic, vocoder, _label) = load_ursula_hnm_models(&archive, &voice_cfg, singer_id)?;
+    let sr = vocoder.sample_rate() as u32;
+    let hop = vocoder.hop_length();
+    let frame_s = hop as f32 / sr as f32;
+    let clean_studio = clean_override.unwrap_or_else(|| {
+        voice_cfg
+            .get("recommendedCleanStudio")
+            .and_then(JsonValue::as_f64)
+            .map(|v| (v as f32).clamp(0.0, 1.0))
+            .unwrap_or(1.0)
+    });
+    let refine_steps = refine_steps_override.unwrap_or_else(|| {
+        voice_cfg
+            .get("recommendedRefineSteps")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(0)
+    });
+    let refine_sigma = refine_sigma_override.unwrap_or_else(|| {
+        voice_cfg
+            .get("recommendedRefineSigma")
+            .and_then(JsonValue::as_f64)
+            .map(|v| (v as f32).max(0.0))
+            .unwrap_or(0.08)
+    });
+
+    let flow = match &acoustic {
+        AcousticModel::Flow2(m) => {
+            let ph_dim = m.header.ph_dim;
+            let singer_dim = m.header.singer_dim;
+            let cond_in_dim = m.header.cond_in_dim();
+            let s_off = 3 * ph_dim;
+            let sc_off = 3 * ph_dim + singer_dim;
+            let singer_vec = &m.singer_emb[singer_id * singer_dim..(singer_id + 1) * singer_dim];
+            let mut frame_feats = vec![0.0f32; n_frames * cond_in_dim];
+
+            let n_phonemes = m.header.n_phonemes;
+            if PH_SIL >= n_phonemes {
+                return Err(format!(
+                    "VOXFLOW2 model has n_phonemes={} (missing PH_SIL={})",
+                    n_phonemes, PH_SIL
+                ));
+            }
+            for t in 0..n_frames {
+                let prev_id = if t > 0 { take.ph_ids[t - 1] } else { PH_SIL };
+                let cur_id = take.ph_ids[t];
+                let next_id = if t + 1 < n_frames {
+                    take.ph_ids[t + 1]
+                } else {
+                    PH_SIL
+                };
+                if prev_id >= n_phonemes || cur_id >= n_phonemes || next_id >= n_phonemes {
+                    return Err(format!(
+                        "take frame {} phoneme id out of range (prev={}, cur={}, next={}, n_phonemes={})",
+                        t, prev_id, cur_id, next_id, n_phonemes
+                    ));
+                }
+                let pv = &m.phoneme_emb[prev_id * ph_dim..(prev_id + 1) * ph_dim];
+                let cv = &m.phoneme_emb[cur_id * ph_dim..(cur_id + 1) * ph_dim];
+                let nv = &m.phoneme_emb[next_id * ph_dim..(next_id + 1) * ph_dim];
+                let row = &mut frame_feats[t * cond_in_dim..(t + 1) * cond_in_dim];
+                row[0..ph_dim].copy_from_slice(pv);
+                row[ph_dim..2 * ph_dim].copy_from_slice(cv);
+                row[2 * ph_dim..3 * ph_dim].copy_from_slice(nv);
+                row[s_off..s_off + singer_dim].copy_from_slice(singer_vec);
+                let f0 = take.f0_hz[t];
+                let is_active = cur_id != PH_SIL && (f0 > 0.0 || cur_id == PH_BR);
+                if is_active {
+                    row[sc_off] = if f0 > 0.0 {
+                        (f0.max(20.0) / 220.0).log2().clamp(-3.0, 3.0)
+                    } else {
+                        0.0
+                    };
+                    row[sc_off + 1] = 1.0;
+                    row[sc_off + 2] = 0.5;
+                    row[sc_off + 3] = (frame_s + 0.01).ln().clamp(-4.0, 2.0) / 4.0;
+                    row[sc_off + 4] = 1.0;
+                    row[sc_off + 9] = if n_frames > 1 {
+                        t as f32 / (n_frames - 1) as f32
+                    } else {
+                        0.0
+                    };
+                }
+                row[sc_off + 7] = 0.2;
+                row[sc_off + 8] = 0.0;
+                row[sc_off + 10] = clean_studio;
+            }
+            m.infer_frame_feats_frame_major(
+                &frame_feats,
+                &take.f0_hz,
+                n_frames,
+                seed,
+                refine_steps,
+                refine_sigma,
+                None,
+            )?
+        }
+        AcousticModel::Flow1(_) => {
+            let mut score_ph: Vec<ScorePhoneme> = Vec::new();
+            let mut t = 0usize;
+            while t < n_frames {
+                let ph_id = take.ph_ids[t];
+                let f0 = take.f0_hz[t];
+                let mut end = t + 1;
+                while end < n_frames
+                    && take.ph_ids[end] == ph_id
+                    && (take.f0_hz[end] - f0).abs() < 1.0
+                {
+                    end += 1;
+                }
+                let midi = if f0 > 0.0 && !is_pause_id(ph_id) {
+                    (69.0 + 12.0 * (f0 as f64 / 440.0).log2()) as f32
+                } else {
+                    0.0
+                };
+                let dur_s = (end - t) as f32 * frame_s;
+                score_ph.push(ScorePhoneme {
+                    ph_id,
+                    midi,
+                    base_dur_s: dur_s,
+                    note_dur_s: dur_s,
+                    stress: if is_pause_id(ph_id) { 0.0 } else { 1.0 },
+                    is_phrase_end: end == n_frames,
+                    note_index: 0,
+                });
+                t = end;
+            }
+            let opts = AcousticSynthOpts {
+                singer_id,
+                seed,
+                breath: 0.2,
+                tension: 0.0,
+                clean_studio,
+                refine_steps,
+                refine_sigma,
+                use_duration_net: false,
+            };
+            acoustic.infer_score(&score_ph, &opts)?
+        }
+    };
+
+    let mut wav = vocoder.vocode(&flow.mel, &flow.f0_hz, seed)?;
+    if let Some(loud) = &take.loud {
+        for (frame_idx, &lv) in loud.iter().enumerate() {
+            let g = if lv.is_finite() { lv.clamp(0.0, 2.0) } else { 1.0 };
+            let s0 = frame_idx * hop;
+            let s1 = (s0 + hop).min(wav.len());
+            if s0 < wav.len() {
+                for s in &mut wav[s0..s1] {
+                    *s *= g;
+                }
+            }
+        }
+    }
+    apply_peak_safety_mono(&mut wav);
+    write_wav_mono_format(out_wav, &wav, sr, wav_format)?;
+    let dur_sec = round3(wav.len() as f64 / sr as f64);
+
+    if want_json {
+        let report = JsonValue::Object(vec![
+            ("ok".to_string(), JsonValue::Bool(true)),
+            ("voice".to_string(), JsonValue::String(voice_id)),
+            ("file".to_string(), JsonValue::String(out_wav.to_string())),
+            ("sample_rate".to_string(), JsonValue::Number(sr as f64)),
+            (
+                "wav_format".to_string(),
+                JsonValue::String(wav_format.as_str().to_string()),
+            ),
+            ("duration_sec".to_string(), JsonValue::Number(dur_sec)),
+            ("frames".to_string(), JsonValue::Number(n_frames as f64)),
+        ]);
+        emit_json_ok(&report);
+    } else {
+        println!(
+            "Synthesized take ({} frames, {}) -> {} ({:.2}s @ {} Hz)",
+            n_frames,
+            wav_format.as_str(),
+            out_wav,
+            dur_sec,
+            sr
+        );
+    }
+    Ok(0)
+}
+
+// ============================================================================
+// Legacy Ursula Subcommands (Preserved Verbatim + Optional --wav-format)
+// ============================================================================
+
+fn cmd_sing(args: &[String]) -> Result<i32, String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut seed: u64 = 42;
     let mut double_track = false;
@@ -333,6 +2155,7 @@ fn cmd_sing(args: &[String]) -> Result<(), String> {
     let mut clean_studio: f32 = 1.0;
     let mut refine_steps: usize = 8;
     let mut refine_sigma: f32 = 0.08;
+    let mut wav_format = WavFormat::Pcm16;
     let mut phonemes_score: Option<&str> = None;
 
     let mut i = 0usize;
@@ -396,6 +2219,13 @@ fn cmd_sing(args: &[String]) -> Result<(), String> {
                     .parse::<f32>()
                     .map_err(|_| format!("invalid --refine-sigma '{}'", v))?
                     .max(0.0);
+            }
+            "--wav-format" | "--format" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--wav-format requires pcm16|pcm24|f32")?;
+                wav_format = WavFormat::from_str_name(v)?;
             }
             "--phonemes-score" => {
                 i += 1;
@@ -463,10 +2293,20 @@ fn cmd_sing(args: &[String]) -> Result<(), String> {
         use_duration_net,
     };
 
-    render_and_write_wav(&acoustic, &vocoder, &score, &opts, double_track, out_wav, t0)
+    render_and_write_wav(
+        &acoustic,
+        &vocoder,
+        &score,
+        &opts,
+        double_track,
+        wav_format,
+        out_wav,
+        t0,
+    )?;
+    Ok(0)
 }
 
-fn cmd_play_note(args: &[String]) -> Result<(), String> {
+fn cmd_play_note(args: &[String]) -> Result<i32, String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut seed: u64 = 42;
     let mut double_track = false;
@@ -475,6 +2315,7 @@ fn cmd_play_note(args: &[String]) -> Result<(), String> {
     let mut clean_studio: f32 = 1.0;
     let mut refine_steps: usize = 8;
     let mut refine_sigma: f32 = 0.08;
+    let mut wav_format = WavFormat::Pcm16;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -530,6 +2371,13 @@ fn cmd_play_note(args: &[String]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --refine-sigma '{}'", v))?
                     .max(0.0);
             }
+            "--wav-format" | "--format" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--wav-format requires pcm16|pcm24|f32")?;
+                wav_format = WavFormat::from_str_name(v)?;
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown option '{}'", other));
             }
@@ -577,10 +2425,20 @@ fn cmd_play_note(args: &[String]) -> Result<(), String> {
         use_duration_net: false,
     };
 
-    render_and_write_wav(&acoustic, &vocoder, &score, &opts, double_track, out_wav, t0)
+    render_and_write_wav(
+        &acoustic,
+        &vocoder,
+        &score,
+        &opts,
+        double_track,
+        wav_format,
+        out_wav,
+        t0,
+    )?;
+    Ok(0)
 }
 
-fn cmd_verify_flow2(args: &[String]) -> Result<(), String> {
+fn cmd_verify_flow2(args: &[String]) -> Result<i32, String> {
     if args.len() < 7 {
         return Err(
             "verify-flow2 requires 7 positional arguments: <vox_flow2.bin> <frame_feats_f32.bin> <score_f0_f32.bin> <x0_f32.bin> <n_frames> <out_mel_f32.bin> <out_pros_f32.bin>"
@@ -698,10 +2556,10 @@ fn cmd_verify_flow2(args: &[String]) -> Result<(), String> {
         out_pros_path,
         out.prosody.len()
     );
-    Ok(())
+    Ok(0)
 }
 
-fn cmd_vocode_npy(args: &[String]) -> Result<(), String> {
+fn cmd_vocode_npy(args: &[String]) -> Result<i32, String> {
     if args.len() < 5 {
         return Err(
             "vocode-npy requires 5 positional arguments: <vox_nsf.bin> <mel_f32.bin> <f0_f32.bin> <n_frames> <out.wav>"
@@ -761,10 +2619,10 @@ fn cmd_vocode_npy(args: &[String]) -> Result<(), String> {
         wav.len(),
         elapsed / dur_s.max(1e-6)
     );
-    Ok(())
+    Ok(0)
 }
 
-fn cmd_vocode_vocos(args: &[String]) -> Result<(), String> {
+fn cmd_vocode_vocos(args: &[String]) -> Result<i32, String> {
     if args.len() < 5 {
         return Err(
             "vocode-vocos requires 5 positional arguments: <vox_vocos.bin> <mel_f32.bin> <f0_f32.bin> <n_frames> <out.wav>"
@@ -845,7 +2703,7 @@ fn cmd_vocode_vocos(args: &[String]) -> Result<(), String> {
         wav.len(),
         elapsed / dur_s.max(1e-6)
     );
-    Ok(())
+    Ok(0)
 }
 
 fn main() {
@@ -855,21 +2713,41 @@ fn main() {
         process::exit(1);
     }
 
+    let wants_json = args.iter().any(|a| a == "--json");
     let result = match args[1].as_str() {
-        "sing" => cmd_sing(&args[2..]),
+        "pack" => cmd_pack(&args[2..]),
+        "validate" => cmd_validate(&args[2..]),
+        "unpack" => cmd_unpack(&args[2..]),
+        "render" => cmd_render(&args[2..]),
+        "verify" => cmd_verify(&args[2..]),
+        "sing-take" => cmd_sing_take(&args[2..]),
+        "sing" => {
+            if args[2..].iter().any(|a| a == "--voice") {
+                cmd_sing_take(&args[2..])
+            } else {
+                cmd_sing(&args[2..])
+            }
+        }
         "play-note" => cmd_play_note(&args[2..]),
         "verify-flow2" => cmd_verify_flow2(&args[2..]),
         "vocode-npy" => cmd_vocode_npy(&args[2..]),
         "vocode-vocos" => cmd_vocode_vocos(&args[2..]),
         "-h" | "--help" | "help" => {
             print_usage();
-            Ok(())
+            Ok(0)
         }
         other => Err(format!("unknown subcommand '{}'", other)),
     };
 
-    if let Err(err) = result {
-        eprintln!("error: {}", err);
-        process::exit(1);
+    match result {
+        Ok(code) => process::exit(code),
+        Err(err) => {
+            if wants_json {
+                emit_json_err(&err);
+            } else {
+                eprintln!("error: {}", err);
+            }
+            process::exit(1);
+        }
     }
 }

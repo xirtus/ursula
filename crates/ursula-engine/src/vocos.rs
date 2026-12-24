@@ -1,11 +1,16 @@
-//! `VOXVOC01` 48 kHz Harmonic-Plus-Noise `Vocos` Neural Vocoder Runtime.
+//! `VOXVOC01` / `VOXVOC02` 48 kHz Harmonic-Plus-Noise `Vocos` Neural Vocoder Runtime.
 //!
 //! Pure-Rust zero-dependency implementation matching `train_vocos_48k.py` byte-for-byte:
 //! - Exact 64-byte little-endian header `<8s14I`:
-//!   `magic = b"VOXVOC01"`,
+//!   `magic = b"VOXVOC01"` (legacy) or `b"VOXVOC02"` (v2 flags),
 //!   `[n_mels=80, dim=384, hidden_dim=1152, n_blocks=10, dw_kernel=7, embed_kernel=7,
 //!     n_fft=1024, hop_length=240, sample_rate=48000, n_harmonics=16, in_channels=82,
 //!     head_out_dim=2052, flags=0, reserved=0]`.
+//! - `flags` bitmask (`0` = exact legacy `VOXVOC01` parity):
+//!   - `FLAG_CARRIER_COVERAGE_MASK = 1 << 0`: apply `1e-3 * max_mag` harmonic leakage floor
+//!     before unit-phasor normalization to prevent high-band phase blowup.
+//!   - `FLAG_NOISE_RESIDUAL_WEIGHT = 1 << 1`: power-conserving raised-cosine ceiling blend
+//!     `w_h = sqrt(alpha * mask_cov)`, `w_n = sqrt(1 - alpha * mask_cov)`.
 //! - Exact sequential weights (`f16` weights decoded to `f32`, `f32` biases/LN/gamma/stats):
 //!   1. `mel_mean [n_mels]` (f32), `mel_std [n_mels]` (f32)
 //!   2. `embed_conv`: `Conv1d(in_channels -> dim, k=embed_kernel, pad=embed_kernel/2)`
@@ -19,6 +24,7 @@
 //!   5. `final_norm`: `LayerNorm(dim, eps=1e-6)`
 //!   6. `head`: `Linear(dim -> head_out_dim)` where `head_out_dim = 4 * (n_fft / 2 + 1)`.
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
 
@@ -26,8 +32,19 @@ use crate::f16::{read_f16_vec, read_f32_vec, read_u32, write_f16_slice, write_f3
 use crate::nn::{Conv1d, LayerNorm, Rng};
 
 pub const VOXVOC01_MAGIC: &[u8; 8] = b"VOXVOC01";
+pub const VOXVOC02_MAGIC: &[u8; 8] = b"VOXVOC02";
 pub const VOXVOC01_HEADER_BYTES: usize = 64;
 pub const VOCOS_LN_EPS: f32 = 1e-6;
+
+/// Enable harmonic carrier leakage floor (`1e-3 * max_mag`) before unit-phasor normalization.
+/// Never active on legacy `VOXVOC01` (`flags == 0`) models.
+pub const FLAG_CARRIER_COVERAGE_MASK: u32 = 1 << 0;
+/// Enable power-conserving harmonic/noise residual weighting using raised-cosine coverage mask
+/// (`w_h = sqrt(alpha * mask_cov)`, `w_n = sqrt(1 - alpha * mask_cov)`).
+pub const FLAG_NOISE_RESIDUAL_WEIGHT: u32 = 1 << 1;
+
+const HARMONIC_LEAKAGE_FLOOR_RATIO: f32 = 1e-3;
+const DEFAULT_COVERAGE_FADE_HZ: f32 = 500.0;
 
 /// Exact 64-byte `VOXVOC01` header (`<8s14I`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,37 +96,120 @@ impl VoxVocosHeader {
     pub fn stft_pad(&self) -> usize {
         (self.n_fft - self.hop_length) / 2
     }
+
+    #[inline]
+    pub fn is_v2(&self) -> bool {
+        self.flags != 0
+    }
 }
 
 // ============================================================================
-// Pure-Rust Radix-2 Cooley-Tukey Complex FFT / IFFT / RFFT / IRFFT & STFT/iSTFT
+// Pure-Rust Radix-2 Cooley-Tukey Complex FFT / IFFT / Packed N/2 RFFT / IRFFT
 // ============================================================================
 
-/// Precomputed bit-reversal indices and stage twiddle tables for power-of-2 radix-2 FFT.
+fn build_bit_rev(n: usize) -> Vec<usize> {
+    let mut bit_rev = vec![0usize; n];
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        bit_rev[i] = j;
+    }
+    bit_rev
+}
+
+#[inline]
+fn execute_radix2_inplace(
+    n: usize,
+    bit_rev: &[usize],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    re: &mut [f32],
+    im: &mut [f32],
+    inverse: bool,
+) {
+    debug_assert_eq!(re.len(), n);
+    debug_assert_eq!(im.len(), n);
+    debug_assert_eq!(bit_rev.len(), n);
+    debug_assert!(tw_re.len() >= n - 1);
+    debug_assert!(tw_im.len() >= n - 1);
+
+    for i in 0..n {
+        let j = bit_rev[i];
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    let im_sign = if inverse { -1.0f32 } else { 1.0f32 };
+    let mut tw_off = 0usize;
+    let mut half = 1usize;
+    while half < n {
+        let len = half << 1;
+        let tw_r = &tw_re[tw_off..tw_off + half];
+        let tw_i = &tw_im[tw_off..tw_off + half];
+
+        let mut start = 0usize;
+        while start < n {
+            for k in 0..half {
+                let wr = tw_r[k];
+                let wi = tw_i[k] * im_sign;
+                let idx0 = start + k;
+                let idx1 = idx0 + half;
+                let tr = wr * re[idx1] - wi * im[idx1];
+                let ti = wr * im[idx1] + wi * re[idx1];
+                let ur = re[idx0];
+                let ui = im[idx0];
+                re[idx0] = ur + tr;
+                im[idx0] = ui + ti;
+                re[idx1] = ur - tr;
+                im[idx1] = ui - ti;
+            }
+            start += len;
+        }
+
+        tw_off += half;
+        half = len;
+    }
+
+    if inverse {
+        let inv_n = 1.0f32 / (n as f32);
+        for i in 0..n {
+            re[i] *= inv_n;
+            im[i] *= inv_n;
+        }
+    }
+}
+
+/// Precomputed bit-reversal indices and stage twiddle tables for power-of-2 radix-2 FFT
+/// and packed `N/2` real FFT/IFFT (`rfft_into` / `irfft_into`).
 #[derive(Clone, Debug)]
-struct FftPlan {
+pub struct FftPlan {
     n: usize,
     bit_rev: Vec<usize>,
+    half_bit_rev: Vec<usize>,
     /// Stage twiddles for forward FFT (`exp(-i * 2*pi*k / len)`), concatenated across
     /// stages `half = 1, 2, 4, ..., n/2` (total length `n - 1`).
+    /// The prefix `[..n/2 - 1]` serves the packed `N/2` FFT; the final slice `[n/2 - 1..n - 1]`
+    /// provides the `exp(-i * 2*pi*k / n)` split twiddles for `k = 0..n/2`.
     tw_re: Vec<f32>,
     tw_im: Vec<f32>,
 }
 
 impl FftPlan {
-    fn new(n: usize) -> Self {
-        assert!(n >= 2 && n.is_power_of_two(), "FFT size must be a power of 2 >= 2, got {}", n);
-        let mut bit_rev = vec![0usize; n];
-        let mut j = 0usize;
-        for i in 1..n {
-            let mut bit = n >> 1;
-            while j & bit != 0 {
-                j ^= bit;
-                bit >>= 1;
-            }
-            j ^= bit;
-            bit_rev[i] = j;
-        }
+    pub fn new(n: usize) -> Self {
+        assert!(
+            n >= 2 && n.is_power_of_two(),
+            "FFT size must be a power of 2 >= 2, got {}",
+            n
+        );
+        let bit_rev = build_bit_rev(n);
+        let half_bit_rev = build_bit_rev(n / 2);
 
         let mut tw_re = Vec::with_capacity(n - 1);
         let mut tw_im = Vec::with_capacity(n - 1);
@@ -128,90 +228,169 @@ impl FftPlan {
         Self {
             n,
             bit_rev,
+            half_bit_rev,
             tw_re,
             tw_im,
         }
     }
 
-    fn execute_inplace(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
-        let n = self.n;
-        debug_assert_eq!(re.len(), n);
-        debug_assert_eq!(im.len(), n);
-
-        for i in 0..n {
-            let j = self.bit_rev[i];
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
-        }
-
-        let im_sign = if inverse { -1.0f32 } else { 1.0f32 };
-        let mut tw_off = 0usize;
-        let mut half = 1usize;
-        while half < n {
-            let len = half << 1;
-            let tw_r = &self.tw_re[tw_off..tw_off + half];
-            let tw_i = &self.tw_im[tw_off..tw_off + half];
-
-            let mut start = 0usize;
-            while start < n {
-                for k in 0..half {
-                    let wr = tw_r[k];
-                    let wi = tw_i[k] * im_sign;
-                    let idx0 = start + k;
-                    let idx1 = idx0 + half;
-                    let tr = wr * re[idx1] - wi * im[idx1];
-                    let ti = wr * im[idx1] + wi * re[idx1];
-                    let ur = re[idx0];
-                    let ui = im[idx0];
-                    re[idx0] = ur + tr;
-                    im[idx0] = ui + ti;
-                    re[idx1] = ur - tr;
-                    im[idx1] = ui - ti;
-                }
-                start += len;
-            }
-
-            tw_off += half;
-            half = len;
-        }
-
-        if inverse {
-            let inv_n = 1.0f32 / (n as f32);
-            for i in 0..n {
-                re[i] *= inv_n;
-                im[i] *= inv_n;
-            }
-        }
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.n
     }
 
-    fn rfft_into(&self, real: &[f32], buf_re: &mut [f32], buf_im: &mut [f32], out_re: &mut [f32], out_im: &mut [f32]) {
-        let n = self.n;
-        let n_bins = n / 2 + 1;
-        buf_re.copy_from_slice(real);
-        buf_im.fill(0.0);
-        self.execute_inplace(buf_re, buf_im, false);
-        out_re.copy_from_slice(&buf_re[..n_bins]);
-        out_im.copy_from_slice(&buf_im[..n_bins]);
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
     }
 
-    fn irfft_into(&self, spec_re: &[f32], spec_im: &[f32], buf_re: &mut [f32], buf_im: &mut [f32]) {
+    pub fn execute_inplace(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
+        let n = self.n;
+        assert_eq!(re.len(), n, "FftPlan::execute_inplace re len != {}", n);
+        assert_eq!(im.len(), n, "FftPlan::execute_inplace im len != {}", n);
+        execute_radix2_inplace(n, &self.bit_rev, &self.tw_re, &self.tw_im, re, im, inverse);
+    }
+
+    #[inline]
+    pub fn forward(&self, re: &mut [f32], im: &mut [f32]) {
+        self.execute_inplace(re, im, false);
+    }
+
+    #[inline]
+    pub fn inverse(&self, re: &mut [f32], im: &mut [f32]) {
+        self.execute_inplace(re, im, true);
+    }
+
+    /// Zero-alloc packed `N/2`-point real-to-complex FFT.
+    /// `buf_re` and `buf_im` must have length `>= n / 2`; `out_re` and `out_im` `>= n / 2 + 1`.
+    pub fn rfft_into(
+        &self,
+        real: &[f32],
+        buf_re: &mut [f32],
+        buf_im: &mut [f32],
+        out_re: &mut [f32],
+        out_im: &mut [f32],
+    ) {
         let n = self.n;
         let half = n / 2;
-        buf_re[0] = spec_re[0];
-        buf_im[0] = 0.0;
-        buf_re[half] = spec_re[half];
-        buf_im[half] = 0.0;
-        for k in 1..half {
-            let r = spec_re[k];
-            let im = spec_im[k];
-            buf_re[k] = r;
-            buf_im[k] = im;
-            buf_re[n - k] = r;
-            buf_im[n - k] = -im;
+        let n_bins = half + 1;
+        assert_eq!(real.len(), n, "rfft_into real len != {}", n);
+        assert!(buf_re.len() >= half && buf_im.len() >= half, "rfft_into scratch len < {}", half);
+        assert!(out_re.len() >= n_bins && out_im.len() >= n_bins, "rfft_into out len < {}", n_bins);
+
+        if n == 2 {
+            out_re[0] = real[0] + real[1];
+            out_im[0] = 0.0;
+            out_re[1] = real[0] - real[1];
+            out_im[1] = 0.0;
+            return;
         }
-        self.execute_inplace(buf_re, buf_im, true);
+
+        let hr = &mut buf_re[..half];
+        let hi = &mut buf_im[..half];
+        for i in 0..half {
+            hr[i] = real[2 * i];
+            hi[i] = real[2 * i + 1];
+        }
+
+        let half_tw_len = half - 1;
+        execute_radix2_inplace(
+            half,
+            &self.half_bit_rev,
+            &self.tw_re[..half_tw_len],
+            &self.tw_im[..half_tw_len],
+            hr,
+            hi,
+            false,
+        );
+
+        let split_tw_re = &self.tw_re[half_tw_len..n - 1];
+        let split_tw_im = &self.tw_im[half_tw_len..n - 1];
+
+        out_re[0] = hr[0] + hi[0];
+        out_im[0] = 0.0;
+        out_re[half] = hr[0] - hi[0];
+        out_im[half] = 0.0;
+        for k in 1..half {
+            let mk = half - k;
+            let er = 0.5 * (hr[k] + hr[mk]);
+            let ei = 0.5 * (hi[k] - hi[mk]);
+            let or = 0.5 * (hi[k] + hi[mk]);
+            let oi = 0.5 * (hr[mk] - hr[k]);
+            let wr = split_tw_re[k];
+            let wi = split_tw_im[k];
+            let tr = wr * or - wi * oi;
+            let ti = wr * oi + wi * or;
+            out_re[k] = er + tr;
+            out_im[k] = ei + ti;
+        }
+    }
+
+    /// Zero-alloc packed `N/2`-point complex-to-real inverse FFT.
+    /// `buf_re` must have length `>= n` (receives the `n` real output samples in `buf_re[..n]`);
+    /// `buf_im` must have length `>= n / 2`.
+    pub fn irfft_into(
+        &self,
+        spec_re: &[f32],
+        spec_im: &[f32],
+        buf_re: &mut [f32],
+        buf_im: &mut [f32],
+    ) {
+        let n = self.n;
+        let half = n / 2;
+        let n_bins = half + 1;
+        assert!(spec_re.len() >= n_bins && spec_im.len() >= n_bins, "irfft_into spec len < {}", n_bins);
+        assert!(buf_re.len() >= n, "irfft_into buf_re len < {}", n);
+        assert!(buf_im.len() >= half, "irfft_into buf_im len < {}", half);
+
+        if n == 2 {
+            buf_re[0] = 0.5 * (spec_re[0] + spec_re[1]);
+            buf_re[1] = 0.5 * (spec_re[0] - spec_re[1]);
+            return;
+        }
+
+        let half_tw_len = half - 1;
+        let split_tw_re = &self.tw_re[half_tw_len..n - 1];
+        let split_tw_im = &self.tw_im[half_tw_len..n - 1];
+
+        let hr = &mut buf_re[..half];
+        let hi = &mut buf_im[..half];
+        hr[0] = 0.5 * (spec_re[0] + spec_re[half]);
+        hi[0] = 0.5 * (spec_re[0] - spec_re[half]);
+        for k in 1..half {
+            let mk = half - k;
+            let sum_r = spec_re[k] + spec_re[mk];
+            let sum_i = spec_im[k] - spec_im[mk];
+            let dif_r = spec_re[k] - spec_re[mk];
+            let dif_i = spec_im[k] + spec_im[mk];
+            let er = 0.5 * sum_r;
+            let ei = 0.5 * sum_i;
+            // conj(W_N^k) = (wr, -wi)
+            let wr = split_tw_re[k];
+            let wi = split_tw_im[k];
+            let or = 0.5 * (wr * dif_r + wi * dif_i);
+            let oi = 0.5 * (wr * dif_i - wi * dif_r);
+            hr[k] = er - oi;
+            hi[k] = ei + or;
+        }
+
+        execute_radix2_inplace(
+            half,
+            &self.half_bit_rev,
+            &self.tw_re[..half_tw_len],
+            &self.tw_im[..half_tw_len],
+            hr,
+            hi,
+            true,
+        );
+
+        // Unpack backwards so writes to `[2*m, 2*m+1]` never clobber unread `[m]`.
+        for m in (0..half).rev() {
+            let r = buf_re[m];
+            let im = buf_im[m];
+            buf_re[2 * m] = r;
+            buf_re[2 * m + 1] = im;
+        }
     }
 }
 
@@ -288,13 +467,15 @@ pub fn fft_inplace(re: &mut [f32], im: &mut [f32], inverse: bool) {
 pub fn rfft(real: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let n = real.len();
     assert!(n >= 2 && n.is_power_of_two(), "rfft length {} must be power of 2 >= 2", n);
-    let mut re = real.to_vec();
-    let mut im = vec![0.0f32; n];
-    fft_inplace(&mut re, &mut im, false);
-    let n_bins = n / 2 + 1;
-    re.truncate(n_bins);
-    im.truncate(n_bins);
-    (re, im)
+    let plan = FftPlan::new(n);
+    let half = n / 2;
+    let n_bins = half + 1;
+    let mut buf_re = vec![0.0f32; half];
+    let mut buf_im = vec![0.0f32; half];
+    let mut out_re = vec![0.0f32; n_bins];
+    let mut out_im = vec![0.0f32; n_bins];
+    plan.rfft_into(real, &mut buf_re, &mut buf_im, &mut out_re, &mut out_im);
+    (out_re, out_im)
 }
 
 /// Complex-to-real inverse FFT taking `n_fft / 2 + 1` bins and returning `n_fft` real samples.
@@ -306,23 +487,11 @@ pub fn irfft(re: &[f32], im: &[f32], n_fft: usize) -> Vec<f32> {
     assert_eq!(re.len(), n_bins, "irfft re length {} != {}", re.len(), n_bins);
     assert_eq!(im.len(), n_bins, "irfft im length {} != {}", im.len(), n_bins);
 
-    let mut full_re = vec![0.0f32; n_fft];
-    let mut full_im = vec![0.0f32; n_fft];
-    let half = n_fft / 2;
-
-    full_re[0] = re[0];
-    full_im[0] = 0.0;
-    full_re[half] = re[half];
-    full_im[half] = 0.0;
-    for k in 1..half {
-        full_re[k] = re[k];
-        full_im[k] = im[k];
-        full_re[n_fft - k] = re[k];
-        full_im[n_fft - k] = -im[k];
-    }
-
-    fft_inplace(&mut full_re, &mut full_im, true);
-    full_re
+    let plan = FftPlan::new(n_fft);
+    let mut buf_re = vec![0.0f32; n_fft];
+    let mut buf_im = vec![0.0f32; n_fft / 2];
+    plan.irfft_into(re, im, &mut buf_re, &mut buf_im);
+    buf_re
 }
 
 /// Periodic Hann window: `w[k] = 0.5 * (1 - cos(2*pi*k / n_fft))` for `k in 0..n_fft`.
@@ -394,8 +563,8 @@ pub fn stft_reflect(x: &[f32], n_fft: usize, hop_length: usize) -> (Vec<f32>, Ve
     let mut out_re = vec![0.0f32; n_bins * n_frames];
     let mut out_im = vec![0.0f32; n_bins * n_frames];
     let mut frame = vec![0.0f32; n_fft];
-    let mut buf_re = vec![0.0f32; n_fft];
-    let mut buf_im = vec![0.0f32; n_fft];
+    let mut buf_re = vec![0.0f32; n_fft / 2];
+    let mut buf_im = vec![0.0f32; n_fft / 2];
     let mut spec_re = vec![0.0f32; n_bins];
     let mut spec_im = vec![0.0f32; n_bins];
 
@@ -445,7 +614,7 @@ pub fn istft_ola(
     let mut spec_re = vec![0.0f32; n_bins];
     let mut spec_im = vec![0.0f32; n_bins];
     let mut buf_re = vec![0.0f32; n_fft];
-    let mut buf_im = vec![0.0f32; n_fft];
+    let mut buf_im = vec![0.0f32; n_fft / 2];
 
     for t in 0..n_frames {
         for k in 0..n_bins {
@@ -469,7 +638,9 @@ pub fn istft_ola(
 }
 
 /// Internal frame-major STFT returning unit-phasor `(u_re, u_im)` of shape `[T, n_bins]`:
-/// `U = S / (|S| + 1e-6)`.
+/// - `leakage_floor_ratio == None` (`VOXVOC01` legacy & noise carrier): `U = S / (|S| + 1e-6)`
+/// - `leakage_floor_ratio == Some(ratio)` (`VOXVOC02` harmonic carrier with
+///   `FLAG_CARRIER_COVERAGE_MASK`): `floor = (max_mag * ratio).max(1e-6)`, `U = S / (|S| + floor)`.
 fn stft_unit_phasor_frame_major(
     x: &[f32],
     n_fft: usize,
@@ -477,6 +648,7 @@ fn stft_unit_phasor_frame_major(
     n_frames: usize,
     window: &[f32],
     plan: &FftPlan,
+    leakage_floor_ratio: Option<f32>,
 ) -> (Vec<f32>, Vec<f32>) {
     let n_bins = n_fft / 2 + 1;
     let pad = (n_fft - hop_length) / 2;
@@ -485,8 +657,8 @@ fn stft_unit_phasor_frame_major(
     let mut u_re = vec![0.0f32; n_frames * n_bins];
     let mut u_im = vec![0.0f32; n_frames * n_bins];
     let mut frame = vec![0.0f32; n_fft];
-    let mut buf_re = vec![0.0f32; n_fft];
-    let mut buf_im = vec![0.0f32; n_fft];
+    let mut buf_re = vec![0.0f32; n_fft / 2];
+    let mut buf_im = vec![0.0f32; n_fft / 2];
     let mut spec_re = vec![0.0f32; n_bins];
     let mut spec_im = vec![0.0f32; n_bins];
 
@@ -497,10 +669,25 @@ fn stft_unit_phasor_frame_major(
         }
         plan.rfft_into(&frame, &mut buf_re, &mut buf_im, &mut spec_re, &mut spec_im);
         let out_base = t * n_bins;
+        let floor = match leakage_floor_ratio {
+            None => 1e-6f32,
+            Some(ratio) => {
+                let mut max_mag = 0.0f32;
+                for k in 0..n_bins {
+                    let r = spec_re[k];
+                    let im = spec_im[k];
+                    let mag = (r * r + im * im).sqrt();
+                    if mag > max_mag {
+                        max_mag = mag;
+                    }
+                }
+                (max_mag * ratio).max(1e-6f32)
+            }
+        };
         for k in 0..n_bins {
             let r = spec_re[k];
             let im = spec_im[k];
-            let inv_mag = 1.0f32 / ((r * r + im * im).sqrt() + 1e-6);
+            let inv_mag = 1.0f32 / ((r * r + im * im).sqrt() + floor);
             u_re[out_base + k] = r * inv_mag;
             u_im[out_base + k] = im * inv_mag;
         }
@@ -554,37 +741,155 @@ impl DepthwiseConv1d {
         write_f32_slice(out, &self.bias);
     }
 
-    /// Forward pass directly on frame-major `[T, C]` tensor, writing into `out [T, C]`.
-    pub fn forward_frame_major(&self, input: &[f32], t_frames: usize, out: &mut [f32]) {
+    /// Transpose `[C, K]` kernel into `[K, C]` so the inner channel loop is contiguous & NEON-friendly.
+    pub fn transpose_w_kc(&self, w_kc: &mut [f32]) {
         let c = self.channels;
         let k = self.kernel_size;
-        let pad = self.padding as isize;
-        let t_i = t_frames as isize;
-        debug_assert_eq!(input.len(), t_frames * c);
-        debug_assert_eq!(out.len(), t_frames * c);
-
-        // Transpose small `[C, K]` kernel into `[K, C]` so inner channel loop is contiguous & NEON-friendly.
-        let mut w_kc = vec![0.0f32; k * c];
+        let kc = k.checked_mul(c).expect("DepthwiseConv1d kernel size overflow");
+        assert_eq!(self.weight.len(), kc);
+        assert_eq!(w_kc.len(), kc);
         for ch in 0..c {
             let w_base = ch * k;
             for ki in 0..k {
                 w_kc[ki * c + ch] = self.weight[w_base + ki];
             }
         }
+    }
 
+    /// Forward pass directly on frame-major `[T, C]` tensor using caller-pretransposed
+    /// `w_kc [K, C]` (zero heap allocation).
+    pub fn forward_frame_major_with_wkc(
+        &self,
+        input: &[f32],
+        t_frames: usize,
+        w_kc: &[f32],
+        out: &mut [f32],
+    ) {
+        let c = self.channels;
+        let k = self.kernel_size;
+        let tc = t_frames.checked_mul(c).expect("DepthwiseConv1d tensor size overflow");
+        let kc = k.checked_mul(c).expect("DepthwiseConv1d kernel size overflow");
+        assert_eq!(input.len(), tc);
+        assert_eq!(out.len(), tc);
+        assert_eq!(self.bias.len(), c);
+        assert_eq!(w_kc.len(), kc);
+        if t_frames == 0 || c == 0 {
+            return;
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            dwconv_pretransposed_neon(w_kc, &self.bias, input, t_frames, c, k, self.padding, out);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            dwconv_pretransposed_scalar(w_kc, &self.bias, input, t_frames, c, k, self.padding, out);
+        }
+    }
+
+    /// Forward pass directly on frame-major `[T, C]` tensor, writing into `out [T, C]`.
+    /// Reuses a thread-local scratch buffer for `w_kc` (zero per-call heap realloc after warmup).
+    pub fn forward_frame_major(&self, input: &[f32], t_frames: usize, out: &mut [f32]) {
+        thread_local! {
+            static W_KC_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+        }
+        let kc = self
+            .kernel_size
+            .checked_mul(self.channels)
+            .expect("DepthwiseConv1d kernel size overflow");
+        W_KC_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < kc {
+                buf.resize(kc, 0.0);
+            }
+            let w_kc = &mut buf[..kc];
+            self.transpose_w_kc(w_kc);
+            self.forward_frame_major_with_wkc(input, t_frames, w_kc, out);
+        });
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+fn dwconv_pretransposed_scalar(
+    w_kc: &[f32],
+    bias: &[f32],
+    input: &[f32],
+    t_frames: usize,
+    c: usize,
+    k: usize,
+    padding: usize,
+    out: &mut [f32],
+) {
+    let pad = padding as isize;
+    let t_i = t_frames as isize;
+    for t in 0..t_frames {
+        let dst = &mut out[t * c..(t + 1) * c];
+        dst.copy_from_slice(bias);
+        for ki in 0..k {
+            let src_t = (t as isize) + (ki as isize) - pad;
+            if src_t >= 0 && src_t < t_i {
+                let st = src_t as usize;
+                let src = &input[st * c..(st + 1) * c];
+                let w_row = &w_kc[ki * c..(ki + 1) * c];
+                for ch in 0..c {
+                    dst[ch] += src[ch] * w_row[ch];
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn dwconv_pretransposed_neon(
+    w_kc: &[f32],
+    bias: &[f32],
+    input: &[f32],
+    t_frames: usize,
+    c: usize,
+    k: usize,
+    padding: usize,
+    out: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    let pad = padding as isize;
+    let t_i = t_frames as isize;
+    let c_vec = c & !3;
+
+    // SAFETY: Caller asserted `input.len() == out.len() == t_frames * c`, `bias.len() == c`,
+    // `w_kc.len() == k * c`. NEON is architecturally mandatory on `aarch64`. Every vector load
+    // stays within `ch..ch+4` where `ch + 4 <= c_vec <= c`, and `src_t` is bounds-checked to
+    // `0 <= src_t < t_frames` before indexing `input`. `out` cannot alias `input`, `bias`, or `w_kc`.
+    unsafe {
+        let ip = input.as_ptr();
+        let wp = w_kc.as_ptr();
+        let bp = bias.as_ptr();
+        let op = out.as_mut_ptr();
         for t in 0..t_frames {
-            let dst = &mut out[t * c..(t + 1) * c];
-            dst.copy_from_slice(&self.bias);
-            for ki in 0..k {
-                let src_t = (t as isize) + (ki as isize) - pad;
-                if src_t >= 0 && src_t < t_i {
-                    let st = src_t as usize;
-                    let src = &input[st * c..(st + 1) * c];
-                    let w_row = &w_kc[ki * c..(ki + 1) * c];
-                    for ch in 0..c {
-                        dst[ch] += src[ch] * w_row[ch];
+            let dst = op.add(t * c);
+            let mut ch = 0usize;
+            while ch < c_vec {
+                let mut acc = vld1q_f32(bp.add(ch));
+                for ki in 0..k {
+                    let src_t = (t as isize) + (ki as isize) - pad;
+                    if src_t >= 0 && src_t < t_i {
+                        let s = vld1q_f32(ip.add((src_t as usize) * c + ch));
+                        let w = vld1q_f32(wp.add(ki * c + ch));
+                        acc = vfmaq_f32(acc, s, w);
                     }
                 }
+                vst1q_f32(dst.add(ch), acc);
+                ch += 4;
+            }
+            while ch < c {
+                let mut acc = *bp.add(ch);
+                for ki in 0..k {
+                    let src_t = (t as isize) + (ki as isize) - pad;
+                    if src_t >= 0 && src_t < t_i {
+                        acc += *ip.add((src_t as usize) * c + ch) * *wp.add(ki * c + ch);
+                    }
+                }
+                *dst.add(ch) = acc;
+                ch += 1;
             }
         }
     }
@@ -623,13 +928,42 @@ impl Linear {
     }
 
     /// Forward pass on frame-major `[T, in_features]` -> `[T, out_features]`.
-    /// Uses 4-frame tiling so each weight row is reused across 4 contiguous dot products.
+    /// Dispatches to an `aarch64` NEON `4x4` tiled kernel (keeping each 4-row weight tile hot
+    /// in L1 across frames, with exact tails for odd `T`/`M`/`K`) or portable scalar fallback.
     pub fn forward_frame_major(&self, input: &[f32], t_frames: usize, out: &mut [f32]) {
         let k = self.in_features;
         let m = self.out_features;
-        debug_assert_eq!(input.len(), t_frames * k);
-        debug_assert_eq!(out.len(), t_frames * m);
+        assert_eq!(
+            self.weight.len(),
+            m.checked_mul(k).expect("Linear weight size overflow")
+        );
+        assert_eq!(self.bias.len(), m);
+        assert_eq!(
+            input.len(),
+            t_frames.checked_mul(k).expect("Linear input size overflow")
+        );
+        assert_eq!(
+            out.len(),
+            t_frames.checked_mul(m).expect("Linear output size overflow")
+        );
+        if t_frames == 0 || m == 0 {
+            return;
+        }
 
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.forward_frame_major_neon(input, t_frames, out);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.forward_frame_major_scalar(input, t_frames, out);
+        }
+    }
+
+    #[cfg(any(not(target_arch = "aarch64"), test))]
+    fn forward_frame_major_scalar(&self, input: &[f32], t_frames: usize, out: &mut [f32]) {
+        let k = self.in_features;
+        let m = self.out_features;
         let mut t = 0usize;
         while t + 4 <= t_frames {
             let x0 = &input[t * k..(t + 1) * k];
@@ -675,6 +1009,166 @@ impl Linear {
                 o_row[oc] = s;
             }
             t += 1;
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn forward_frame_major_neon(&self, input: &[f32], t_frames: usize, out: &mut [f32]) {
+        use std::arch::aarch64::*;
+        let k = self.in_features;
+        let m = self.out_features;
+        let k_vec = k & !3;
+        let m_vec = m & !3;
+        let t_vec = t_frames & !3;
+
+        // SAFETY: Caller (`forward_frame_major`) asserted exact lengths:
+        // `weight.len() == m * k`, `bias.len() == m`, `input.len() == t_frames * k`,
+        // `out.len() == t_frames * m`. NEON is architecturally mandatory on `aarch64`.
+        // All vector loads/stores are strictly guarded by `oc + 4 <= m_vec <= m`,
+        // `t + 4 <= t_vec <= t_frames`, and `i + 4 <= k_vec <= k`; tail loops cover
+        // remainders element-by-element inside exact bounds. `out` cannot alias inputs.
+        unsafe {
+            let wp = self.weight.as_ptr();
+            let xp = input.as_ptr();
+            let op = out.as_mut_ptr();
+            let bp = self.bias.as_ptr();
+
+            // `oc` outer keeps the 4 weight rows hot in L1 across all frames.
+            let mut oc = 0usize;
+            while oc < m_vec {
+                let w0 = wp.add(oc * k);
+                let w1 = wp.add((oc + 1) * k);
+                let w2 = wp.add((oc + 2) * k);
+                let w3 = wp.add((oc + 3) * k);
+                let bv = vld1q_f32(bp.add(oc));
+
+                let mut t = 0usize;
+                while t < t_vec {
+                    let x0 = xp.add(t * k);
+                    let x1 = xp.add((t + 1) * k);
+                    let x2 = xp.add((t + 2) * k);
+                    let x3 = xp.add((t + 3) * k);
+
+                    let mut c00 = vdupq_n_f32(0.0);
+                    let mut c01 = vdupq_n_f32(0.0);
+                    let mut c02 = vdupq_n_f32(0.0);
+                    let mut c03 = vdupq_n_f32(0.0);
+                    let mut c10 = vdupq_n_f32(0.0);
+                    let mut c11 = vdupq_n_f32(0.0);
+                    let mut c12 = vdupq_n_f32(0.0);
+                    let mut c13 = vdupq_n_f32(0.0);
+                    let mut c20 = vdupq_n_f32(0.0);
+                    let mut c21 = vdupq_n_f32(0.0);
+                    let mut c22 = vdupq_n_f32(0.0);
+                    let mut c23 = vdupq_n_f32(0.0);
+                    let mut c30 = vdupq_n_f32(0.0);
+                    let mut c31 = vdupq_n_f32(0.0);
+                    let mut c32 = vdupq_n_f32(0.0);
+                    let mut c33 = vdupq_n_f32(0.0);
+
+                    let mut i = 0usize;
+                    while i < k_vec {
+                        let xv0 = vld1q_f32(x0.add(i));
+                        let xv1 = vld1q_f32(x1.add(i));
+                        let xv2 = vld1q_f32(x2.add(i));
+                        let xv3 = vld1q_f32(x3.add(i));
+
+                        let wv0 = vld1q_f32(w0.add(i));
+                        c00 = vfmaq_f32(c00, xv0, wv0);
+                        c10 = vfmaq_f32(c10, xv1, wv0);
+                        c20 = vfmaq_f32(c20, xv2, wv0);
+                        c30 = vfmaq_f32(c30, xv3, wv0);
+
+                        let wv1 = vld1q_f32(w1.add(i));
+                        c01 = vfmaq_f32(c01, xv0, wv1);
+                        c11 = vfmaq_f32(c11, xv1, wv1);
+                        c21 = vfmaq_f32(c21, xv2, wv1);
+                        c31 = vfmaq_f32(c31, xv3, wv1);
+
+                        let wv2 = vld1q_f32(w2.add(i));
+                        c02 = vfmaq_f32(c02, xv0, wv2);
+                        c12 = vfmaq_f32(c12, xv1, wv2);
+                        c22 = vfmaq_f32(c22, xv2, wv2);
+                        c32 = vfmaq_f32(c32, xv3, wv2);
+
+                        let wv3 = vld1q_f32(w3.add(i));
+                        c03 = vfmaq_f32(c03, xv0, wv3);
+                        c13 = vfmaq_f32(c13, xv1, wv3);
+                        c23 = vfmaq_f32(c23, xv2, wv3);
+                        c33 = vfmaq_f32(c33, xv3, wv3);
+                        i += 4;
+                    }
+
+                    let mut s0 = vaddq_f32(vpaddq_f32(vpaddq_f32(c00, c01), vpaddq_f32(c02, c03)), bv);
+                    let mut s1 = vaddq_f32(vpaddq_f32(vpaddq_f32(c10, c11), vpaddq_f32(c12, c13)), bv);
+                    let mut s2 = vaddq_f32(vpaddq_f32(vpaddq_f32(c20, c21), vpaddq_f32(c22, c23)), bv);
+                    let mut s3 = vaddq_f32(vpaddq_f32(vpaddq_f32(c30, c31), vpaddq_f32(c32, c33)), bv);
+
+                    // Exact tail for k % 4 != 0
+                    for i_rem in k_vec..k {
+                        let w_tail = [*w0.add(i_rem), *w1.add(i_rem), *w2.add(i_rem), *w3.add(i_rem)];
+                        let wv = vld1q_f32(w_tail.as_ptr());
+                        s0 = vfmaq_n_f32(s0, wv, *x0.add(i_rem));
+                        s1 = vfmaq_n_f32(s1, wv, *x1.add(i_rem));
+                        s2 = vfmaq_n_f32(s2, wv, *x2.add(i_rem));
+                        s3 = vfmaq_n_f32(s3, wv, *x3.add(i_rem));
+                    }
+
+                    vst1q_f32(op.add(t * m + oc), s0);
+                    vst1q_f32(op.add((t + 1) * m + oc), s1);
+                    vst1q_f32(op.add((t + 2) * m + oc), s2);
+                    vst1q_f32(op.add((t + 3) * m + oc), s3);
+                    t += 4;
+                }
+
+                // Exact tail for t_frames % 4 != 0 (1x4 NEON dot per remaining frame)
+                while t < t_frames {
+                    let x0 = xp.add(t * k);
+                    let mut c0 = vdupq_n_f32(0.0);
+                    let mut c1 = vdupq_n_f32(0.0);
+                    let mut c2 = vdupq_n_f32(0.0);
+                    let mut c3 = vdupq_n_f32(0.0);
+                    let mut i = 0usize;
+                    while i < k_vec {
+                        let xv = vld1q_f32(x0.add(i));
+                        c0 = vfmaq_f32(c0, xv, vld1q_f32(w0.add(i)));
+                        c1 = vfmaq_f32(c1, xv, vld1q_f32(w1.add(i)));
+                        c2 = vfmaq_f32(c2, xv, vld1q_f32(w2.add(i)));
+                        c3 = vfmaq_f32(c3, xv, vld1q_f32(w3.add(i)));
+                        i += 4;
+                    }
+                    let mut s = vaddq_f32(vpaddq_f32(vpaddq_f32(c0, c1), vpaddq_f32(c2, c3)), bv);
+                    for i_rem in k_vec..k {
+                        let w_tail = [*w0.add(i_rem), *w1.add(i_rem), *w2.add(i_rem), *w3.add(i_rem)];
+                        s = vfmaq_n_f32(s, vld1q_f32(w_tail.as_ptr()), *x0.add(i_rem));
+                    }
+                    vst1q_f32(op.add(t * m + oc), s);
+                    t += 1;
+                }
+
+                oc += 4;
+            }
+
+            // Exact tail for out_features % 4 != 0
+            while oc < m {
+                let w_row = wp.add(oc * k);
+                let b = *bp.add(oc);
+                for t in 0..t_frames {
+                    let x0 = xp.add(t * k);
+                    let mut acc = vdupq_n_f32(0.0);
+                    let mut i = 0usize;
+                    while i < k_vec {
+                        acc = vfmaq_f32(acc, vld1q_f32(x0.add(i)), vld1q_f32(w_row.add(i)));
+                        i += 4;
+                    }
+                    let mut s = b + vaddvq_f32(acc);
+                    for i_rem in k_vec..k {
+                        s += *x0.add(i_rem) * *w_row.add(i_rem);
+                    }
+                    *op.add(t * m + oc) = s;
+                }
+                oc += 1;
+            }
         }
     }
 }
@@ -755,6 +1249,34 @@ impl ConvNeXtBlock {
     ) {
         let dim = self.dwconv.channels;
         self.dwconv.forward_frame_major(x, t_frames, h_buf);
+        self.finish_frame_major_inplace(x, t_frames, dim, h_buf, mid_buf, out_buf);
+    }
+
+    /// Execute one ConvNeXt block using pre-transposed `w_kc [K, C]` (zero heap allocations).
+    pub fn forward_frame_major_inplace_with_wkc(
+        &self,
+        x: &mut [f32],
+        t_frames: usize,
+        w_kc: &[f32],
+        h_buf: &mut [f32],
+        mid_buf: &mut [f32],
+        out_buf: &mut [f32],
+    ) {
+        let dim = self.dwconv.channels;
+        self.dwconv
+            .forward_frame_major_with_wkc(x, t_frames, w_kc, h_buf);
+        self.finish_frame_major_inplace(x, t_frames, dim, h_buf, mid_buf, out_buf);
+    }
+
+    fn finish_frame_major_inplace(
+        &self,
+        x: &mut [f32],
+        t_frames: usize,
+        dim: usize,
+        h_buf: &mut [f32],
+        mid_buf: &mut [f32],
+        out_buf: &mut [f32],
+    ) {
         layer_norm_frame_major_inplace(&self.norm, h_buf, t_frames);
         self.pwconv1.forward_frame_major(h_buf, t_frames, mid_buf);
         for v in mid_buf.iter_mut() {
@@ -771,6 +1293,223 @@ impl ConvNeXtBlock {
             }
         }
     }
+}
+
+// ============================================================================
+// Harmonic Carrier Generation (M1: Complex Phasor Ladder NEON + Scalar Fallback)
+// ============================================================================
+
+#[inline]
+fn harmonic_limit(f0_up: f32, n_harm: usize) -> usize {
+    if f0_up <= 40.0 || n_harm == 0 {
+        return 0;
+    }
+    let mut hm = ((22000.0f32 / f0_up) as usize).min(n_harm);
+    while hm > 0 && (hm as f32) * f0_up >= 22000.0 {
+        hm -= 1;
+    }
+    if hm < n_harm && ((hm + 1) as f32) * f0_up < 22000.0 {
+        hm += 1;
+    }
+    hm
+}
+
+#[inline]
+fn eval_f0_and_base_phasor(
+    f0_hz: &[f32],
+    n: usize,
+    hop_f: f64,
+    max_idx: f64,
+    sr: f64,
+    cycles: &mut f64,
+) -> (f32, f32, f32) {
+    let src_x = (((n as f64) + 0.5) / hop_f - 0.5).clamp(0.0, max_idx);
+    let i0 = src_x.floor() as usize;
+    let i1 = (i0 + 1).min(f0_hz.len() - 1);
+    let frac = (src_x - (i0 as f64)) as f32;
+    let f0_up = f0_hz[i0] * (1.0 - frac) + f0_hz[i1] * frac;
+    *cycles += (f0_up as f64) / sr;
+    if f0_up <= 40.0 {
+        return (f0_up, 1.0, 0.0);
+    }
+    let phi = std::f64::consts::TAU * cycles.rem_euclid(1.0);
+    let (s, c) = phi.sin_cos();
+    (f0_up, c as f32, s as f32)
+}
+
+#[inline]
+fn phasor_ladder_scalar_sample(c1: f32, s1: f32, h_max: usize, inv_sqrt_h: &[f32]) -> f32 {
+    if h_max == 0 {
+        return 0.0;
+    }
+    let mut zr = c1;
+    let mut zi = s1;
+    let mut acc = inv_sqrt_h[0] * zi;
+    for &amp in &inv_sqrt_h[1..h_max] {
+        let nzr = zr * c1 - zi * s1;
+        let nzi = zr * s1 + zi * c1;
+        zr = nzr;
+        zi = nzi;
+        acc += amp * zi;
+    }
+    acc
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+fn generate_harmonic_carrier_scalar(
+    f0_hz: &[f32],
+    hop: usize,
+    sample_rate: usize,
+    n_harm: usize,
+    out: &mut [f32],
+) {
+    let t_frames = f0_hz.len();
+    let n_samples = t_frames * hop;
+    assert_eq!(out.len(), n_samples);
+    if n_samples == 0 || n_harm == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let sr = sample_rate as f64;
+    let hop_f = hop as f64;
+    let max_idx = (t_frames - 1) as f64;
+    let inv_sqrt_h: Vec<f32> = (1..=n_harm).map(|h| 1.0f32 / (h as f32).sqrt()).collect();
+
+    let mut cycles = 0.0f64;
+    for (n, dst) in out.iter_mut().enumerate() {
+        let (f0_up, c1, s1) =
+            eval_f0_and_base_phasor(f0_hz, n, hop_f, max_idx, sr, &mut cycles);
+        let h_max = harmonic_limit(f0_up, n_harm);
+        *dst = phasor_ladder_scalar_sample(c1, s1, h_max, &inv_sqrt_h);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn generate_harmonic_carrier_neon(
+    f0_hz: &[f32],
+    hop: usize,
+    sample_rate: usize,
+    n_harm: usize,
+    out: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    let t_frames = f0_hz.len();
+    let n_samples = t_frames * hop;
+    assert_eq!(out.len(), n_samples);
+    if n_samples == 0 || n_harm == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let sr = sample_rate as f64;
+    let hop_f = hop as f64;
+    let max_idx = (t_frames - 1) as f64;
+    let inv_sqrt_h: Vec<f32> = (1..=n_harm).map(|h| 1.0f32 / (h as f32).sqrt()).collect();
+
+    let mut cycles = 0.0f64;
+    let mut n = 0usize;
+    while n + 4 <= n_samples {
+        let mut c_arr = [0.0f32; 4];
+        let mut s_arr = [0.0f32; 4];
+        let mut hm_arr = [0usize; 4];
+        let mut h_min = n_harm;
+        let mut h_max_any = 0usize;
+        for lane in 0..4 {
+            let (f0_up, c1, s1) =
+                eval_f0_and_base_phasor(f0_hz, n + lane, hop_f, max_idx, sr, &mut cycles);
+            let hm = harmonic_limit(f0_up, n_harm);
+            c_arr[lane] = c1;
+            s_arr[lane] = s1;
+            hm_arr[lane] = hm;
+            h_min = h_min.min(hm);
+            h_max_any = h_max_any.max(hm);
+        }
+
+        if h_max_any == 0 {
+            out[n..n + 4].fill(0.0);
+            n += 4;
+            continue;
+        }
+        // Mixed voiced/unvoiced 4-sample transition: evaluate per lane cleanly to avoid leakage.
+        if h_min == 0 {
+            for lane in 0..4 {
+                out[n + lane] =
+                    phasor_ladder_scalar_sample(c_arr[lane], s_arr[lane], hm_arr[lane], &inv_sqrt_h);
+            }
+            n += 4;
+            continue;
+        }
+
+        // SAFETY: NEON is architecturally mandatory on `aarch64`. `c_arr` and `s_arr` are
+        // initialized 4-element `f32` stack arrays. `1 <= h_min <= h_max_any <= n_harm ==
+        // inv_sqrt_h.len()`, so `inv_sqrt_h[0]` and `inv_sqrt_h[1..h_min]` are strictly in bounds.
+        // `n + 4 <= n_samples == out.len()`, so `out.as_mut_ptr().add(n)` has 4 valid writable floats.
+        unsafe {
+            let c1 = vld1q_f32(c_arr.as_ptr());
+            let s1 = vld1q_f32(s_arr.as_ptr());
+            let mut zr = c1;
+            let mut zi = s1;
+            let mut acc = vmulq_n_f32(zi, inv_sqrt_h[0]);
+
+            for &amp in &inv_sqrt_h[1..h_min] {
+                let nzr = vfmsq_f32(vmulq_f32(zr, c1), zi, s1);
+                let nzi = vfmaq_f32(vmulq_f32(zr, s1), zi, c1);
+                zr = nzr;
+                zi = nzi;
+                acc = vfmaq_n_f32(acc, zi, amp);
+            }
+
+            if h_min < h_max_any {
+                let mut tmp = [0.0f32; 4];
+                let mut zr_a = [0.0f32; 4];
+                let mut zi_a = [0.0f32; 4];
+                vst1q_f32(tmp.as_mut_ptr(), acc);
+                vst1q_f32(zr_a.as_mut_ptr(), zr);
+                vst1q_f32(zi_a.as_mut_ptr(), zi);
+                for lane in 0..4 {
+                    let mut cr = zr_a[lane];
+                    let mut ci = zi_a[lane];
+                    let cl = c_arr[lane];
+                    let sl = s_arr[lane];
+                    for &amp in &inv_sqrt_h[h_min..hm_arr[lane]] {
+                        let ncr = cr * cl - ci * sl;
+                        let nci = cr * sl + ci * cl;
+                        cr = ncr;
+                        ci = nci;
+                        tmp[lane] += amp * ci;
+                    }
+                }
+                out[n..n + 4].copy_from_slice(&tmp);
+            } else {
+                vst1q_f32(out.as_mut_ptr().add(n), acc);
+            }
+        }
+        n += 4;
+    }
+
+    while n < n_samples {
+        let (f0_up, c1, s1) = eval_f0_and_base_phasor(f0_hz, n, hop_f, max_idx, sr, &mut cycles);
+        let h_max = harmonic_limit(f0_up, n_harm);
+        out[n] = phasor_ladder_scalar_sample(c1, s1, h_max, &inv_sqrt_h);
+        n += 1;
+    }
+}
+
+/// Smooth raised-cosine harmonic coverage mask for `VOXVOC02` `FLAG_NOISE_RESIDUAL_WEIGHT`.
+#[inline]
+fn coverage_mask(freq_hz: f32, f_cov: f32, fade_hz: f32) -> f32 {
+    if f_cov <= 0.0 || freq_hz >= f_cov {
+        return 0.0;
+    }
+    let f_start = (f_cov - fade_hz).max(0.0);
+    if freq_hz <= f_start {
+        return 1.0;
+    }
+    let span = f_cov - f_start;
+    if span <= 0.0 {
+        return 0.0;
+    }
+    let x = (freq_hz - f_start) / span;
+    0.5 * (1.0 + (std::f32::consts::PI * x).cos())
 }
 
 // ============================================================================
@@ -791,27 +1530,27 @@ pub struct VoxVocosModel {
 }
 
 impl VoxVocosModel {
-    /// Load a `VOXVOC01` binary model from disk.
+    /// Load a `VOXVOC01` or `VOXVOC02` binary model from disk.
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let data = fs::read(path.as_ref())
-            .map_err(|e| format!("failed to read VOXVOC01 file {:?}: {}", path.as_ref(), e))?;
+            .map_err(|e| format!("failed to read VOXVOC01/VOXVOC02 file {:?}: {}", path.as_ref(), e))?;
         Self::from_bytes(&data)
     }
 
-    /// Parse a `VOXVOC01` binary buffer in exact sequential order matching `train_vocos_48k.py`.
+    /// Parse a `VOXVOC01` or `VOXVOC02` binary buffer in exact sequential order matching `train_vocos_48k.py`.
     pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
         if data.len() < VOXVOC01_HEADER_BYTES {
             return Err(format!(
-                "VOXVOC01 buffer too short: {} bytes (need >= {})",
+                "VOXVOC buffer too short: {} bytes (need >= {})",
                 data.len(),
                 VOXVOC01_HEADER_BYTES
             ));
         }
-        if &data[0..8] != VOXVOC01_MAGIC {
+        let magic = &data[0..8];
+        if magic != VOXVOC01_MAGIC && magic != VOXVOC02_MAGIC {
             return Err(format!(
-                "invalid VOXVOC01 magic: {:?} (expected {:?})",
-                &data[0..8],
-                VOXVOC01_MAGIC
+                "invalid VOXVOC magic: {:?} (expected {:?} or {:?})",
+                magic, VOXVOC01_MAGIC, VOXVOC02_MAGIC
             ));
         }
 
@@ -895,8 +1634,26 @@ impl VoxVocosModel {
         )?;
         let embed_norm = LayerNorm::read(data, &mut cur, dim, VOCOS_LN_EPS)?;
 
-        // 3. ConvNeXt blocks
-        let mut blocks = Vec::with_capacity(n_blocks);
+        // 3. ConvNeXt blocks (bound untrusted header count before preallocation)
+        const MAX_VOCOS_BLOCKS: usize = 256;
+        if n_blocks > MAX_VOCOS_BLOCKS {
+            return Err(format!(
+                "VOXVOC01 n_blocks {} exceeds safety cap {}",
+                n_blocks, MAX_VOCOS_BLOCKS
+            ));
+        }
+        let min_block_bytes = dim.saturating_mul(2);
+        let rem_bytes = data.len().saturating_sub(cur);
+        if min_block_bytes > 0 && n_blocks > rem_bytes / min_block_bytes {
+            return Err(format!(
+                "VOXVOC01 n_blocks {} exceeds remaining {} bytes",
+                n_blocks, rem_bytes
+            ));
+        }
+        let mut blocks = Vec::new();
+        blocks
+            .try_reserve_exact(n_blocks)
+            .map_err(|_| format!("VOXVOC01 failed to allocate {} blocks", n_blocks))?;
         for _ in 0..n_blocks {
             blocks.push(ConvNeXtBlock::read(data, &mut cur, dim, hidden_dim, dw_kernel)?);
         }
@@ -925,10 +1682,15 @@ impl VoxVocosModel {
         })
     }
 
-    /// Serialize this model to exact `VOXVOC01` binary format.
+    /// Serialize this model to exact `VOXVOC01` (`flags == 0`) or `VOXVOC02` (`flags != 0`) binary format.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(VOXVOC01_MAGIC);
+        let magic = if self.header.is_v2() {
+            VOXVOC02_MAGIC
+        } else {
+            VOXVOC01_MAGIC
+        };
+        out.extend_from_slice(magic);
         let h = &self.header;
         for &v in &[
             h.n_mels as u32,
@@ -963,43 +1725,35 @@ impl VoxVocosModel {
     }
 
     /// Exact `CarrierGen` harmonic excitation waveform `s_harm` of length `T * hop_length`.
+    /// Uses an `aarch64` NEON `f32x4` complex phasor ladder (seeded from exact `f64` `(cos φ, sin φ)`
+    /// per sample) with portable scalar fallback, supporting arbitrary `n_harmonics` (`16`, `64`, `256+`).
     pub fn generate_harmonic_carrier(&self, f0_hz: &[f32]) -> Vec<f32> {
         let t_frames = f0_hz.len();
         let hop = self.header.hop_length;
         let n_samples = t_frames * hop;
         let mut s_harm = vec![0.0f32; n_samples];
-        if n_samples == 0 {
+        if n_samples == 0 || self.header.n_harmonics == 0 {
             return s_harm;
         }
-
-        let sr = self.header.sample_rate as f64;
-        let hop_f = hop as f64;
-        let max_idx = (t_frames - 1) as f64;
-        let n_harm = self.header.n_harmonics;
-        let inv_sqrt_h: Vec<f32> = (1..=n_harm).map(|h| 1.0f32 / (h as f32).sqrt()).collect();
-
-        let mut cycles = 0.0f64;
-        for n in 0..n_samples {
-            let src_x = (((n as f64) + 0.5) / hop_f - 0.5).clamp(0.0, max_idx);
-            let i0 = src_x.floor() as usize;
-            let i1 = (i0 + 1).min(t_frames - 1);
-            let frac = (src_x - (i0 as f64)) as f32;
-            let f0_up = f0_hz[i0] * (1.0 - frac) + f0_hz[i1] * frac;
-            let uv_up = if f0_up > 40.0 { 1.0f32 } else { 0.0f32 };
-
-            cycles += (f0_up as f64) / sr;
-            let phi = (std::f64::consts::TAU * cycles.rem_euclid(1.0)) as f32;
-
-            if uv_up > 0.0 {
-                let mut acc = 0.0f32;
-                for h in 0..n_harm {
-                    let hf = (h + 1) as f32;
-                    if hf * f0_up < 22000.0 {
-                        acc += inv_sqrt_h[h] * (hf * phi).sin();
-                    }
-                }
-                s_harm[n] = acc;
-            }
+        #[cfg(target_arch = "aarch64")]
+        {
+            generate_harmonic_carrier_neon(
+                f0_hz,
+                hop,
+                self.header.sample_rate,
+                self.header.n_harmonics,
+                &mut s_harm,
+            );
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            generate_harmonic_carrier_scalar(
+                f0_hz,
+                hop,
+                self.header.sample_rate,
+                self.header.n_harmonics,
+                &mut s_harm,
+            );
         }
         s_harm
     }
@@ -1092,15 +1846,23 @@ impl VoxVocosModel {
         }
         layer_norm_frame_major_inplace(&self.embed_norm, &mut x_fm, t_frames);
 
-        // 3. ConvNeXt backbone in frame-major `[T, dim]`
+        // 3. ConvNeXt backbone in frame-major `[T, dim]` with pre-transposed `w_kc` (zero per-block realloc)
         let hidden_dim = self.header.hidden_dim;
         let mut h_buf = vec![0.0f32; t_frames * dim];
         let mut mid_buf = vec![0.0f32; t_frames * hidden_dim];
         let mut out_buf = vec![0.0f32; t_frames * dim];
-        for block in &self.blocks {
-            block.forward_frame_major_inplace(
+        let dw_kc_len = self.header.dw_kernel * dim;
+        let mut w_kc_all = vec![0.0f32; self.blocks.len() * dw_kc_len];
+        for (bi, block) in self.blocks.iter().enumerate() {
+            let w_kc = &mut w_kc_all[bi * dw_kc_len..(bi + 1) * dw_kc_len];
+            block.dwconv.transpose_w_kc(w_kc);
+        }
+        for (bi, block) in self.blocks.iter().enumerate() {
+            let w_kc = &w_kc_all[bi * dw_kc_len..(bi + 1) * dw_kc_len];
+            block.forward_frame_major_inplace_with_wkc(
                 &mut x_fm,
                 t_frames,
+                w_kc,
                 &mut h_buf,
                 &mut mid_buf,
                 &mut out_buf,
@@ -1117,9 +1879,17 @@ impl VoxVocosModel {
         let window = hann_window_periodic(n_fft);
         let plan = FftPlan::new(n_fft);
 
+        let use_coverage_mask = (self.header.flags & FLAG_CARRIER_COVERAGE_MASK) != 0;
+        let use_noise_residual = (self.header.flags & FLAG_NOISE_RESIDUAL_WEIGHT) != 0;
+        let harm_floor = if use_coverage_mask {
+            Some(HARMONIC_LEAKAGE_FLOOR_RATIO)
+        } else {
+            None
+        };
+
         let s_harm = self.generate_harmonic_carrier(f0_hz);
         let (uh_re, uh_im) =
-            stft_unit_phasor_frame_major(&s_harm, n_fft, hop, t_frames, &window, &plan);
+            stft_unit_phasor_frame_major(&s_harm, n_fft, hop, t_frames, &window, &plan, harm_floor);
 
         let generated_noise;
         let s_noise: &[f32] = if let Some(n) = noise_override {
@@ -1130,7 +1900,7 @@ impl VoxVocosModel {
             &generated_noise
         };
         let (un_re, un_im) =
-            stft_unit_phasor_frame_major(s_noise, n_fft, hop, t_frames, &window, &plan);
+            stft_unit_phasor_frame_major(s_noise, n_fft, hop, t_frames, &window, &plan, None);
 
         // 6. HNM-iSTFT Head & Overlap-Add
         let pad_len = n_samples + 2 * pad;
@@ -1139,7 +1909,15 @@ impl VoxVocosModel {
         let mut z_re = vec![0.0f32; n_bins];
         let mut z_im = vec![0.0f32; n_bins];
         let mut buf_re = vec![0.0f32; n_fft];
-        let mut buf_im = vec![0.0f32; n_fft];
+        let mut buf_im = vec![0.0f32; n_fft / 2];
+        let bin_hz = (self.header.sample_rate as f32) / (n_fft as f32);
+        let fade_hz_raw = (self.header.reserved >> 16) as f32;
+        let fade_hz = if fade_hz_raw > 0.0 {
+            fade_hz_raw
+        } else {
+            DEFAULT_COVERAGE_FADE_HZ
+        };
+        let n_harm_f = self.header.n_harmonics as f32;
 
         for t in 0..t_frames {
             let h_base = t * head_out_dim;
@@ -1148,7 +1926,13 @@ impl VoxVocosModel {
             let p_re = &head_out[h_base + 2 * n_bins..h_base + 3 * n_bins];
             let p_im = &head_out[h_base + 3 * n_bins..h_base + 4 * n_bins];
 
-            let uv_f = if f0_hz[t] > 40.0 { 1.0f32 } else { 0.0f32 };
+            let f0_t = f0_hz[t];
+            let uv_f = if f0_t > 40.0 { 1.0f32 } else { 0.0f32 };
+            let f_cov = if uv_f > 0.0 {
+                (22000.0f32).min(n_harm_f * f0_t)
+            } else {
+                0.0
+            };
             let c_base = t * n_bins;
 
             for k in 0..n_bins {
@@ -1165,8 +1949,13 @@ impl VoxVocosModel {
                 let uh_rot_re = uhr * pr - uhi * pi;
                 let uh_rot_im = uhr * pi + uhi * pr;
 
-                let w_h = (alpha + 1e-8).sqrt();
-                let w_n = (1.0f32 - alpha + 1e-8).sqrt();
+                let (w_h, w_n) = if use_noise_residual {
+                    let mask = coverage_mask((k as f32) * bin_hz, f_cov, fade_hz);
+                    let a_eff = alpha * mask;
+                    ((a_eff + 1e-8).sqrt(), (1.0f32 - a_eff + 1e-8).sqrt())
+                } else {
+                    ((alpha + 1e-8).sqrt(), (1.0f32 - alpha + 1e-8).sqrt())
+                };
                 z_re[k] = mag * (w_h * uh_rot_re + w_n * un_re[c_base + k]);
                 z_im[k] = mag * (w_h * uh_rot_im + w_n * un_im[c_base + k]);
             }
@@ -1188,5 +1977,441 @@ impl VoxVocosModel {
             wav.push(s.clamp(-0.999, 0.999));
         }
         Ok(wav)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::f16::{f16_to_f32, f32_to_f16};
+
+    fn build_glide_f0(n_frames: usize, f_start: f32, f_end: f32, vibrato_cents: f32) -> Vec<f32> {
+        let mut f0 = Vec::with_capacity(n_frames);
+        for t in 0..n_frames {
+            let frac = t as f64 / (n_frames.saturating_sub(1).max(1) as f64);
+            let log_f = (f_start as f64).ln() * (1.0 - frac) + (f_end as f64).ln() * frac;
+            let vib = (vibrato_cents as f64 / 1200.0)
+                * (std::f64::consts::TAU * 5.5 * (t as f64) / 200.0).sin();
+            f0.push((log_f + vib * std::f64::consts::LN_2).exp() as f32);
+        }
+        f0
+    }
+
+    fn carrier_ref_f64(f0_hz: &[f32], hop: usize, sr: usize, n_harm: usize) -> Vec<f32> {
+        let t_frames = f0_hz.len();
+        let n_samples = t_frames * hop;
+        let mut out = vec![0.0f32; n_samples];
+        let sr_f = sr as f64;
+        let hop_f = hop as f64;
+        let max_idx = (t_frames - 1) as f64;
+        let inv_sqrt_h: Vec<f64> = (1..=n_harm).map(|h| 1.0 / (h as f64).sqrt()).collect();
+        let mut cycles = 0.0f64;
+        for (n, dst) in out.iter_mut().enumerate() {
+            let src_x = (((n as f64) + 0.5) / hop_f - 0.5).clamp(0.0, max_idx);
+            let i0 = src_x.floor() as usize;
+            let i1 = (i0 + 1).min(t_frames - 1);
+            let frac = (src_x - (i0 as f64)) as f32;
+            let f0_up = f0_hz[i0] * (1.0 - frac) + f0_hz[i1] * frac;
+            cycles += (f0_up as f64) / sr_f;
+            if f0_up > 40.0 {
+                let phi = std::f64::consts::TAU * cycles.rem_euclid(1.0);
+                let mut acc = 0.0f64;
+                for h in 0..n_harm {
+                    let hf = (h + 1) as f32;
+                    if hf * f0_up < 22000.0 {
+                        acc += inv_sqrt_h[h] * (((h + 1) as f64) * phi).sin();
+                    }
+                }
+                *dst = acc as f32;
+            }
+        }
+        out
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    fn make_synthetic_vocos(flags: u32, reserved: u32) -> VoxVocosModel {
+        let mut rng = Rng::new(505);
+        let n_mels = 80usize;
+        let dim = 16usize;
+        let hidden_dim = 32usize;
+        let n_blocks = 2usize;
+        let dw_kernel = 7usize;
+        let embed_kernel = 7usize;
+        let n_fft = 64usize;
+        let hop_length = 16usize;
+        let n_bins = n_fft / 2 + 1;
+        let header = VoxVocosHeader {
+            n_mels,
+            dim,
+            hidden_dim,
+            n_blocks,
+            dw_kernel,
+            embed_kernel,
+            n_fft,
+            hop_length,
+            sample_rate: 48_000,
+            n_harmonics: 16,
+            in_channels: n_mels + 2,
+            head_out_dim: 4 * n_bins,
+            flags,
+            reserved,
+        };
+        let make_lin = |rng: &mut Rng, inf: usize, outf: usize, scale: f32| Linear {
+            in_features: inf,
+            out_features: outf,
+            weight: (0..outf * inf)
+                .map(|_| f16_to_f32(f32_to_f16(rng.randn() * scale)))
+                .collect(),
+            bias: (0..outf).map(|_| rng.randn() * (scale * 0.5)).collect(),
+        };
+        let make_dw = |rng: &mut Rng, ch: usize, k: usize, scale: f32| DepthwiseConv1d {
+            channels: ch,
+            kernel_size: k,
+            padding: k / 2,
+            weight: (0..ch * k)
+                .map(|_| f16_to_f32(f32_to_f16(rng.randn() * scale)))
+                .collect(),
+            bias: (0..ch).map(|_| rng.randn() * (scale * 0.5)).collect(),
+        };
+        let make_ln = |ch: usize| LayerNorm {
+            channels: ch,
+            eps: VOCOS_LN_EPS,
+            weight: vec![1.0; ch],
+            bias: vec![0.0; ch],
+        };
+        let embed_conv = Conv1d {
+            c_in: header.in_channels,
+            c_out: dim,
+            kernel_size: embed_kernel,
+            stride: 1,
+            padding: embed_kernel / 2,
+            dilation: 1,
+            weight: (0..dim * header.in_channels * embed_kernel)
+                .map(|_| f16_to_f32(f32_to_f16(rng.randn() * 0.05)))
+                .collect(),
+            bias: (0..dim).map(|_| rng.randn() * 0.025).collect(),
+        };
+        let blocks = (0..n_blocks)
+            .map(|_| ConvNeXtBlock {
+                dwconv: make_dw(&mut rng, dim, dw_kernel, 0.05),
+                norm: make_ln(dim),
+                pwconv1: make_lin(&mut rng, dim, hidden_dim, 0.05),
+                pwconv2: make_lin(&mut rng, hidden_dim, dim, 0.05),
+                gamma: vec![0.1; dim],
+            })
+            .collect();
+        let mut head = make_lin(&mut rng, dim, header.head_out_dim, 0.05);
+        for k in 0..n_bins {
+            head.bias[k] = -1.5;
+        }
+        VoxVocosModel {
+            header,
+            mel_mean: (0..n_mels).map(|m| -5.0 - 0.03 * (m as f32)).collect(),
+            mel_std: vec![2.0; n_mels],
+            embed_conv,
+            embed_norm: make_ln(dim),
+            blocks,
+            final_norm: make_ln(dim),
+            head,
+        }
+    }
+
+    #[test]
+    fn test_phasor_ladder_vs_f64_ref_10s_glide() {
+        let hop = 240usize;
+        let sr = 48_000usize;
+        let t_frames = 2000usize; // 10.0 s = 480,000 samples
+        let n_samples = t_frames * hop;
+
+        let f0_glide = build_glide_f0(t_frames, 110.0, 880.0, 30.0);
+        let f0_low = build_glide_f0(t_frames, 80.0, 140.0, 15.0);
+
+        for (label, f0) in [("glide_110_880", &f0_glide), ("low_80_140", &f0_low)] {
+            for &n_harm in &[16usize, 64, 256] {
+                let ref_sig = carrier_ref_f64(f0, hop, sr, n_harm);
+                let mut out_scalar = vec![0.0f32; n_samples];
+                generate_harmonic_carrier_scalar(f0, hop, sr, n_harm, &mut out_scalar);
+                let err_scalar = max_abs_diff(&ref_sig, &out_scalar);
+                assert!(
+                    err_scalar < 1e-4,
+                    "scalar phasor ladder {} H={} max_err={} >= 1e-4",
+                    label, n_harm, err_scalar
+                );
+
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let mut out_neon = vec![0.0f32; n_samples];
+                    generate_harmonic_carrier_neon(f0, hop, sr, n_harm, &mut out_neon);
+                    let err_neon = max_abs_diff(&ref_sig, &out_neon);
+                    assert!(
+                        err_neon < 1e-4,
+                        "NEON phasor ladder {} H={} max_err={} >= 1e-4",
+                        label, n_harm, err_neon
+                    );
+                }
+            }
+        }
+
+        // Mixed voiced/unvoiced transitions + odd hop tail (`n_samples % 4 != 0`)
+        let odd_hop = 7usize;
+        let f0_uv = vec![0.0, 0.0, 220.0, 330.0, 0.0, 110.0, 0.0];
+        let n_uv = f0_uv.len() * odd_hop;
+        let ref_uv = carrier_ref_f64(&f0_uv, odd_hop, sr, 64);
+        let mut s_uv = vec![0.0f32; n_uv];
+        generate_harmonic_carrier_scalar(&f0_uv, odd_hop, sr, 64, &mut s_uv);
+        assert!(max_abs_diff(&ref_uv, &s_uv) < 1e-4);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut n_uv_out = vec![0.0f32; n_uv];
+            generate_harmonic_carrier_neon(&f0_uv, odd_hop, sr, 64, &mut n_uv_out);
+            assert!(max_abs_diff(&ref_uv, &n_uv_out) < 1e-4);
+        }
+        // `n_harm == 0` stays silent without panicking
+        let mut zero_out = vec![1.0f32; n_uv];
+        generate_harmonic_carrier_scalar(&f0_uv, odd_hop, sr, 0, &mut zero_out);
+        assert!(zero_out.iter().all(|&v| v == 0.0));
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut zero_neon = vec![1.0f32; n_uv];
+            generate_harmonic_carrier_neon(&f0_uv, odd_hop, sr, 0, &mut zero_neon);
+            assert!(zero_neon.iter().all(|&v| v == 0.0));
+        }
+    }
+
+    #[test]
+    fn test_packed_rfft_and_irfft_vs_naive_dft() {
+        let mut rng = Rng::new(1337);
+        for &n in &[2usize, 4, 8, 64, 256, 1024] {
+            let plan = FftPlan::new(n);
+            let half = n / 2;
+            let n_bins = half + 1;
+            let real: Vec<f32> = (0..n).map(|_| rng.randn() * 0.5).collect();
+
+            let mut buf_re = vec![0.0f32; half];
+            let mut buf_im = vec![0.0f32; half];
+            let mut out_re = vec![0.0f32; n_bins];
+            let mut out_im = vec![0.0f32; n_bins];
+            plan.rfft_into(&real, &mut buf_re, &mut buf_im, &mut out_re, &mut out_im);
+
+            // Compare directly against naive f64 DFT on all sizes up to 1024
+            let mut max_dft_err = 0.0f32;
+            for k in 0..n_bins {
+                let mut re_acc = 0.0f64;
+                let mut im_acc = 0.0f64;
+                let base = -std::f64::consts::TAU * (k as f64) / (n as f64);
+                for (idx, &x) in real.iter().enumerate() {
+                    let ang = base * (idx as f64);
+                    re_acc += (x as f64) * ang.cos();
+                    im_acc += (x as f64) * ang.sin();
+                }
+                let er = (out_re[k] - re_acc as f32).abs();
+                let ei = (out_im[k] - im_acc as f32).abs();
+                max_dft_err = max_dft_err.max(er).max(ei);
+            }
+            assert!(
+                max_dft_err < 1e-4,
+                "packed RFFT n={} vs naive DFT max_err={} >= 1e-4",
+                n, max_dft_err
+            );
+
+            // Packed inverse RFFT round-trip
+            let mut rec_re = vec![0.0f32; n];
+            let mut rec_im = vec![0.0f32; half];
+            plan.irfft_into(&out_re, &out_im, &mut rec_re, &mut rec_im);
+            let inv_err = max_abs_diff(&real, &rec_re);
+            assert!(
+                inv_err < 1e-5,
+                "packed IRFFT round-trip n={} max_err={} >= 1e-5",
+                n, inv_err
+            );
+
+            // Public complex forward/inverse wrappers
+            let mut cre = real.clone();
+            let mut cim = vec![0.0f32; n];
+            plan.forward(&mut cre, &mut cim);
+            assert!(max_abs_diff(&out_re, &cre[..n_bins]) < 1e-4);
+            assert!(max_abs_diff(&out_im, &cim[..n_bins]) < 1e-4);
+            plan.inverse(&mut cre, &mut cim);
+            assert!(max_abs_diff(&real, &cre) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_dwconv_pretransposed_neon_vs_scalar_parity() {
+        let mut rng = Rng::new(2026);
+        for &(c, k, t_frames) in &[
+            (384usize, 7usize, 32usize),
+            (16, 7, 1),
+            (13, 5, 17),
+            (1, 3, 5),
+            (7, 1, 9),
+        ] {
+            let dw = DepthwiseConv1d {
+                channels: c,
+                kernel_size: k,
+                padding: k / 2,
+                weight: (0..c * k).map(|_| rng.randn() * 0.2).collect(),
+                bias: (0..c).map(|_| rng.randn() * 0.1).collect(),
+            };
+            let input: Vec<f32> = (0..t_frames * c).map(|_| rng.randn()).collect();
+            let mut w_kc = vec![0.0f32; k * c];
+            dw.transpose_w_kc(&mut w_kc);
+
+            let mut ref_out = vec![0.0f32; t_frames * c];
+            dwconv_pretransposed_scalar(&w_kc, &dw.bias, &input, t_frames, c, k, dw.padding, &mut ref_out);
+
+            let mut fast_out = vec![0.0f32; t_frames * c];
+            dw.forward_frame_major_with_wkc(&input, t_frames, &w_kc, &mut fast_out);
+            let mut scratch_out = vec![0.0f32; t_frames * c];
+            dw.forward_frame_major(&input, t_frames, &mut scratch_out);
+
+            let e1 = max_abs_diff(&ref_out, &fast_out);
+            let e2 = max_abs_diff(&ref_out, &scratch_out);
+            assert!(e1 < 1e-6, "DWConv ({},{},{}) wkc max_err={}", c, k, t_frames, e1);
+            assert!(e2 < 1e-6, "DWConv ({},{},{}) scratch max_err={}", c, k, t_frames, e2);
+        }
+    }
+
+    #[test]
+    fn test_linear_neon_vs_scalar_parity() {
+        let mut rng = Rng::new(4242);
+        for &(k, m, t_frames) in &[
+            (384usize, 1152usize, 16usize),
+            (1152, 384, 9),
+            (384, 2052, 5),
+            (1, 1, 1),
+            (3, 5, 2),
+            (5, 3, 3),
+            (7, 13, 7),
+            (13, 7, 17),
+            (8, 8, 0),
+        ] {
+            let lin = Linear {
+                in_features: k,
+                out_features: m,
+                weight: (0..m * k).map(|_| rng.randn() * 0.05).collect(),
+                bias: (0..m).map(|_| rng.randn() * 0.02).collect(),
+            };
+            let input: Vec<f32> = (0..t_frames * k).map(|_| rng.randn()).collect();
+            let mut out_scalar = vec![0.0f32; t_frames * m];
+            let mut out_fast = vec![0.0f32; t_frames * m];
+            lin.forward_frame_major_scalar(&input, t_frames, &mut out_scalar);
+            lin.forward_frame_major(&input, t_frames, &mut out_fast);
+
+            let err = max_abs_diff(&out_scalar, &out_fast);
+            assert!(
+                err < 1e-4,
+                "Linear ({} -> {}, T={}) max_err={} >= 1e-4",
+                k, m, t_frames, err
+            );
+        }
+    }
+
+    #[test]
+    fn test_voxvoc02_header_and_leakage_floor_gating() {
+        // 1. Legacy VOXVOC01 (`flags == 0`) round-trips with VOXVOC01 magic
+        let v1 = make_synthetic_vocos(0, 0);
+        let v1_bytes = v1.to_bytes();
+        assert_eq!(&v1_bytes[0..8], VOXVOC01_MAGIC);
+        let v1_loaded = VoxVocosModel::from_bytes(&v1_bytes).expect("VOXVOC01 load failed");
+        assert!(!v1_loaded.header.is_v2());
+
+        // 2. VOXVOC02 (`flags = FLAG_CARRIER_COVERAGE_MASK`) round-trips with VOXVOC02 magic
+        let v2_flags = FLAG_CARRIER_COVERAGE_MASK;
+        let v2 = make_synthetic_vocos(v2_flags, 0);
+        let v2_bytes = v2.to_bytes();
+        assert_eq!(&v2_bytes[0..8], VOXVOC02_MAGIC);
+        let v2_loaded = VoxVocosModel::from_bytes(&v2_bytes).expect("VOXVOC02 load failed");
+        assert_eq!(v2_loaded.header.flags, FLAG_CARRIER_COVERAGE_MASK);
+        assert!(v2_loaded.header.is_v2());
+
+        // 3. Forward-compatible: VOXVOC01 magic with non-zero flags is accepted
+        let mut v1_flagged_bytes = v1_bytes.clone();
+        v1_flagged_bytes[56..60].copy_from_slice(&v2_flags.to_le_bytes());
+        let v1_flagged =
+            VoxVocosModel::from_bytes(&v1_flagged_bytes).expect("flagged VOXVOC01 load failed");
+        assert_eq!(v1_flagged.header.flags, FLAG_CARRIER_COVERAGE_MASK);
+
+        // 4. Reject unknown magic
+        let mut bad_bytes = v1_bytes.clone();
+        bad_bytes[0..8].copy_from_slice(b"VOXVOC99");
+        assert!(VoxVocosModel::from_bytes(&bad_bytes).is_err());
+
+        // 5. Verify harmonic leakage floor suppression (> 30 dB above 16 * 220 Hz = bin 85)
+        // Use a multi-frame continuous harmonic carrier and inspect an interior frame (no reflect-pad kink).
+        let n_fft = 1024usize;
+        let hop = 240usize;
+        let n_bins = n_fft / 2 + 1;
+        let c_frames = 10usize;
+        let sr = 48_000.0f32;
+        let mut carrier = vec![0.0f32; c_frames * hop];
+        for (i, dst) in carrier.iter_mut().enumerate() {
+            let t = (i as f32) / sr;
+            let mut s = 0.0f32;
+            for h in 1..=16 {
+                s += (1.0 / (h as f32).sqrt())
+                    * (std::f32::consts::TAU * 220.0 * (h as f32) * t).sin();
+            }
+            *dst = s;
+        }
+        let window = hann_window_periodic(n_fft);
+        let plan = FftPlan::new(n_fft);
+        let (u1_re, u1_im) =
+            stft_unit_phasor_frame_major(&carrier, n_fft, hop, c_frames, &window, &plan, None);
+        let (u2_re, u2_im) = stft_unit_phasor_frame_major(
+            &carrier,
+            n_fft,
+            hop,
+            c_frames,
+            &window,
+            &plan,
+            Some(HARMONIC_LEAKAGE_FLOOR_RATIO),
+        );
+        let frame_off = 5 * n_bins;
+        let mut e_old = 0.0f64;
+        let mut e_new = 0.0f64;
+        let mut cnt = 0usize;
+        for k in 86..n_bins {
+            let idx = frame_off + k;
+            e_old += (u1_re[idx] * u1_re[idx] + u1_im[idx] * u1_im[idx]) as f64;
+            e_new += (u2_re[idx] * u2_re[idx] + u2_im[idx] * u2_im[idx]) as f64;
+            cnt += 1;
+        }
+        let old_db = 10.0 * (e_old / (cnt as f64)).log10();
+        let new_db = 10.0 * (e_new / (cnt as f64)).log10();
+        assert!(
+            old_db > -1.0 && old_db - new_db > 30.0,
+            "expected >30 dB leakage suppression (old={:.2} dB, new={:.2} dB)",
+            old_db, new_db
+        );
+
+        // 6. Verify end-to-end gating: v1 (flags=0) != v2 (coverage mask) != v2 (both flags)
+        let n_frames = 12usize;
+        let mut mel = vec![-4.5f32; v1.header.n_mels * n_frames];
+        for m in 0..v1.header.n_mels {
+            for t in 0..n_frames {
+                mel[m * n_frames + t] = -5.0 + 0.03 * (m as f32) + 0.1 * (t as f32).sin();
+            }
+        }
+        let f0_hz: Vec<f32> = (0..n_frames)
+            .map(|t| if t < 2 { 0.0 } else { 220.0 })
+            .collect();
+        let v2_both = make_synthetic_vocos(
+            FLAG_CARRIER_COVERAGE_MASK | FLAG_NOISE_RESIDUAL_WEIGHT,
+            0,
+        );
+        let w1 = v1_loaded.vocode(&mel, &f0_hz, 77).expect("v1 vocode failed");
+        let w2 = v2_loaded.vocode(&mel, &f0_hz, 77).expect("v2 vocode failed");
+        let w2b = v2_both.vocode(&mel, &f0_hz, 77).expect("v2 both vocode failed");
+        assert!(w1.iter().chain(w2.iter()).chain(w2b.iter()).all(|v| v.is_finite()));
+        assert!(max_abs_diff(&w1, &w2) > 1e-5, "v2 leakage floor should alter waveform vs v1");
+        assert!(max_abs_diff(&w2, &w2b) > 1e-5, "noise residual weight should alter waveform");
     }
 }

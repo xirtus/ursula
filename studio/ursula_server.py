@@ -49,6 +49,40 @@ RETRO_FLOW_PATH = MODELS_DIR / "retro_vocalizer" / "vox_flow_human.bin"
 MAX_CACHED_RENDERS = 240
 RENDER_TIMEOUT_S = 120
 
+# Explicit synthesis policy defaults (TOP_NOTCH_QUALITY_PLAN.md §2.6, Phase 1 §4).
+# Controlled MIDI 64 note probes showed refine_steps=8 raises spectral centroid
+# and lowers HNR proxy (19.5 -> 15.3-17.8 dB) relative to base_mel (refine_steps=0).
+# Keep 0 as the explicit Studio default until a blind listening gate promotes >0.
+DEFAULT_REFINE_STEPS = 0
+DEFAULT_REFINE_SIGMA = 0.10
+DEFAULT_WAV_FORMAT = "pcm16"
+ALLOWED_WAV_FORMATS: Tuple[str, ...] = ("pcm16", "pcm24", "f32")
+
+# Per-voice model routing allowlist (TOP_NOTCH_QUALITY_PLAN.md Phase 1 §1).
+# Base voices (0..=21) route to ursula_flow2_22.bin to avoid the measured
+# regression in ursula_flow2_29.bin; Suno Custom voices (22..=28) route to
+# ursula_flow2_29.bin and are marked preview=True.
+BASE_22_MAX_SINGER_ID = 21
+ALLOWED_FLOW_MODELS: Dict[str, Path] = {
+    "flow2_22": FLOW2_22_PATH,
+    "flow2_29": FLOW2_29_PATH,
+}
+FLOW_MODEL_ALIASES: Dict[str, str] = {
+    "flow2_22": "flow2_22",
+    "ursula_flow2_22": "flow2_22",
+    "ursula_flow2_22.bin": "flow2_22",
+    "22": "flow2_22",
+    "base": "flow2_22",
+    "flow2_29": "flow2_29",
+    "ursula_flow2_29": "flow2_29",
+    "ursula_flow2_29.bin": "flow2_29",
+    "29": "flow2_29",
+    "expansion": "flow2_29",
+    "suno": "flow2_29",
+}
+
+_WAV_FORMAT_FLAG_CACHE: Optional[Tuple[int, int, bool]] = None
+
 VALID_PHONEMES_42 = {
     "sil", "br", "aa", "ae", "ah", "ao", "aw", "ay", "eh", "er", "ey", "ih", "iy", "ow", "oy",
     "uh", "uw", "ax", "b", "ch", "d", "dh", "f", "g", "hh", "h", "jh", "k", "l", "m", "n", "ng",
@@ -327,8 +361,8 @@ PRESETS: List[Dict[str, Any]] = [
         "breath": 0.18,
         "tension": 0.18,
         "clean_studio": 1.0,
-        "refine_steps": 0,
-        "refine_sigma": 0.10,
+        "refine_steps": DEFAULT_REFINE_STEPS,
+        "refine_sigma": DEFAULT_REFINE_SIGMA,
         "recommended_singer": "suno_silence",
         "notes": "High-density /ʃ/, /s/, and /tʃ/ phonetic drill from Singing in Silence.",
     },
@@ -350,8 +384,8 @@ PRESETS: List[Dict[str, Any]] = [
         "breath": 0.34,
         "tension": -0.05,
         "clean_studio": 1.0,
-        "refine_steps": 0,
-        "refine_sigma": 0.10,
+        "refine_steps": DEFAULT_REFINE_STEPS,
+        "refine_sigma": DEFAULT_REFINE_SIGMA,
         "recommended_singer": "suno_snalla",
         "notes": "Swedish dream-pop chorus with exact verified ARPAbet phoneme score.",
     },
@@ -374,8 +408,8 @@ PRESETS: List[Dict[str, Any]] = [
         "breath": 0.18,
         "tension": 0.22,
         "clean_studio": 1.0,
-        "refine_steps": 0,
-        "refine_sigma": 0.10,
+        "refine_steps": DEFAULT_REFINE_STEPS,
+        "refine_sigma": DEFAULT_REFINE_SIGMA,
         "recommended_singer": "suno_weekend",
         "notes": "Upbeat Swedish pop chorus with exact verified ARPAbet phoneme score.",
     },
@@ -393,8 +427,8 @@ PRESETS: List[Dict[str, Any]] = [
         "breath": 0.32,
         "tension": 0.15,
         "clean_studio": 1.0,
-        "refine_steps": 0,
-        "refine_sigma": 0.10,
+        "refine_steps": DEFAULT_REFINE_STEPS,
+        "refine_sigma": DEFAULT_REFINE_SIGMA,
         "recommended_singer": "suno_want",
         "notes": "Nocturnal velvet pop chorus from Want.",
     },
@@ -412,8 +446,8 @@ PRESETS: List[Dict[str, Any]] = [
         "breath": 0.28,
         "tension": 0.05,
         "clean_studio": 1.0,
-        "refine_steps": 0,
-        "refine_sigma": 0.10,
+        "refine_steps": DEFAULT_REFINE_STEPS,
+        "refine_sigma": DEFAULT_REFINE_SIGMA,
         "recommended_singer": "suno_anyone",
         "notes": "Confessional indie chorus from Anyone I Become.",
     },
@@ -431,8 +465,8 @@ PRESETS: List[Dict[str, Any]] = [
         "breath": 0.16,
         "tension": 0.25,
         "clean_studio": 1.0,
-        "refine_steps": 0,
-        "refine_sigma": 0.10,
+        "refine_steps": DEFAULT_REFINE_STEPS,
+        "refine_sigma": DEFAULT_REFINE_SIGMA,
         "recommended_singer": "suno_mystic",
         "notes": "Cinematic narrative baritone chorus from Mystic Mormon.",
     },
@@ -450,8 +484,8 @@ PRESETS: List[Dict[str, Any]] = [
         "breath": 0.14,
         "tension": 0.35,
         "clean_studio": 1.0,
-        "refine_steps": 0,
-        "refine_sigma": 0.10,
+        "refine_steps": DEFAULT_REFINE_STEPS,
+        "refine_sigma": DEFAULT_REFINE_SIGMA,
         "recommended_singer": "suno_hereboy",
         "notes": "Punchy alt-rock hook from Here Boy.",
     },
@@ -469,8 +503,8 @@ PRESETS: List[Dict[str, Any]] = [
         "breath": 0.22,
         "tension": 0.15,
         "clean_studio": 1.0,
-        "refine_steps": 0,
-        "refine_sigma": 0.10,
+        "refine_steps": DEFAULT_REFINE_STEPS,
+        "refine_sigma": DEFAULT_REFINE_SIGMA,
         "recommended_singer": "natalie_2",
         "notes": "Codex signature oceanic benchmark phrase.",
     },
@@ -487,8 +521,8 @@ PRESETS: List[Dict[str, Any]] = [
         "breath": 0.22,
         "tension": 0.10,
         "clean_studio": 1.0,
-        "refine_steps": 0,
-        "refine_sigma": 0.10,
+        "refine_steps": DEFAULT_REFINE_STEPS,
+        "refine_sigma": DEFAULT_REFINE_SIGMA,
         "recommended_singer": "natalie_2",
         "notes": "Canonical A/B sibilant + legato reference melody.",
     },
@@ -504,8 +538,8 @@ PRESETS: List[Dict[str, Any]] = [
         "breath": 0.18,
         "tension": 0.15,
         "clean_studio": 1.0,
-        "refine_steps": 0,
-        "refine_sigma": 0.10,
+        "refine_steps": DEFAULT_REFINE_STEPS,
+        "refine_sigma": DEFAULT_REFINE_SIGMA,
         "recommended_singer": "gtsinger_EN-Alto-1",
         "notes": "Tests 2–4 kHz /ʃ/ vs 4–10 kHz /s/ spectral separation.",
     },
@@ -521,8 +555,8 @@ PRESETS: List[Dict[str, Any]] = [
         "breath": 0.15,
         "tension": 0.20,
         "clean_studio": 1.0,
-        "refine_steps": 0,
-        "refine_sigma": 0.10,
+        "refine_steps": DEFAULT_REFINE_STEPS,
+        "refine_sigma": DEFAULT_REFINE_SIGMA,
         "recommended_singer": "ritchy_2",
         "notes": "Affricate stop closures (/tʃ/) and high-density fricative clusters.",
     },
@@ -538,8 +572,8 @@ PRESETS: List[Dict[str, Any]] = [
         "breath": 0.05,
         "tension": 0.85,
         "clean_studio": 1.0,
-        "refine_steps": 0,
-        "refine_sigma": 0.10,
+        "refine_steps": DEFAULT_REFINE_STEPS,
+        "refine_sigma": DEFAULT_REFINE_SIGMA,
         "recommended_singer": "solaria",
         "notes": "High-tension upper-mix belt (CC11 +0.85, low breath).",
     },
@@ -555,8 +589,8 @@ PRESETS: List[Dict[str, Any]] = [
         "breath": 0.88,
         "tension": -0.45,
         "clean_studio": 1.0,
-        "refine_steps": 0,
-        "refine_sigma": 0.10,
+        "refine_steps": DEFAULT_REFINE_STEPS,
+        "refine_sigma": DEFAULT_REFINE_SIGMA,
         "recommended_singer": "natalie_2",
         "notes": "Intimate close-mic whisper air (CC2 0.88, relaxed glottis).",
     },
@@ -623,28 +657,199 @@ def inspect_vocoder(path: Path, expected_magic: bytes) -> Dict[str, Any]:
     return info
 
 
+def supports_wav_format_flag() -> bool:
+    """Detect whether the compiled ursula binary advertises --wav-format."""
+    global _WAV_FORMAT_FLAG_CACHE
+    try:
+        st = URSULA_BIN.stat()
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return False
+    if _WAV_FORMAT_FLAG_CACHE is not None and _WAV_FORMAT_FLAG_CACHE[:2] == key:
+        return _WAV_FORMAT_FLAG_CACHE[2]
+    supported = False
+    try:
+        proc = subprocess.run(
+            [str(URSULA_BIN), "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        help_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        supported = "--wav-format" in help_text
+    except (OSError, subprocess.SubprocessError):
+        supported = False
+    _WAV_FORMAT_FLAG_CACHE = (key[0], key[1], supported)
+    return supported
+
+
+def resolve_wav_format(
+    wav_format_req: Any,
+    cli_supported: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Validate optional wav_format (pcm16|pcm24|f32) and gate --wav-format on CLI support."""
+    if wav_format_req is None or (isinstance(wav_format_req, str) and not wav_format_req.strip()):
+        requested = DEFAULT_WAV_FORMAT
+    elif isinstance(wav_format_req, (bool, dict, list)):
+        raise ValueError(
+            f"Invalid wav_format '{wav_format_req}'. Allowed: {', '.join(ALLOWED_WAV_FORMATS)}."
+        )
+    else:
+        requested = str(wav_format_req).strip().lower()
+    if requested not in ALLOWED_WAV_FORMATS:
+        raise ValueError(
+            f"Unknown wav_format '{wav_format_req}'. Allowed: {', '.join(ALLOWED_WAV_FORMATS)}."
+        )
+    if cli_supported is None:
+        cli_supported = supports_wav_format_flag()
+    if requested != DEFAULT_WAV_FORMAT and not cli_supported:
+        return {
+            "wav_format": DEFAULT_WAV_FORMAT,
+            "wav_format_requested": requested,
+            "cli_flag": None,
+            "wav_format_fallback": True,
+        }
+    return {
+        "wav_format": requested,
+        "wav_format_requested": requested,
+        "cli_flag": ["--wav-format", requested] if cli_supported else None,
+        "wav_format_fallback": False,
+    }
+
+
 def detect_active_models() -> Dict[str, Any]:
-    """Dynamically prefer ursula_flow2_29.bin if ready, otherwise ursula_flow2_22.bin."""
+    """Inspect available VOXFLOW2 models, preferring ursula_flow2_22.bin as the base default."""
     m29 = inspect_flow2_header(FLOW2_29_PATH)
     m22 = inspect_flow2_header(FLOW2_22_PATH)
-    active = m29 if m29 is not None else m22
+    active = m22 if m22 is not None else m29
     if active is None:
         raise FileNotFoundError(
             f"No valid VOXFLOW2 model found in {MODELS_DIR} "
-            f"(expected {FLOW2_29_PATH.name} or {FLOW2_22_PATH.name})"
+            f"(expected {FLOW2_22_PATH.name} or {FLOW2_29_PATH.name})"
         )
+    default_flow_key = "flow2_22" if m22 is not None else "flow2_29"
+    n_singers_available = max((m["n_singers"] for m in (m22, m29) if m is not None), default=0)
     voc_studio = inspect_vocoder(VOCOS_48K_PATH, b"VOXVOC01")
     voc_retro = inspect_vocoder(RETRO_NSF_PATH, b"VOXNSF01")
     return {
         "active_flow": active,
+        "default_flow_key": default_flow_key,
+        "flow_models": {
+            "flow2_22": m22,
+            "flow2_29": m29,
+        },
+        "n_singers_available": n_singers_available,
         "has_flow2_29": m29 is not None,
         "has_flow2_22": m22 is not None,
         "vocoders": {
             "studio_48k": voc_studio,
             "retro_lofi": voc_retro,
         },
+        "wav_format_cli_supported": supports_wav_format_flag(),
         "binary_available": URSULA_BIN.is_file() and os.access(URSULA_BIN, os.X_OK),
         "ab_room_available": (STUDIO_DIR / "ursula_ab.html").is_file(),
+    }
+
+
+def resolve_flow_model(
+    sid: int,
+    models: Dict[str, Any],
+    model_req: Any = None,
+) -> Dict[str, Any]:
+    """Route singer IDs to the right VOXFLOW2 model with strict allowlist overrides.
+
+    Policy:
+      - Singer IDs 0..=21 -> ursula_flow2_22.bin (fallback to m29 only if m22 is missing).
+      - Singer IDs 22..=28 -> ursula_flow2_29.bin (flagged preview=True).
+      - Explicit override accepts only allowlisted model names (never arbitrary paths).
+    """
+    flow_models: Dict[str, Optional[Dict[str, Any]]] = models.get("flow_models") or {}
+    m22 = flow_models.get("flow2_22")
+    m29 = flow_models.get("flow2_29")
+
+    if isinstance(model_req, (bool, dict, list)):
+        raise ValueError(
+            f"Invalid model override '{model_req}'. Allowed: auto, flow2_22, flow2_29."
+        )
+    raw_req = "" if model_req is None else str(model_req).strip().lower()
+    override_used = False
+
+    if raw_req in ("", "auto", "default"):
+        if sid <= BASE_22_MAX_SINGER_ID:
+            if m22 is not None:
+                key, info = "flow2_22", m22
+                note = ""
+            elif m29 is not None:
+                key, info = "flow2_29", m29
+                note = (
+                    "fallback: ursula_flow2_22.bin missing; using ursula_flow2_29.bin "
+                    "(measured base-22 regression)"
+                )
+            else:
+                raise FileNotFoundError(
+                    f"No valid VOXFLOW2 model found for singer id={sid} in {MODELS_DIR}."
+                )
+        else:
+            if m29 is not None:
+                key, info = "flow2_29", m29
+                note = "preview: Suno Custom expansion checkpoint (ursula_flow2_29.bin)"
+            else:
+                raise ValueError(
+                    f"Voice id={sid} requires ursula_flow2_29.bin, which is not available."
+                )
+    else:
+        if "/" in raw_req or "\\" in raw_req or ".." in raw_req or "\x00" in raw_req:
+            raise ValueError(
+                f"Invalid model override '{model_req}'. Arbitrary paths are not allowed; "
+                "use 'auto', 'flow2_22', or 'flow2_29'."
+            )
+        canonical = FLOW_MODEL_ALIASES.get(raw_req)
+        if canonical is None:
+            raise ValueError(
+                f"Unknown model override '{model_req}'. Allowed: auto, flow2_22, flow2_29."
+            )
+        info = flow_models.get(canonical)
+        if info is None:
+            raise FileNotFoundError(
+                f"Requested model '{canonical}' ({ALLOWED_FLOW_MODELS[canonical].name}) is not available."
+            )
+        key = canonical
+        override_used = True
+        if key == "flow2_29" and sid <= BASE_22_MAX_SINGER_ID:
+            note = (
+                "override: ursula_flow2_29.bin selected for base-22 voice "
+                "(measured regression vs ursula_flow2_22.bin)"
+            )
+        elif key == "flow2_29":
+            note = "preview: Suno Custom expansion checkpoint (ursula_flow2_29.bin)"
+        else:
+            note = "override: ursula_flow2_22.bin"
+
+    model_path = info.get("path")
+    if model_path:
+        try:
+            Path(model_path).resolve().relative_to(MODELS_DIR.resolve())
+        except Exception as exc:
+            raise ValueError(
+                f"Model path '{model_path}' is outside allowed models directory."
+            ) from exc
+
+    n_singers = int(info.get("n_singers", 0))
+    if sid < 0 or sid >= n_singers:
+        raise ValueError(
+            f"Voice id={sid} is not supported by {info['filename']} (has {n_singers} voices)."
+        )
+
+    is_preview = (sid > BASE_22_MAX_SINGER_ID) or (key == "flow2_29")
+    return {
+        "model_key": key,
+        "model_used": info["filename"],
+        "flow_info": info,
+        "override": override_used,
+        "preview": is_preview,
+        "model_note": note,
     }
 
 
@@ -702,17 +907,67 @@ def parse_rust_stdout(stdout: str) -> Dict[str, Any]:
     return out
 
 
+def _parse_riff_wav_meta(wav_path: Path) -> Dict[str, Any]:
+    """Minimal stdlib RIFF/WAVE header parser supporting PCM16, PCM24, and IEEE float32."""
+    file_size = wav_path.stat().st_size
+    fmt_tag = 1
+    nch = 1
+    sr = 48000
+    bits = 16
+    block_align = 2
+    data_size = 0
+    with wav_path.open("rb") as f:
+        header = f.read(12)
+        if len(header) < 12 or header[0:4] != b"RIFF" or header[8:12] != b"WAVE":
+            raise ValueError(f"Invalid WAV file: {wav_path}")
+        while True:
+            ch_hdr = f.read(8)
+            if len(ch_hdr) < 8:
+                break
+            cid = ch_hdr[0:4]
+            csz = struct.unpack("<I", ch_hdr[4:8])[0]
+            if cid == b"fmt " and csz >= 16:
+                body = f.read(csz)
+                if len(body) >= 16:
+                    fmt_tag, nch, sr, _byte_rate, block_align, bits = struct.unpack_from(
+                        "<HHIIHH", body, 0
+                    )
+                if csz & 1:
+                    f.seek(1, os.SEEK_CUR)
+            elif cid == b"data":
+                data_size = csz
+                break
+            else:
+                f.seek(csz + (csz & 1), os.SEEK_CUR)
+    nframes = data_size // block_align if block_align > 0 else 0
+    dur_s = nframes / float(sr) if sr > 0 else 0.0
+    wav_fmt = "f32" if (fmt_tag == 3 and bits == 32) else ("pcm24" if bits == 24 else "pcm16")
+    return {
+        "duration_s": round(dur_s, 3),
+        "sample_rate": sr,
+        "channels": nch,
+        "n_samples": nframes,
+        "file_bytes": file_size,
+        "peak_linear": 0.0,
+        "wav_format": wav_fmt,
+    }
+
+
 def inspect_and_gentle_normalize_wav(wav_path: Path) -> Dict[str, Any]:
-    """Read WAV header stats and gently normalize only if very quiet (< -14 dBFS) or clipped."""
-    with wave.open(str(wav_path), "rb") as wf:
-        nch = wf.getnchannels()
-        sw = wf.getsampwidth()
-        sr = wf.getframerate()
-        nframes = wf.getnframes()
-        raw = wf.readframes(nframes)
+    """Read WAV header stats; gently normalize only PCM16 renders if very quiet (< -14 dBFS)."""
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            nframes = wf.getnframes()
+            raw = wf.readframes(nframes) if sw == 2 else b""
+    except wave.Error:
+        return _parse_riff_wav_meta(wav_path)
 
     dur_s = nframes / float(sr) if sr > 0 else 0.0
     peak_norm = 0.0
+    wav_fmt = "pcm24" if sw == 3 else ("f32" if sw == 4 else "pcm16")
 
     if sw == 2 and nframes > 0:
         samples = array.array("h")
@@ -744,6 +999,7 @@ def inspect_and_gentle_normalize_wav(wav_path: Path) -> Dict[str, Any]:
         "n_samples": nframes,
         "file_bytes": wav_path.stat().st_size,
         "peak_linear": round(peak_norm, 4),
+        "wav_format": wav_fmt,
     }
 
 
@@ -786,17 +1042,16 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not models["binary_available"]:
         raise RuntimeError(f"Pure-Rust binary not found at {URSULA_BIN}")
 
-    active_flow = models["active_flow"]
-    n_singers = active_flow["n_singers"]
-
     sid, voice = resolve_singer(payload.get("singer", 0))
-    if sid >= n_singers:
-        raise ValueError(
-            f"Voice '{voice['display_name']}' (id={sid}) requires ursula_flow2_29.bin "
-            f"(active model {active_flow['filename']} has {n_singers} voices)."
-        )
+    model_req = payload.get("model") if "model" in payload else payload.get("flow_model")
+    route = resolve_flow_model(sid, models, model_req)
+    active_flow = route["flow_info"]
 
     voc_mode, voc_info = select_vocoder(models, payload.get("vocoder", "studio"))
+    wav_fmt_info = resolve_wav_format(
+        payload.get("wav_format"),
+        cli_supported=models["wav_format_cli_supported"],
+    )
 
     lyrics = str(payload.get("lyrics", "")).strip()
     midi_csv = str(payload.get("midi_csv", "")).strip()
@@ -809,8 +1064,12 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     breath = clamp_float(payload.get("breath", 0.20), 0.0, 1.0, 0.20)
     tension = clamp_float(payload.get("tension", 0.0), -1.0, 1.0, 0.0)
     clean_studio = clamp_float(payload.get("clean_studio", 1.0), 0.0, 1.0, 1.0)
-    refine_steps = clamp_int(payload.get("refine_steps", 0), 0, 32, 0)
-    refine_sigma = clamp_float(payload.get("refine_sigma", 0.10), 0.0, 1.0, 0.10)
+    refine_steps = clamp_int(
+        payload.get("refine_steps", DEFAULT_REFINE_STEPS), 0, 32, DEFAULT_REFINE_STEPS
+    )
+    refine_sigma = clamp_float(
+        payload.get("refine_sigma", DEFAULT_REFINE_SIGMA), 0.0, 1.0, DEFAULT_REFINE_SIGMA
+    )
     seed = clamp_int(payload.get("seed", 42), 0, 2**63 - 1, 42)
     double_track = bool(payload.get("double_track", False))
     nocache = bool(payload.get("nocache", False))
@@ -822,6 +1081,7 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "flow": active_flow["filename"],
             "flow_mtime": active_flow["mtime_ns"],
             "voc": voc_info["filename"],
+            "wav_format": wav_fmt_info["wav_format"],
             "sid": sid,
             "lyrics": lyrics,
             "midi_csv": midi_csv,
@@ -851,6 +1111,16 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "elapsed_ms": 1,
             "engine": engine_tag,
             "flow_model": active_flow["filename"],
+            "model_used": route["model_used"],
+            "model_key": route["model_key"],
+            "model_override": route["override"],
+            "preview": route["preview"],
+            "model_note": route["model_note"],
+            "refine_steps": refine_steps,
+            "refine_sigma": round(refine_sigma, 3),
+            "wav_format": wav_fmt_info["wav_format"],
+            "wav_format_requested": wav_fmt_info["wav_format_requested"],
+            "wav_format_fallback": wav_fmt_info["wav_format_fallback"],
             "vocoder": voc_mode,
             "singer": voice["slug"],
             "singer_name": voice["display_name"],
@@ -877,6 +1147,8 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         "--refine-sigma", f"{refine_sigma:.3f}",
         "--seed", str(seed),
     ])
+    if wav_fmt_info["cli_flag"]:
+        cmd.extend(wav_fmt_info["cli_flag"])
     if double_track:
         cmd.append("--double-track")
 
@@ -909,6 +1181,16 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         "elapsed_ms": elapsed_ms,
         "engine": parsed.get("engine", engine_tag),
         "flow_model": active_flow["filename"],
+        "model_used": route["model_used"],
+        "model_key": route["model_key"],
+        "model_override": route["override"],
+        "preview": route["preview"],
+        "model_note": route["model_note"],
+        "refine_steps": refine_steps,
+        "refine_sigma": round(refine_sigma, 3),
+        "wav_format": wav_fmt_info["wav_format"],
+        "wav_format_requested": wav_fmt_info["wav_format_requested"],
+        "wav_format_fallback": wav_fmt_info["wav_format_fallback"],
         "vocoder": voc_mode,
         "singer": voice["slug"],
         "singer_name": voice["display_name"],
@@ -927,17 +1209,16 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not models["binary_available"]:
         raise RuntimeError(f"Pure-Rust binary not found at {URSULA_BIN}")
 
-    active_flow = models["active_flow"]
-    n_singers = active_flow["n_singers"]
-
     sid, voice = resolve_singer(payload.get("singer", 0))
-    if sid >= n_singers:
-        raise ValueError(
-            f"Voice '{voice['display_name']}' (id={sid}) requires ursula_flow2_29.bin "
-            f"(active model {active_flow['filename']} has {n_singers} voices)."
-        )
+    model_req = payload.get("model") if "model" in payload else payload.get("flow_model")
+    route = resolve_flow_model(sid, models, model_req)
+    active_flow = route["flow_info"]
 
     voc_mode, voc_info = select_vocoder(models, payload.get("vocoder", "studio"))
+    wav_fmt_info = resolve_wav_format(
+        payload.get("wav_format"),
+        cli_supported=models["wav_format_cli_supported"],
+    )
 
     phoneme_raw = str(payload.get("phoneme", "aa")).strip() or "aa"
     lyric_word = str(payload.get("word", "")).strip()
@@ -947,8 +1228,12 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     breath = clamp_float(payload.get("breath", 0.18), 0.0, 1.0, 0.18)
     tension = clamp_float(payload.get("tension", 0.0), -1.0, 1.0, 0.0)
     clean_studio = clamp_float(payload.get("clean_studio", 1.0), 0.0, 1.0, 1.0)
-    refine_steps = clamp_int(payload.get("refine_steps", 0), 0, 16, 0)
-    refine_sigma = clamp_float(payload.get("refine_sigma", 0.10), 0.0, 1.0, 0.10)
+    refine_steps = clamp_int(
+        payload.get("refine_steps", DEFAULT_REFINE_STEPS), 0, 16, DEFAULT_REFINE_STEPS
+    )
+    refine_sigma = clamp_float(
+        payload.get("refine_sigma", DEFAULT_REFINE_SIGMA), 0.0, 1.0, DEFAULT_REFINE_SIGMA
+    )
     seed = clamp_int(payload.get("seed", 42), 0, 2**63 - 1, 42)
     double_track = bool(payload.get("double_track", False))
 
@@ -981,6 +1266,7 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "flow": active_flow["filename"],
             "flow_mtime": active_flow["mtime_ns"],
             "voc": voc_info["filename"],
+            "wav_format": wav_fmt_info["wav_format"],
             "sid": sid,
             "use_lyric_sing": use_lyric_sing,
             "phoneme": resolved_ph,
@@ -1010,11 +1296,26 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "rtf": 0.0,
             "elapsed_ms": 1,
             "engine": engine_tag,
+            "flow_model": active_flow["filename"],
+            "model_used": route["model_used"],
+            "model_key": route["model_key"],
+            "model_override": route["override"],
+            "preview": route["preview"],
+            "model_note": route["model_note"],
+            "refine_steps": refine_steps,
+            "refine_sigma": round(refine_sigma, 3),
+            "wav_format": wav_fmt_info["wav_format"],
+            "wav_format_requested": wav_fmt_info["wav_format_requested"],
+            "wav_format_fallback": wav_fmt_info["wav_format_fallback"],
+            "vocoder": voc_mode,
             "singer": voice["slug"],
             "singer_name": voice["display_name"],
             "singer_id": sid,
             "midi": midi,
             "phoneme": lyric_word if use_lyric_sing else resolved_ph,
+            "sample_rate": wav_meta["sample_rate"],
+            "channels": wav_meta["channels"],
+            "file_bytes": wav_meta["file_bytes"],
             "cached": True,
         }
 
@@ -1045,6 +1346,8 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "--refine-sigma", f"{refine_sigma:.3f}",
             "--seed", str(seed),
         ]
+    if wav_fmt_info["cli_flag"]:
+        cmd.extend(wav_fmt_info["cli_flag"])
     if double_track:
         cmd.append("--double-track")
 
@@ -1076,6 +1379,18 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         "rtf": round(float(rtf), 3),
         "elapsed_ms": elapsed_ms,
         "engine": parsed.get("engine", engine_tag),
+        "flow_model": active_flow["filename"],
+        "model_used": route["model_used"],
+        "model_key": route["model_key"],
+        "model_override": route["override"],
+        "preview": route["preview"],
+        "model_note": route["model_note"],
+        "refine_steps": refine_steps,
+        "refine_sigma": round(refine_sigma, 3),
+        "wav_format": wav_fmt_info["wav_format"],
+        "wav_format_requested": wav_fmt_info["wav_format_requested"],
+        "wav_format_fallback": wav_fmt_info["wav_format_fallback"],
+        "vocoder": voc_mode,
         "singer": voice["slug"],
         "singer_name": voice["display_name"],
         "singer_id": sid,
@@ -1083,6 +1398,7 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         "phoneme": lyric_word if use_lyric_sing else resolved_ph,
         "sample_rate": wav_meta["sample_rate"],
         "channels": wav_meta["channels"],
+        "file_bytes": wav_meta["file_bytes"],
         "cached": False,
     }
 
@@ -1090,12 +1406,24 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
 def build_voices_response() -> Dict[str, Any]:
     models = detect_active_models()
     active_flow = models["active_flow"]
-    n_singers = active_flow["n_singers"]
+    n_singers = models["n_singers_available"]
 
     voices = []
     for v in VOICE_ROSTER:
         item = dict(v)
-        item["available"] = v["id"] < n_singers
+        try:
+            route = resolve_flow_model(v["id"], models)
+            item["available"] = True
+            item["flow_model"] = route["model_used"]
+            item["model_key"] = route["model_key"]
+            item["preview"] = route["preview"]
+            item["model_note"] = route["model_note"]
+        except (ValueError, FileNotFoundError):
+            item["available"] = False
+            item["flow_model"] = None
+            item["model_key"] = None
+            item["preview"] = v["id"] > BASE_22_MAX_SINGER_ID
+            item["model_note"] = "unavailable: required VOXFLOW2 checkpoint missing"
         voices.append(item)
 
     groups = [
@@ -1123,9 +1451,23 @@ def build_voices_response() -> Dict[str, Any]:
         "ok": True,
         "active_flow_model": active_flow["filename"],
         "active_flow_info": active_flow,
+        "flow_models": models["flow_models"],
+        "routing_policy": {
+            "base_0_21": models["flow_models"]["flow2_22"]["filename"]
+            if models["flow_models"]["flow2_22"] is not None
+            else active_flow["filename"],
+            "suno_22_28": models["flow_models"]["flow2_29"]["filename"]
+            if models["flow_models"]["flow2_29"] is not None
+            else None,
+            "default_refine_steps": DEFAULT_REFINE_STEPS,
+            "default_refine_sigma": DEFAULT_REFINE_SIGMA,
+            "default_wav_format": DEFAULT_WAV_FORMAT,
+            "allowed_wav_formats": list(ALLOWED_WAV_FORMATS),
+            "wav_format_cli_supported": models["wav_format_cli_supported"],
+        },
         "n_singers": n_singers,
         "total_roster": len(VOICE_ROSTER),
-        "suno_unlocked": n_singers >= 29,
+        "suno_unlocked": models["has_flow2_29"],
         "vocoders": models["vocoders"],
         "binary_available": models["binary_available"],
         "ab_room_available": models["ab_room_available"],
@@ -1257,7 +1599,13 @@ class UrsulaStudioHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json({
                     "ok": True,
                     "active_flow_model": models["active_flow"]["filename"],
-                    "n_singers": models["active_flow"]["n_singers"],
+                    "n_singers": models["n_singers_available"],
+                    "has_flow2_22": models["has_flow2_22"],
+                    "has_flow2_29": models["has_flow2_29"],
+                    "default_refine_steps": DEFAULT_REFINE_STEPS,
+                    "default_refine_sigma": DEFAULT_REFINE_SIGMA,
+                    "default_wav_format": DEFAULT_WAV_FORMAT,
+                    "wav_format_cli_supported": models["wav_format_cli_supported"],
                     "binary_available": models["binary_available"],
                     "ab_room_available": models["ab_room_available"],
                 })
@@ -1315,18 +1663,140 @@ class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPS
     allow_reuse_address = True
 
 
+def _self_test() -> None:
+    """Pure-Python unit self-check for per-voice routing, overrides, wav_format, and WAV parsing."""
+    import tempfile
+
+    def _expect_error(exc_type: type[BaseException], fn: Any, label: str) -> None:
+        try:
+            fn()
+        except exc_type:
+            return
+        raise AssertionError(f"Expected {exc_type.__name__} for {label}")
+
+    mock_models: Dict[str, Any] = {
+        "flow_models": {
+            "flow2_22": {
+                "filename": "ursula_flow2_22.bin",
+                "path": str(FLOW2_22_PATH),
+                "n_singers": 22,
+            },
+            "flow2_29": {
+                "filename": "ursula_flow2_29.bin",
+                "path": str(FLOW2_29_PATH),
+                "n_singers": 29,
+            },
+        }
+    }
+
+    for sid in range(0, 22):
+        r = resolve_flow_model(sid, mock_models)
+        assert r["model_used"] == "ursula_flow2_22.bin", (sid, r)
+        assert r["override"] is False and r["preview"] is False, (sid, r)
+
+    for sid in range(22, 29):
+        r = resolve_flow_model(sid, mock_models)
+        assert r["model_used"] == "ursula_flow2_29.bin", (sid, r)
+        assert r["override"] is False and r["preview"] is True, (sid, r)
+
+    # Explicit overrides
+    r_ovr29 = resolve_flow_model(0, mock_models, "flow2_29")
+    assert r_ovr29["model_used"] == "ursula_flow2_29.bin" and r_ovr29["override"] is True
+    assert r_ovr29["preview"] is True
+    r_ovr22 = resolve_flow_model(5, mock_models, "ursula_flow2_22.bin")
+    assert r_ovr22["model_used"] == "ursula_flow2_22.bin" and r_ovr22["override"] is True
+    r_auto = resolve_flow_model(5, mock_models, "auto")
+    assert r_auto["model_used"] == "ursula_flow2_22.bin" and r_auto["override"] is False
+
+    # Missing m22 fallback & missing m29 error
+    only_m29 = {"flow_models": {"flow2_22": None, "flow2_29": mock_models["flow_models"]["flow2_29"]}}
+    r_fb = resolve_flow_model(3, only_m29)
+    assert r_fb["model_used"] == "ursula_flow2_29.bin" and r_fb["preview"] is True
+    assert "fallback" in r_fb["model_note"]
+    only_m22 = {"flow_models": {"flow2_22": mock_models["flow_models"]["flow2_22"], "flow2_29": None}}
+    _expect_error(ValueError, lambda: resolve_flow_model(22, only_m22), "sid 22 without m29")
+
+    # Unsafe / invalid overrides & incompatible singer ID
+    _expect_error(ValueError, lambda: resolve_flow_model(22, mock_models, "flow2_22"), "sid 22 on m22")
+    for bad in ("unknown", "../ursula_flow2_22.bin", "/etc/passwd", "a\\b", "flow2_99", True):
+        _expect_error(ValueError, lambda b=bad: resolve_flow_model(0, mock_models, b), f"bad={bad!r}")
+
+    evil_models = {
+        "flow_models": {
+            "flow2_22": {"filename": "ursula_flow2_22.bin", "path": "/tmp/evil.bin", "n_singers": 22},
+            "flow2_29": None,
+        }
+    }
+    _expect_error(ValueError, lambda: resolve_flow_model(0, evil_models), "path outside MODELS_DIR")
+
+    # wav_format gating
+    assert resolve_wav_format(None, cli_supported=False)["wav_format"] == "pcm16"
+    wf_fb = resolve_wav_format("pcm24", cli_supported=False)
+    assert wf_fb["wav_format"] == "pcm16" and wf_fb["wav_format_fallback"] is True and wf_fb["cli_flag"] is None
+    wf_ok = resolve_wav_format("f32", cli_supported=True)
+    assert wf_ok["wav_format"] == "f32" and wf_ok["cli_flag"] == ["--wav-format", "f32"]
+    _expect_error(ValueError, lambda: resolve_wav_format("mp3", cli_supported=True), "invalid wav_format")
+
+    # Verify live IEEE float32 WAV header parsing without crashing wave.open
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "test_f32.wav"
+        data_bytes = struct.pack("<4f", 0.0, 0.25, -0.25, 0.0)
+        fmt_chunk = struct.pack("<4sIHHIIHH", b"fmt ", 16, 3, 1, 48000, 48000 * 4, 4, 32)
+        data_chunk = struct.pack("<4sI", b"data", len(data_bytes)) + data_bytes
+        p.write_bytes(struct.pack("<4sI4s", b"RIFF", 4 + len(fmt_chunk) + len(data_chunk), b"WAVE") + fmt_chunk + data_chunk)
+        meta = inspect_and_gentle_normalize_wav(p)
+        assert meta["wav_format"] == "f32" and meta["sample_rate"] == 48000 and meta["n_samples"] == 4
+
+    # Real disk check via build_voices_response
+    vr = build_voices_response()
+    assert vr["ok"] is True
+    assert vr["active_flow_model"] == "ursula_flow2_22.bin", vr["active_flow_model"]
+    assert vr["n_singers"] == 29, vr["n_singers"]
+    for v in vr["voices"]:
+        if v["id"] <= BASE_22_MAX_SINGER_ID:
+            assert v["flow_model"] == "ursula_flow2_22.bin" and v["preview"] is False, v
+        else:
+            assert v["flow_model"] == "ursula_flow2_29.bin" and v["preview"] is True, v
+    print(
+        f"SELF-TEST PASS: 0..21->ursula_flow2_22.bin, 22..28->ursula_flow2_29.bin (preview), "
+        f"overrides/allowlist/wav_format/f32-hdr ok, "
+        f"DEFAULT_REFINE_STEPS={DEFAULT_REFINE_STEPS}, DEFAULT_REFINE_SIGMA={DEFAULT_REFINE_SIGMA}, "
+        f"cli_wav_format={vr['routing_policy']['wav_format_cli_supported']}",
+        flush=True,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Ursula Studio — Zero-Dep Pure-Rust Synthesis Server")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
+    parser.add_argument("--self-test", action="store_true", help="Run routing/policy self-test and exit")
     args = parser.parse_args()
+
+    if args.self_test:
+        _self_test()
+        return
 
     RENDERS_DIR.mkdir(parents=True, exist_ok=True)
     models = detect_active_models()
-    af = models["active_flow"]
+    m22 = models["flow_models"]["flow2_22"]
+    m29 = models["flow_models"]["flow2_29"]
+    m22_desc = (
+        f"{m22['filename']} ({m22['n_singers']} singers, {m22['file_mb']} MB)"
+        if m22
+        else "missing (fallback to m29)"
+    )
+    m29_desc = (
+        f"{m29['filename']} ({m29['n_singers']} singers, {m29['file_mb']} MB, preview)"
+        if m29
+        else "missing"
+    )
     print(
         f"Ursula Studio Server listening on http://{args.host}:{args.port}\n"
-        f"  Flow2 Model : {af['filename']} ({af['n_singers']} singers, {af['file_mb']} MB)\n"
+        f"  Flow2 0..21 : {m22_desc}\n"
+        f"  Flow2 22..28: {m29_desc}\n"
+        f"  Defaults    : refine_steps={DEFAULT_REFINE_STEPS}, refine_sigma={DEFAULT_REFINE_SIGMA}, "
+        f"wav_format={DEFAULT_WAV_FORMAT} (cli_flag={models['wav_format_cli_supported']})\n"
         f"  Vocoders    : Studio 48k={models['vocoders']['studio_48k']['available']} | "
         f"Retro 1MB={models['vocoders']['retro_lofi']['available']}\n"
         f"  Rust Engine : {URSULA_BIN} (ready={models['binary_available']})",

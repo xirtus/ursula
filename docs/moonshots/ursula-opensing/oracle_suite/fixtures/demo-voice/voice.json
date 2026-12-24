@@ -1,0 +1,8 @@
+{
+  "backend": "formant-dsp",
+  "sampleRate": 48000,
+  "phonemesets": {
+    "en": "arpabet",
+    "ja": "romaji_kana"
+  }
+}

@@ -1,0 +1,16 @@
+format: opensing/score/v1
+title: "Time Signature 3/4"
+bpm: 120
+time_signature: "3/4"
+key: "C"
+voice: "oracle-demo"
+defaults:
+  mode: "deadpan"
+  auto_pitch: false
+tracks:
+  - name: lead
+    phrases:
+      - bar: 2
+        lang: en
+        notes:
+          - [1.0, 1.0, "A4", "la"]

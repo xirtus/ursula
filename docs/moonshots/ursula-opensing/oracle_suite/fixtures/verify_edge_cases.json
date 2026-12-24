@@ -1,0 +1,30 @@
+{
+  "format": "opensing/score/v1",
+  "title": "Verify Edge Cases",
+  "bpm": 120,
+  "time_signature": "4/4",
+  "key": "C",
+  "voice": "oracle-demo",
+  "defaults": {
+    "mode": "deadpan",
+    "auto_pitch": false
+  },
+  "tracks": [
+    {
+      "name": "lead",
+      "phrases": [
+        {
+          "bar": 1,
+          "lang": "en",
+          "notes": [
+            [0.0, 1.0, "A4", "inrange"],
+            [1.0, 1.0, "C3", "low"],
+            [2.0, 1.0, "C6", "high"],
+            [3.0, 1.0, "E4", "silent"],
+            [4.0, 1.0, "G4", "detuned"]
+          ]
+        }
+      ]
+    }
+  ]
+}
