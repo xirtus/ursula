@@ -1,0 +1,1715 @@
+{
+  "schema": "ursula/presets/v1",
+  "version": "1.0.0",
+  "generated_from": {
+    "voices_manifest": "models/voices.json",
+    "routing_source": "studio/ursula_server.py",
+    "engine_source": "crates/ursula-engine/src/{main.rs,flow2.rs,expression.rs,oscore.rs,synth_dsp.rs,vocos.rs}"
+  },
+  "routing_policy": {
+    "base_ids_0_to_21": "ursula_flow2_22.bin",
+    "expansion_ids_22_to_28": "ursula_flow2_29.bin",
+    "expansion_preview_flag": true,
+    "studio_vocoder": "ursula_vocos_48k.bin",
+    "retro_vocoder": "retro_vocalizer/vox_nsf_human.bin",
+    "default_refine_steps": 0,
+    "default_refine_sigma": 0.1,
+    "default_wav_format": "pcm16",
+    "routing_note": "Base voices 0..21 route to ursula_flow2_22.bin to avoid measured regression in ursula_flow2_29.bin. Suno Custom voices 22..28 route to ursula_flow2_29.bin with preview=true. Default refine_steps=0 preserves measured base_mel HNR (19.5 dB vs 15.3-17.8 dB at 8 steps)."
+  },
+  "slider_registry": {
+    "breath": {
+      "min": 0.0,
+      "max": 1.0,
+      "default": 0.2,
+      "unit": "ratio",
+      "taper": "linear",
+      "midi_cc": 2,
+      "status": "native_cli_flow2",
+      "maps_to": "ursula --breath / Flow2Params.breath / oscore defaults.breathiness / synth_dsp.breathiness"
+    },
+    "tension": {
+      "min": -1.0,
+      "max": 1.0,
+      "default": 0.0,
+      "unit": "bipolar",
+      "taper": "linear",
+      "midi_cc": 11,
+      "status": "native_cli_flow2",
+      "maps_to": "ursula --tension / Flow2Params.tension / oscore defaults.tension / synth_dsp.tension"
+    },
+    "chest_weight": {
+      "min": -1.0,
+      "max": 1.0,
+      "default": 0.0,
+      "unit": "bipolar",
+      "taper": "linear",
+      "midi_cc": 20,
+      "status": "dsp_post_today_voxflow3_slated",
+      "maps_to": "DSP post-chain low-mid shelf (180-260 Hz, +/-4.5 dB) today; VOXFLOW3 chest register conditioning slated"
+    },
+    "air": {
+      "min": 0.0,
+      "max": 1.0,
+      "default": 0.25,
+      "unit": "ratio",
+      "taper": "linear",
+      "midi_cc": 21,
+      "status": "dsp_post_today_voxvoc02_slated",
+      "maps_to": "DSP post-chain high shelf (10-12 kHz, +0..+6 dB) today; VOXVOC02 HNM noise-branch air ratio slated"
+    },
+    "brightness": {
+      "min": -1.0,
+      "max": 1.0,
+      "default": 0.0,
+      "unit": "bipolar",
+      "taper": "linear",
+      "midi_cc": 74,
+      "status": "dsp_post_today_voxflow3_slated",
+      "maps_to": "DSP post-chain spectral tilt EQ (pivot 1.2 kHz) + 3.2 kHz presence bell today; VOXFLOW3 tilt conditioning slated"
+    },
+    "formant_shift_st": {
+      "min": -12.0,
+      "max": 12.0,
+      "default": 0.0,
+      "unit": "semitones",
+      "taper": "linear",
+      "midi_cc": 75,
+      "status": "dsp_post_today_voxvoc02_slated",
+      "maps_to": "synth_dsp.gender natively for formant-dsp; DSP spectral-envelope warp today for VOXFLOW2+VOXVOC01; VOXVOC02 vocal-tract warp slated"
+    },
+    "vibrato_rate_hz": {
+      "min": 3.5,
+      "max": 8.0,
+      "default": 5.3,
+      "unit": "Hz",
+      "taper": "linear",
+      "midi_cc": 76,
+      "status": "dsp_post_today_voxflow3_slated",
+      "maps_to": "Hardcoded 5.3 Hz (5.55 Hz power, 5.4 Hz apply_note_requests) in expression.rs today; parameterization + VOXFLOW3 prosody conditioning slated"
+    },
+    "vibrato_depth": {
+      "min": 0.0,
+      "max": 2.0,
+      "default": 0.45,
+      "unit": "ratio",
+      "taper": "linear",
+      "midi_cc": 1,
+      "status": "native_oscore_expression",
+      "maps_to": "oscore defaults.vibrato -> expression.rs::generate_note_f0_curve (22 cents * vib * mode_scale); direct CLI flag & VOXFLOW3 native conditioning slated"
+    },
+    "scoop": {
+      "min": 0.0,
+      "max": 1.0,
+      "default": 0.35,
+      "unit": "ratio",
+      "taper": "linear",
+      "midi_cc": 22,
+      "status": "partial_bool_native_continuous_slated",
+      "maps_to": "Boolean note.scoop in oscore/expression.rs (-38/-45 cents) when >=0.5 today; continuous depth scaling slated in expression.rs/VOXFLOW3"
+    },
+    "flip": {
+      "min": 0.0,
+      "max": 1.0,
+      "default": 0.0,
+      "unit": "ratio",
+      "taper": "linear",
+      "midi_cc": 23,
+      "status": "partial_bool_native_continuous_slated",
+      "maps_to": "Boolean note.flip in oscore/expression.rs (+190 cents flick) when >=0.5 today; continuous intensity/probability scaling slated in expression.rs/VOXFLOW3"
+    },
+    "fry": {
+      "min": 0.0,
+      "max": 1.0,
+      "default": 0.0,
+      "unit": "ratio",
+      "taper": "linear",
+      "midi_cc": 24,
+      "status": "slated_voxflow3_voxvoc02",
+      "maps_to": "Not natively modeled in VOXFLOW2/VOXVOC01; optional disabled-by-default subharmonic pulse emulation only; true glottal fry slated for VOXFLOW3/VOXVOC02"
+    },
+    "double_width": {
+      "min": 0.0,
+      "max": 1.0,
+      "default": 0.0,
+      "unit": "ratio",
+      "taper": "linear",
+      "midi_cc": 93,
+      "status": "partial_bool_native_dsp_post",
+      "maps_to": "ursula --double-track (2 distinct SplitMix64 retake seeds) when >0; continuous M/S width blend or zero-dep micro-doubler post-chain for real-time modulation"
+    },
+    "gain_db": {
+      "min": -24.0,
+      "max": 12.0,
+      "default": 0.0,
+      "unit": "dB",
+      "taper": "linear",
+      "midi_cc": 7,
+      "status": "native_oscore_dsp",
+      "maps_to": "oscore track.gain_db / note.gain_db / synth_dsp.gain_db + VST output trim"
+    },
+    "refine_steps": {
+      "min": 0,
+      "max": 32,
+      "default": 0,
+      "unit": "steps",
+      "taper": "linear_int",
+      "midi_cc": 25,
+      "status": "native_cli_flow2",
+      "maps_to": "ursula --refine-steps / Flow2Params.refine_steps (0 = deterministic base_mel only)"
+    },
+    "refine_sigma": {
+      "min": 0.0,
+      "max": 1.0,
+      "default": 0.1,
+      "unit": "sigma",
+      "taper": "linear",
+      "midi_cc": 26,
+      "status": "native_cli_flow2",
+      "maps_to": "ursula --refine-sigma / Flow2Params.refine_sigma (active only when refine_steps > 0)"
+    },
+    "clean_studio": {
+      "min": 0.0,
+      "max": 1.0,
+      "default": 1.0,
+      "unit": "ratio",
+      "taper": "linear",
+      "midi_cc": 27,
+      "status": "native_cli_flow2",
+      "maps_to": "ursula --clean-studio / Flow2Params.clean_studio (VOXFLOW2 dry studio floor control)"
+    },
+    "mode": {
+      "enum": [
+        "bright",
+        "soft",
+        "power",
+        "deadpan"
+      ],
+      "default": "bright",
+      "unit": "enum",
+      "taper": "stepped",
+      "midi_cc": 28,
+      "status": "native_oscore_expression",
+      "maps_to": "oscore defaults.mode -> expression.rs vibrato rate/scale & deadpan bypass (+ tension/breath offset in synth_dsp)"
+    }
+  },
+  "presets": [
+    {
+      "id": "01_pop_lead_silk",
+      "name": "Silk Pop Lead",
+      "category": "pop",
+      "voice_id": 0,
+      "voice_slug": "natalie_2",
+      "display_name": "Natalie 2",
+      "model_file": "ursula_flow2_22.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": false,
+      "language": "en",
+      "range": {
+        "midi_min": 57,
+        "midi_max": 74,
+        "label": "A3-D5"
+      },
+      "sweet_spot": {
+        "midi_min": 60,
+        "midi_max": 71,
+        "label": "C4-B4",
+        "recommended_midi": 64
+      },
+      "tags": [
+        "pop",
+        "lead",
+        "soprano",
+        "silky",
+        "clean",
+        "modern",
+        "synthv2"
+      ],
+      "prompt_equivalent": "clean silky modern pop soprano lead with balanced brightness, light air, and subtle delayed vibrato",
+      "description": "Balanced radio-ready pop lead anchored on Natalie 2 with crisp articulation and clean studio floor.",
+      "sliders": {
+        "breath": 0.22,
+        "tension": 0.12,
+        "chest_weight": -0.05,
+        "air": 0.35,
+        "brightness": 0.18,
+        "formant_shift_st": 0.0,
+        "vibrato_rate_hz": 5.3,
+        "vibrato_depth": 0.42,
+        "scoop": 0.32,
+        "flip": 0.0,
+        "fry": 0.0,
+        "double_width": 0.15,
+        "gain_db": 0.0,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "bright"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "02_velvet_alto",
+      "name": "Velvet Alto",
+      "category": "velvet_alto",
+      "voice_id": 20,
+      "voice_slug": "gtsinger_EN-Alto-1",
+      "display_name": "GTSinger EN-Alto-1",
+      "model_file": "ursula_flow2_22.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": false,
+      "language": "en",
+      "range": {
+        "midi_min": 56,
+        "midi_max": 72,
+        "label": "G#3-C5"
+      },
+      "sweet_spot": {
+        "midi_min": 58,
+        "midi_max": 68,
+        "label": "A#3-G#4",
+        "recommended_midi": 62
+      },
+      "tags": [
+        "alto",
+        "velvet",
+        "warm",
+        "human",
+        "gtsinger",
+        "ballad",
+        "lush"
+      ],
+      "prompt_equivalent": "warm velvet human alto with gentle breathiness, rounded dark top, rich chest weight, and flowing vibrato",
+      "description": "Multi-technique real human alto tuned for warm acoustic phrasing and plush lower-mid body.",
+      "sliders": {
+        "breath": 0.34,
+        "tension": -0.14,
+        "chest_weight": 0.32,
+        "air": 0.22,
+        "brightness": -0.22,
+        "formant_shift_st": -0.4,
+        "vibrato_rate_hz": 5.1,
+        "vibrato_depth": 0.62,
+        "scoop": 0.48,
+        "flip": 0.0,
+        "fry": 0.08,
+        "double_width": 0.1,
+        "gain_db": 0.5,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "soft"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "03_glass_soprano",
+      "name": "Glass Soprano",
+      "category": "glass_soprano",
+      "voice_id": 7,
+      "voice_slug": "solaria",
+      "display_name": "SOLARIA",
+      "model_file": "ursula_flow2_22.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": false,
+      "language": "en",
+      "range": {
+        "midi_min": 57,
+        "midi_max": 76,
+        "label": "A3-E5"
+      },
+      "sweet_spot": {
+        "midi_min": 64,
+        "midi_max": 75,
+        "label": "E4-D#5",
+        "recommended_midi": 69
+      },
+      "tags": [
+        "soprano",
+        "glass",
+        "crystalline",
+        "ethereal",
+        "soaring",
+        "cinematic",
+        "synthv2"
+      ],
+      "prompt_equivalent": "crystalline glass soprano with shimmering high air, bright overtones, light chest weight, and poised vibrato",
+      "description": "Soaring powerhouse soprano sculpted for glassy transparency, cinematic hooks, and airy upper register.",
+      "sliders": {
+        "breath": 0.28,
+        "tension": 0.22,
+        "chest_weight": -0.35,
+        "air": 0.68,
+        "brightness": 0.45,
+        "formant_shift_st": 0.6,
+        "vibrato_rate_hz": 5.5,
+        "vibrato_depth": 0.52,
+        "scoop": 0.2,
+        "flip": 0.15,
+        "fry": 0.0,
+        "double_width": 0.25,
+        "gain_db": -0.5,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "bright"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "04_smoky_baritone",
+      "name": "Smoky Baritone",
+      "category": "smoky_baritone",
+      "voice_id": 22,
+      "voice_slug": "suno_anyone",
+      "display_name": "Suno Anyone",
+      "model_file": "ursula_flow2_29.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": true,
+      "language": "en",
+      "range": {
+        "midi_min": 46,
+        "midi_max": 57,
+        "label": "A#2-A3"
+      },
+      "sweet_spot": {
+        "midi_min": 48,
+        "midi_max": 56,
+        "label": "C3-G#3",
+        "recommended_midi": 52
+      },
+      "tags": [
+        "baritone",
+        "smoky",
+        "warm",
+        "deep",
+        "crooner",
+        "suno",
+        "preview"
+      ],
+      "prompt_equivalent": "warmer smoky breathy baritone with heavy chest resonance, dark tilted highs, relaxed jaw, and touch of fry",
+      "description": "Deep warm English baritone character voice routed via ursula_flow2_29.bin (preview); stays strictly in its corpus-measured A#2-A3 sweet range.",
+      "sliders": {
+        "breath": 0.42,
+        "tension": -0.22,
+        "chest_weight": 0.55,
+        "air": 0.16,
+        "brightness": -0.38,
+        "formant_shift_st": -0.8,
+        "vibrato_rate_hz": 4.9,
+        "vibrato_depth": 0.48,
+        "scoop": 0.55,
+        "flip": 0.0,
+        "fry": 0.35,
+        "double_width": 0.0,
+        "gain_db": 1.0,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "soft"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "05_choir_silk",
+      "name": "Choir Silk",
+      "category": "choir_silk",
+      "voice_id": 9,
+      "voice_slug": "nus48e_JLEE",
+      "display_name": "NUS-48E JLEE",
+      "model_file": "ursula_flow2_22.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": false,
+      "language": "en",
+      "range": {
+        "midi_min": 54,
+        "midi_max": 69,
+        "label": "F#3-A4"
+      },
+      "sweet_spot": {
+        "midi_min": 57,
+        "midi_max": 67,
+        "label": "A3-G4",
+        "recommended_midi": 62
+      },
+      "tags": [
+        "choir",
+        "silk",
+        "ensemble",
+        "wide",
+        "pad",
+        "human",
+        "nus48e"
+      ],
+      "prompt_equivalent": "silky wide choir ensemble vocal with soft breathy blend, neutral formant, slow gentle vibrato, and full stereo width",
+      "description": "Pure dry human studio female vocal widened via dual-seed stereo doubling for lush choral pad layers.",
+      "sliders": {
+        "breath": 0.46,
+        "tension": -0.28,
+        "chest_weight": -0.1,
+        "air": 0.48,
+        "brightness": -0.08,
+        "formant_shift_st": 0.2,
+        "vibrato_rate_hz": 4.8,
+        "vibrato_depth": 0.35,
+        "scoop": 0.15,
+        "flip": 0.0,
+        "fry": 0.0,
+        "double_width": 0.92,
+        "gain_db": -1.5,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "soft"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "06_opera_ring",
+      "name": "Opera Ring",
+      "category": "opera_ring",
+      "voice_id": 21,
+      "voice_slug": "gtsinger_EN-Tenor-1",
+      "display_name": "GTSinger EN-Tenor-1",
+      "model_file": "ursula_flow2_22.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": false,
+      "language": "en",
+      "range": {
+        "midi_min": 48,
+        "midi_max": 67,
+        "label": "C3-G4"
+      },
+      "sweet_spot": {
+        "midi_min": 53,
+        "midi_max": 65,
+        "label": "F3-F4",
+        "recommended_midi": 60
+      },
+      "tags": [
+        "opera",
+        "classical",
+        "ring",
+        "tenor",
+        "vibrato",
+        "human",
+        "gtsinger"
+      ],
+      "prompt_equivalent": "classical operatic tenor with strong singer's formant ring, focused low breath, resonant chest, and sweeping deep vibrato",
+      "description": "Real multi-technique studio tenor pushed into rich classical projection and deep expressive delayed vibrato.",
+      "sliders": {
+        "breath": 0.08,
+        "tension": 0.58,
+        "chest_weight": 0.42,
+        "air": 0.25,
+        "brightness": 0.34,
+        "formant_shift_st": -0.5,
+        "vibrato_rate_hz": 5.8,
+        "vibrato_depth": 1.35,
+        "scoop": 0.25,
+        "flip": 0.0,
+        "fry": 0.0,
+        "double_width": 0.0,
+        "gain_db": -1.0,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "power"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "07_rock_tenor",
+      "name": "Arena Rock Tenor",
+      "category": "rock_tenor",
+      "voice_id": 5,
+      "voice_slug": "kevin",
+      "display_name": "Kevin",
+      "model_file": "ursula_flow2_22.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": false,
+      "language": "en",
+      "range": {
+        "midi_min": 47,
+        "midi_max": 65,
+        "label": "B2-F4"
+      },
+      "sweet_spot": {
+        "midi_min": 52,
+        "midi_max": 64,
+        "label": "E3-E4",
+        "recommended_midi": 59
+      },
+      "tags": [
+        "rock",
+        "tenor",
+        "belt",
+        "power",
+        "edgy",
+        "anthem",
+        "synthv2"
+      ],
+      "prompt_equivalent": "powerful driving arena rock tenor belt with high tension, bright midrange cut, solid chest weight, and tight fast vibrato",
+      "description": "Punchy high-drive tenor configured to cut through distorted guitars with firm chest anchor and sharp presence.",
+      "sliders": {
+        "breath": 0.06,
+        "tension": 0.78,
+        "chest_weight": 0.38,
+        "air": 0.2,
+        "brightness": 0.42,
+        "formant_shift_st": 0.0,
+        "vibrato_rate_hz": 5.9,
+        "vibrato_depth": 0.65,
+        "scoop": 0.42,
+        "flip": 0.22,
+        "fry": 0.28,
+        "double_width": 0.35,
+        "gain_db": -1.5,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "power"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "08_rap_chant",
+      "name": "Tight Rap / Chant",
+      "category": "rap_chant",
+      "voice_id": 2,
+      "voice_slug": "ritchy_2",
+      "display_name": "Ritchy 2",
+      "model_file": "ursula_flow2_22.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": false,
+      "language": "en",
+      "range": {
+        "midi_min": 48,
+        "midi_max": 65,
+        "label": "C3-F4"
+      },
+      "sweet_spot": {
+        "midi_min": 50,
+        "midi_max": 60,
+        "label": "D3-C4",
+        "recommended_midi": 55
+      },
+      "tags": [
+        "rap",
+        "chant",
+        "hiphop",
+        "deadpan",
+        "tight",
+        "rhythmic",
+        "synthv2"
+      ],
+      "prompt_equivalent": "tight dry deadpan rap baritenor chant with crisp consonants, zero vibrato, zero scoop, and punchy chest presence",
+      "description": "Locked-pitch rhythmic delivery using deadpan mode to disable auto-pitch drift, scoop, and vibrato.",
+      "sliders": {
+        "breath": 0.12,
+        "tension": 0.3,
+        "chest_weight": 0.28,
+        "air": 0.12,
+        "brightness": 0.15,
+        "formant_shift_st": -0.2,
+        "vibrato_rate_hz": 5.3,
+        "vibrato_depth": 0.0,
+        "scoop": 0.0,
+        "flip": 0.0,
+        "fry": 0.18,
+        "double_width": 0.0,
+        "gain_db": 0.0,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "deadpan"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "09_airy_indie",
+      "name": "Airy Indie",
+      "category": "airy_indie",
+      "voice_id": 24,
+      "voice_slug": "suno_want",
+      "display_name": "Suno Want",
+      "model_file": "ursula_flow2_29.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": true,
+      "language": "en",
+      "range": {
+        "midi_min": 50,
+        "midi_max": 66,
+        "label": "D3-F#4"
+      },
+      "sweet_spot": {
+        "midi_min": 53,
+        "midi_max": 64,
+        "label": "F3-E4",
+        "recommended_midi": 59
+      },
+      "tags": [
+        "indie",
+        "airy",
+        "expressive",
+        "nocturnal",
+        "dreamy",
+        "suno",
+        "preview"
+      ],
+      "prompt_equivalent": "airy expressive dynamic indie vocal with floaty breath, open shimmer, light tension, and subtle pitch scoop",
+      "description": "Dynamic indie lead anchored on Suno Want (35 corpus phrases, preview checkpoint) with open airy top end.",
+      "sliders": {
+        "breath": 0.56,
+        "tension": -0.2,
+        "chest_weight": -0.15,
+        "air": 0.58,
+        "brightness": 0.08,
+        "formant_shift_st": 0.0,
+        "vibrato_rate_hz": 5.0,
+        "vibrato_depth": 0.36,
+        "scoop": 0.45,
+        "flip": 0.25,
+        "fry": 0.12,
+        "double_width": 0.3,
+        "gain_db": 0.5,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "soft"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "10_breathy_folk",
+      "name": "Breathy Folk",
+      "category": "breathy_folk",
+      "voice_id": 12,
+      "voice_slug": "nus48e_MCUR",
+      "display_name": "NUS-48E MCUR",
+      "model_file": "ursula_flow2_22.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": false,
+      "language": "en",
+      "range": {
+        "midi_min": 55,
+        "midi_max": 70,
+        "label": "G3-A#4"
+      },
+      "sweet_spot": {
+        "midi_min": 57,
+        "midi_max": 67,
+        "label": "A3-G4",
+        "recommended_midi": 62
+      },
+      "tags": [
+        "folk",
+        "breathy",
+        "acoustic",
+        "woody",
+        "human",
+        "intimate",
+        "nus48e"
+      ],
+      "prompt_equivalent": "breathy acoustic folk vocalist with natural close-mic warmth, soft relaxed articulation, and delicate sparse vibrato",
+      "description": "Real human dry studio female vocal shaped for storyteller folk arrangements with acoustic guitar.",
+      "sliders": {
+        "breath": 0.62,
+        "tension": -0.32,
+        "chest_weight": 0.14,
+        "air": 0.42,
+        "brightness": -0.18,
+        "formant_shift_st": 0.0,
+        "vibrato_rate_hz": 4.9,
+        "vibrato_depth": 0.28,
+        "scoop": 0.4,
+        "flip": 0.12,
+        "fry": 0.1,
+        "double_width": 0.0,
+        "gain_db": 1.5,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "soft"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "11_whisper_intimate",
+      "name": "Whisper Intimate",
+      "category": "whisper_intimate",
+      "voice_id": 25,
+      "voice_slug": "suno_hereboy",
+      "display_name": "Suno Here Boy",
+      "model_file": "ursula_flow2_29.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": true,
+      "language": "en",
+      "range": {
+        "midi_min": 59,
+        "midi_max": 70,
+        "label": "B3-A#4"
+      },
+      "sweet_spot": {
+        "midi_min": 60,
+        "midi_max": 68,
+        "label": "C4-G#4",
+        "recommended_midi": 64
+      },
+      "tags": [
+        "whisper",
+        "intimate",
+        "asmr",
+        "close-mic",
+        "soft",
+        "suno",
+        "preview"
+      ],
+      "prompt_equivalent": "ultra intimate breathy whisper close-mic alto with minimal tension, high airy sheen, flat vibrato, and gentle warmth",
+      "description": "Intimate clean English alto/mezzo (22 corpus phrases, preview checkpoint) dialed to max relaxed breathiness.",
+      "sliders": {
+        "breath": 0.9,
+        "tension": -0.58,
+        "chest_weight": 0.08,
+        "air": 0.72,
+        "brightness": -0.1,
+        "formant_shift_st": 0.0,
+        "vibrato_rate_hz": 4.7,
+        "vibrato_depth": 0.12,
+        "scoop": 0.22,
+        "flip": 0.0,
+        "fry": 0.2,
+        "double_width": 0.0,
+        "gain_db": 4.0,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "soft"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "12_bright_anime_jpop",
+      "name": "Bright Anime / J-Pop",
+      "category": "bright_anime_jpop",
+      "voice_id": 3,
+      "voice_slug": "sheena_2",
+      "display_name": "Sheena 2",
+      "model_file": "ursula_flow2_22.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": false,
+      "language": "en",
+      "range": {
+        "midi_min": 56,
+        "midi_max": 72,
+        "label": "G#3-C5"
+      },
+      "sweet_spot": {
+        "midi_min": 60,
+        "midi_max": 71,
+        "label": "C4-B4",
+        "recommended_midi": 67
+      },
+      "tags": [
+        "anime",
+        "j-pop",
+        "bright",
+        "sparkly",
+        "youthful",
+        "energetic",
+        "synthv2"
+      ],
+      "prompt_equivalent": "bright sparkly anime j-pop vocal with lifted formant, crisp forward brightness, nimble vibrato, and playful vocal flip",
+      "description": "High-energy bright mezzo with a subtle +1.5 st formant lift and crisp sparkle for anime/J-pop hooks.",
+      "sliders": {
+        "breath": 0.14,
+        "tension": 0.32,
+        "chest_weight": -0.4,
+        "air": 0.52,
+        "brightness": 0.58,
+        "formant_shift_st": 1.5,
+        "vibrato_rate_hz": 6.1,
+        "vibrato_depth": 0.4,
+        "scoop": 0.25,
+        "flip": 0.65,
+        "fry": 0.0,
+        "double_width": 0.2,
+        "gain_db": -0.5,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "bright"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "13_swedish_nordic_folk",
+      "name": "Swedish Nordic Folk",
+      "category": "swedish_nordic_folk",
+      "voice_id": 28,
+      "voice_slug": "suno_snalla",
+      "display_name": "Suno Snalla (SV)",
+      "model_file": "ursula_flow2_29.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": true,
+      "language": "sv",
+      "range": {
+        "midi_min": 61,
+        "midi_max": 72,
+        "label": "C#4-C5"
+      },
+      "sweet_spot": {
+        "midi_min": 62,
+        "midi_max": 70,
+        "label": "D4-A#4",
+        "recommended_midi": 66
+      },
+      "tags": [
+        "swedish",
+        "nordic",
+        "folk",
+        "airy",
+        "soprano",
+        "sv",
+        "suno",
+        "preview"
+      ],
+      "prompt_equivalent": "airy crystalline swedish nordic folk soprano with tender breath, clear articulation, and gentle slow vibrato",
+      "description": "Strongest-scoring Suno Swedish voice (val mel_l1_e2e 0.88, uv_acc 90.6%, preview checkpoint) shaped for Nordic ballads and kulning-inspired lines.",
+      "sliders": {
+        "breath": 0.44,
+        "tension": -0.08,
+        "chest_weight": -0.18,
+        "air": 0.56,
+        "brightness": 0.14,
+        "formant_shift_st": 0.0,
+        "vibrato_rate_hz": 4.9,
+        "vibrato_depth": 0.34,
+        "scoop": 0.38,
+        "flip": 0.18,
+        "fry": 0.0,
+        "double_width": 0.25,
+        "gain_db": 0.0,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "soft"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "14_warm_soul",
+      "name": "Warm Soul",
+      "category": "warm_soul",
+      "voice_id": 1,
+      "voice_slug": "hayden_2",
+      "display_name": "Hayden 2",
+      "model_file": "ursula_flow2_22.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": false,
+      "language": "en",
+      "range": {
+        "midi_min": 48,
+        "midi_max": 66,
+        "label": "C3-F#4"
+      },
+      "sweet_spot": {
+        "midi_min": 52,
+        "midi_max": 63,
+        "label": "E3-D#4",
+        "recommended_midi": 57
+      },
+      "tags": [
+        "soul",
+        "rnb",
+        "warm",
+        "tenor",
+        "smooth",
+        "scoop",
+        "synthv2"
+      ],
+      "prompt_equivalent": "warm soulful r&b tenor with generous chest weight, silky darker highs, expressive pitch scoop, and lush delayed vibrato",
+      "description": "Rounded soul/R&B tenor with velvety upper mids, expressive scoops, and unhurried vibrato bloom.",
+      "sliders": {
+        "breath": 0.3,
+        "tension": 0.08,
+        "chest_weight": 0.44,
+        "air": 0.24,
+        "brightness": -0.16,
+        "formant_shift_st": -0.3,
+        "vibrato_rate_hz": 5.2,
+        "vibrato_depth": 0.72,
+        "scoop": 0.68,
+        "flip": 0.28,
+        "fry": 0.16,
+        "double_width": 0.18,
+        "gain_db": 0.0,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "bright"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "15_dark_chest_bass",
+      "name": "Dark Chest Bass",
+      "category": "dark_chest_bass",
+      "voice_id": 11,
+      "voice_slug": "nus48e_KENN",
+      "display_name": "NUS-48E KENN",
+      "model_file": "ursula_flow2_22.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": false,
+      "language": "en",
+      "range": {
+        "midi_min": 47,
+        "midi_max": 63,
+        "label": "B2-D#4"
+      },
+      "sweet_spot": {
+        "midi_min": 47,
+        "midi_max": 58,
+        "label": "B2-A#3",
+        "recommended_midi": 51
+      },
+      "tags": [
+        "bass",
+        "dark",
+        "chest",
+        "deep",
+        "human",
+        "trailer",
+        "nus48e"
+      ],
+      "prompt_equivalent": "dark deep chest bass voice with heavy low-mid weight, lowered formant, warm rolled-off highs, and controlled slow vibrato",
+      "description": "Real human studio male vocal lowered in formant (-2.0 st) and anchored with heavy chest shelf for bass lines.",
+      "sliders": {
+        "breath": 0.16,
+        "tension": 0.18,
+        "chest_weight": 0.78,
+        "air": 0.08,
+        "brightness": -0.52,
+        "formant_shift_st": -2.0,
+        "vibrato_rate_hz": 4.6,
+        "vibrato_depth": 0.3,
+        "scoop": 0.25,
+        "flip": 0.0,
+        "fry": 0.3,
+        "double_width": 0.0,
+        "gain_db": 1.0,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "soft"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "16_crispy_hyperpop",
+      "name": "Crispy Hyperpop",
+      "category": "crispy_hyperpop",
+      "voice_id": 23,
+      "voice_slug": "suno_silence",
+      "display_name": "Suno Silence",
+      "model_file": "ursula_flow2_29.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": true,
+      "language": "en",
+      "range": {
+        "midi_min": 60,
+        "midi_max": 71,
+        "label": "C4-B4"
+      },
+      "sweet_spot": {
+        "midi_min": 62,
+        "midi_max": 70,
+        "label": "D4-A#4",
+        "recommended_midi": 66
+      },
+      "tags": [
+        "hyperpop",
+        "crispy",
+        "tuned",
+        "sibilant",
+        "bright",
+        "formant",
+        "suno",
+        "preview"
+      ],
+      "prompt_equivalent": "crispy bright hyperpop vocal with razor sharp sibilance, hard deadpan pitch snap, +2.8st formant lift, and wide sheen",
+      "description": "Hyper-articulate Suno Silence (preview checkpoint) locked deadpan with bright tilt and playful +2.8 st formant shift.",
+      "sliders": {
+        "breath": 0.1,
+        "tension": 0.42,
+        "chest_weight": -0.5,
+        "air": 0.78,
+        "brightness": 0.72,
+        "formant_shift_st": 2.8,
+        "vibrato_rate_hz": 5.3,
+        "vibrato_depth": 0.0,
+        "scoop": 0.0,
+        "flip": 0.55,
+        "fry": 0.0,
+        "double_width": 0.55,
+        "gain_db": -1.0,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "deadpan"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "17_double_tracked_radio_lead",
+      "name": "Double-Tracked Radio Lead",
+      "category": "double_tracked_radio_lead",
+      "voice_id": 27,
+      "voice_slug": "suno_weekend",
+      "display_name": "Suno Weekend (SV)",
+      "model_file": "ursula_flow2_29.bin",
+      "vocoder": "studio",
+      "vocoder_file": "ursula_vocos_48k.bin",
+      "preview": true,
+      "language": "sv",
+      "range": {
+        "midi_min": 59,
+        "midi_max": 68,
+        "label": "B3-G#4"
+      },
+      "sweet_spot": {
+        "midi_min": 60,
+        "midi_max": 67,
+        "label": "C4-G4",
+        "recommended_midi": 64
+      },
+      "tags": [
+        "radio",
+        "double-tracked",
+        "pop",
+        "wide",
+        "stereo",
+        "swedish",
+        "sv",
+        "suno",
+        "preview"
+      ],
+      "prompt_equivalent": "crisp double-tracked modern radio pop lead with wide stereo retakes, bright polished top, tight vibrato, and upfront energy",
+      "description": "Crisp Swedish modern pop lead (preview checkpoint) pairing dual-seed stereo double-tracking with broadcast-ready presence.",
+      "sliders": {
+        "breath": 0.18,
+        "tension": 0.28,
+        "chest_weight": 0.05,
+        "air": 0.5,
+        "brightness": 0.36,
+        "formant_shift_st": 0.0,
+        "vibrato_rate_hz": 5.4,
+        "vibrato_depth": 0.32,
+        "scoop": 0.22,
+        "flip": 0.1,
+        "fry": 0.0,
+        "double_width": 0.85,
+        "gain_db": -1.0,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 1.0,
+        "mode": "bright"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    },
+    {
+      "id": "18_vintage_retro_vocalizer",
+      "name": "Vintage Retro Vocalizer",
+      "category": "vintage_retro_vocalizer",
+      "voice_id": 6,
+      "voice_slug": "nyl_ii",
+      "display_name": "NYL II",
+      "model_file": "ursula_flow2_22.bin",
+      "vocoder": "retro",
+      "vocoder_file": "retro_vocalizer/vox_nsf_human.bin",
+      "preview": false,
+      "language": "en",
+      "range": {
+        "midi_min": 55,
+        "midi_max": 72,
+        "label": "G3-C5"
+      },
+      "sweet_spot": {
+        "midi_min": 59,
+        "midi_max": 69,
+        "label": "B3-A4",
+        "recommended_midi": 64
+      },
+      "tags": [
+        "retro",
+        "vintage",
+        "vocalizer",
+        "lofi",
+        "synth",
+        "electro",
+        "nsf",
+        "synthv2"
+      ],
+      "prompt_equivalent": "vintage retro vocalizer synth vocal with deadpan locked pitch, woody midrange, subtle formant drop, and stereo width",
+      "description": "Glassy NYL II routed through Ursula's 1 MB VOXNSF01 retro vocalizer for authentic lo-fi vocaloid/electro-pop texture.",
+      "sliders": {
+        "breath": 0.16,
+        "tension": 0.2,
+        "chest_weight": 0.15,
+        "air": 0.1,
+        "brightness": -0.25,
+        "formant_shift_st": -0.8,
+        "vibrato_rate_hz": 5.3,
+        "vibrato_depth": 0.0,
+        "scoop": 0.0,
+        "flip": 0.0,
+        "fry": 0.0,
+        "double_width": 0.45,
+        "gain_db": 0.0,
+        "refine_steps": 0,
+        "refine_sigma": 0.1,
+        "clean_studio": 0.65,
+        "mode": "deadpan"
+      },
+      "control_status": {
+        "native_today": [
+          "breath",
+          "tension",
+          "clean_studio",
+          "refine_steps",
+          "refine_sigma",
+          "gain_db",
+          "mode",
+          "vibrato_depth"
+        ],
+        "dsp_post_today": [
+          "chest_weight",
+          "air",
+          "brightness",
+          "formant_shift_st",
+          "vibrato_rate_hz",
+          "double_width"
+        ],
+        "partial_bool_native": [
+          "scoop",
+          "flip",
+          "double_width"
+        ],
+        "slated_future": [
+          "fry",
+          "voxflow3:chest_weight,brightness,vibrato_rate_hz,vibrato_depth,scoop,flip",
+          "voxvoc02:air,formant_shift_st,fry"
+        ]
+      }
+    }
+  ]
+}
