@@ -49,10 +49,10 @@ import train_vocos_v2_p2 as p2
 torch.set_float32_matmul_precision("high")
 
 DEFAULT_OMNI_SOURCES = [
-    "gtsinger:/content/gtsinger_en:0.35:1600",
-    "vctk:/content/vctk_48k:0.20:1600",
-    "tinysol:/content/tinysol_48k:0.25:1600",
-    "guitarset:/content/guitarset_48k:0.20:1600",
+    "gtsinger:/content/gtsinger_en:0.35",
+    "vctk:/content/vctk_48k:0.20",
+    "tinysol:/content/tinysol_48k:0.25",
+    "guitarset:/content/guitarset_48k:0.20",
 ]
 
 
@@ -303,10 +303,13 @@ def parse_omni_source(spec: str, default_max_files: int = 1600) -> Tuple[str, Pa
 
     if len(parts) >= 4 and parts[3].strip():
         tok = parts[3].strip()
-        if tok.lstrip("-").isdigit():
+        low = tok.lower()
+        if low in ("true", "false", "yes", "no", "up") or (len(parts) == 4 and low in ("0", "1")):
+            allow_up = low in ("1", "true", "yes", "up")
+        elif tok.lstrip("-").isdigit():
             max_files = int(tok)
         else:
-            allow_up = tok.lower() in ("1", "true", "yes", "up")
+            raise ValueError(f"Invalid 4th field in --source {spec!r}: {tok!r}")
     if len(parts) >= 5 and parts[4].strip():
         allow_up = parts[4].strip().lower() in ("1", "true", "yes", "up")
     return name, root, weight, max_files, allow_up
@@ -529,11 +532,15 @@ def main() -> None:
 
     flags = base.FLAG_CARRIER_COVERAGE_MASK | base.FLAG_NOISE_RESIDUAL_WEIGHT
     gen = base.VocosHNMV2(num_harmonics=args.n_harmonics, flags=flags).to(device)
-    if args.init_pt is not None and args.init_pt.exists():
+    if args.init_pt is not None:
+        if not args.init_pt.is_file():
+            raise FileNotFoundError(f"--init-pt not found: {args.init_pt}")
         ckpt = torch.load(args.init_pt, map_location="cpu", weights_only=False)
         gen.load_state_dict(ckpt["gen"], strict=True)
         print(f"[OMNI-ECHO] Warm-started from PT {args.init_pt} (prev step={ckpt.get('step')})", flush=True)
-    elif args.init_bin is not None and args.init_bin.exists():
+    elif args.init_bin is not None:
+        if not args.init_bin.is_file():
+            raise FileNotFoundError(f"--init-bin not found: {args.init_bin}")
         gen = base.load_voxvoc_bin(args.init_bin, override_n_harmonics=args.n_harmonics, override_flags=flags).to(device)
         print(f"[OMNI-ECHO] Warm-started from BIN {args.init_bin}", flush=True)
     else:
