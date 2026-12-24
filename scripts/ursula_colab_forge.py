@@ -51,10 +51,117 @@ DEFAULT_URSULA_BIN = "crates/ursula-engine/target/release/ursula"
 DEFAULT_FLOW_BIN = "models/ursula_flow2_22.bin"
 DEFAULT_BASELINE_VOCODER = "models/ursula_vocos_48k.bin"
 DEFAULT_REPO = "xirtus/ursula"
+DEFAULT_PMS_ROOT = "/Users/xmacbookm5/Projects/pms-education"
+DEFAULT_ECHOGRAM_MAX_PAIRS = 8
+DEFAULT_ECHOGRAM_TIMEOUT_S = 180
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 RTF_RE = re.compile(r"RTF=([0-9]+(?:\.[0-9]+)?)x")
 AB_REF_RE = re.compile(r"^(.+)_ref\.wav$", re.IGNORECASE)
+STEP_NUM_RE = re.compile(r"(\d+)$")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+_ECHOGRAM_JEPA_BATCH_SCRIPT = r"""
+import json, math, sys, time
+from pathlib import Path
+
+payload = json.loads(sys.stdin.read())
+pairs = payload.get("pairs", [])
+
+from tools.jepa_opt.echogram import analyze_with_void_score
+
+jepa_model = None
+jepa_available = False
+jepa_error = None
+try:
+    from tools.jepa_opt.jepa_model import get_default_model
+    jepa_model = get_default_model()
+    jepa_available = True
+except Exception as exc:
+    jepa_error = str(exc)
+
+t0_all = time.perf_counter()
+results = []
+for item in pairs:
+    ref_p = Path(item["ref_path"])
+    cand_p = Path(item["cand_path"])
+    entry = {
+        "step_dir": item["step_dir"],
+        "step_label": item["step_label"],
+        "stem": item["stem"],
+        "ref_file": item["ref_file"],
+        "cand_file": item["cand_file"],
+    }
+    try:
+        metrics, vs = analyze_with_void_score(cand_p, ref_p)
+        v_score = round(float(vs["score"]), 2)
+        issues = list(vs.get("reasons", []))
+        if issues or v_score < 60.0:
+            status = "FAIL"
+        elif v_score < 80.0:
+            status = "WARN"
+        else:
+            status = "CLEAN"
+
+        penalties = vs.get("penalties", {})
+        piriform_pen = float(penalties.get("missing_piriform_shadow", 0.0))
+        e_cp_score = round(max(0.0, min(100.0, 100.0 * (1.0 - piriform_pen / 6.0))), 2)
+        eres_pen = float(penalties.get("e_res_mae", 0.0))
+        e_res_score = round(max(0.0, min(100.0, 100.0 * (1.0 - eres_pen / 25.0))), 2)
+
+        entry.update({
+            "void_score": v_score,
+            "status": status,
+            "issues": issues,
+            "e_ih_tilt_diff": round(float(vs.get("tilt_delta_db_per_oct", 0.0)), 2),
+            "e_cp_score": e_cp_score,
+            "e_gap_clicks": int(metrics.get("e_gap", {}).get("pop_event_count", 0)),
+            "e_res_score": e_res_score,
+            "e_res_ref_mae_db": round(float(vs.get("e_res_ref_mae_db", 0.0)), 2),
+            "piriform_dip_db": round(float(vs.get("piriform_dip_4p3_5p2k_db", 0.0)), 2),
+            "jepa_distance": None,
+            "jepa_similarity": None,
+        })
+
+        if jepa_model is not None:
+            js = jepa_model.score_pair(
+                ref_p,
+                cand_p,
+                engine="vox",
+                instrument="vocoder",
+                include_anomalies=False,
+            )
+            dist = float(js.composite_energy)
+            if not math.isfinite(dist):
+                dist = 0.0
+            sim = math.exp(-max(0.0, dist))
+            entry["jepa_distance"] = round(dist, 4)
+            entry["jepa_similarity"] = round(sim, 4)
+            entry["jepa_latent_l2"] = round(float(js.latent_l2), 4)
+            entry["jepa_mel_l1_db"] = round(float(js.mel_l1_db), 3)
+            entry["jepa_phase_err"] = round(float(js.phase_coherence_err), 4)
+    except Exception as exc:
+        entry.update({
+            "void_score": None,
+            "status": "FAIL",
+            "issues": ["WAV_ERROR"],
+            "e_ih_tilt_diff": None,
+            "e_cp_score": None,
+            "e_gap_clicks": None,
+            "e_res_score": None,
+            "jepa_distance": None,
+            "jepa_similarity": None,
+            "error": str(exc),
+        })
+    results.append(entry)
+
+out = {
+    "jepa_available": jepa_available,
+    "jepa_error": jepa_error,
+    "compute_ms": round((time.perf_counter() - t0_all) * 1000.0, 1),
+    "pairs": results,
+}
+print(json.dumps(out))
+"""
 
 
 class ForgeError(RuntimeError):
@@ -426,62 +533,285 @@ def compute_wav_metrics(wav_path: Path) -> dict[str, Any]:
     }
 
 
-def summarize_ab_pairs(ab_wavs: list[Path], extract_dir: Path) -> dict[str, Any]:
+def collect_ab_pair_paths(ab_wavs: list[Path], extract_dir: Path) -> list[dict[str, Any]]:
     by_dir: dict[Path, dict[str, Path]] = {}
     for wav in ab_wavs:
         by_dir.setdefault(wav.parent, {})[wav.name] = wav
 
-    pairs: list[dict[str, Any]] = []
-    step_ratios: dict[str, list[float]] = {}
+    found: list[dict[str, Any]] = []
     for parent in sorted(by_dir):
         files = by_dir[parent]
         step_dir = parent.name
+        rel_dir = str(parent.relative_to(extract_dir))
         for name in sorted(files):
             m = AB_REF_RE.match(name)
             if not m:
                 continue
             stem = m.group(1)
-            cand_name = f"{stem}_voxvoc02.wav"
-            cand_path = files.get(cand_name)
+            cand_path = files.get(f"{stem}_voxvoc02.wav") or files.get(f"{stem}_voxvoc01.wav")
             if cand_path is None:
                 continue
             ref_path = files[name]
-            ref_m = compute_wav_metrics(ref_path)
-            cand_m = compute_wav_metrics(cand_path)
-            zcr_ratio = (
-                round(cand_m["zcr_hz"] / ref_m["zcr_hz"], 4)
-                if ref_m["zcr_hz"] > 0.0
-                else None
-            )
-            rel_dir = str(parent.relative_to(extract_dir))
-            if zcr_ratio is not None:
-                step_ratios.setdefault(rel_dir, []).append(zcr_ratio)
-            pairs.append(
+            found.append(
                 {
                     "step_dir": rel_dir,
+                    "step_label": step_dir,
                     "stem": stem,
                     "ref_file": ref_path.name,
                     "cand_file": cand_path.name,
-                    "ref": {
-                        "duration_s": ref_m["duration_s"],
-                        "sample_rate": ref_m["sample_rate"],
-                        "peak_dbfs": ref_m["peak_dbfs"],
-                        "rms_dbfs": ref_m["rms_dbfs"],
-                        "zcr_hz": ref_m["zcr_hz"],
-                    },
-                    "voxvoc02": {
-                        "duration_s": cand_m["duration_s"],
-                        "sample_rate": cand_m["sample_rate"],
-                        "peak_dbfs": cand_m["peak_dbfs"],
-                        "rms_dbfs": cand_m["rms_dbfs"],
-                        "zcr_hz": cand_m["zcr_hz"],
-                    },
-                    "zcr_ratio": zcr_ratio,
-                    "peak_dbfs_delta": round(cand_m["peak_dbfs"] - ref_m["peak_dbfs"], 2),
-                    "rms_dbfs_delta": round(cand_m["rms_dbfs"] - ref_m["rms_dbfs"], 2),
-                    "step_label": step_dir,
+                    "ref_path": ref_path,
+                    "cand_path": cand_path,
                 }
             )
+    return found
+
+
+def _step_sort_key(step_label: str) -> tuple[int, str]:
+    m = STEP_NUM_RE.search(step_label)
+    return (int(m.group(1)) if m else -1, step_label)
+
+
+def select_echogram_pairs(pair_paths: list[dict[str, Any]], max_pairs: int) -> list[dict[str, Any]]:
+    if max_pairs <= 0 or not pair_paths:
+        return []
+    # Prioritize latest ab_step_* descending, then natural stem order ascending within a step.
+    by_step: dict[str, list[dict[str, Any]]] = {}
+    for item in pair_paths:
+        by_step.setdefault(item["step_label"], []).append(item)
+    ordered_steps = sorted(by_step.keys(), key=_step_sort_key, reverse=True)
+    selected: list[dict[str, Any]] = []
+    for step_label in ordered_steps:
+        for item in sorted(by_step[step_label], key=lambda x: x["stem"]):
+            selected.append(item)
+            if len(selected) >= max_pairs:
+                return selected
+    return selected
+
+
+def _empty_echogram_report(
+    *,
+    available: bool,
+    reason: str | None,
+    pms_root: Path | None,
+    pairs_total: int = 0,
+    jepa_available: bool = False,
+) -> dict[str, Any]:
+    return {
+        "available": available,
+        "reason": reason,
+        "pms_root": str(pms_root) if pms_root is not None else None,
+        "jepa_available": jepa_available,
+        "pairs_total": pairs_total,
+        "pairs_evaluated": 0,
+        "pairs_errored": 0,
+        "mean_void_score": None,
+        "min_void_score": None,
+        "clean_count": 0,
+        "warn_count": 0,
+        "fail_count": 0,
+        "vacuum_void_count": 0,
+        "white_hiss_count": 0,
+        "mean_jepa_score": None,
+        "mean_jepa_similarity": None,
+        "compute_ms": 0.0,
+        "pairs": [],
+    }
+
+
+def _build_pms_python_cmd(script: str) -> list[str]:
+    uv = shutil.which("uv")
+    if uv:
+        return [uv, "run", "--with", "numpy", "--with", "scipy", "python3", "-c", script]
+    return [sys.executable or "python3", "-c", script]
+
+
+def run_echogram_jepa_audit(
+    ab_wavs: list[Path],
+    extract_dir: Path,
+    *,
+    pms_root: Path | None,
+    enabled: bool = True,
+    max_pairs: int = DEFAULT_ECHOGRAM_MAX_PAIRS,
+    timeout_s: int = DEFAULT_ECHOGRAM_TIMEOUT_S,
+) -> dict[str, Any]:
+    pair_paths = collect_ab_pair_paths(ab_wavs, extract_dir)
+    total_pairs = len(pair_paths)
+
+    if not enabled:
+        return _empty_echogram_report(
+            available=False,
+            reason="--no-echogram set",
+            pms_root=pms_root,
+            pairs_total=total_pairs,
+        )
+
+    if pms_root is None or not (pms_root / "tools" / "jepa_opt" / "echogram.py").is_file():
+        return _empty_echogram_report(
+            available=False,
+            reason=f"pms-education not found at {pms_root}",
+            pms_root=pms_root,
+            pairs_total=total_pairs,
+        )
+
+    selected = select_echogram_pairs(pair_paths, max_pairs)
+    if not selected:
+        return _empty_echogram_report(
+            available=True,
+            reason="no ab_step_* pairs found" if total_pairs == 0 else "echogram_max_pairs <= 0",
+            pms_root=pms_root,
+            pairs_total=total_pairs,
+        )
+
+    batch_payload = {
+        "pairs": [
+            {
+                "step_dir": item["step_dir"],
+                "step_label": item["step_label"],
+                "stem": item["stem"],
+                "ref_file": item["ref_file"],
+                "cand_file": item["cand_file"],
+                "ref_path": str(item["ref_path"].resolve()),
+                "cand_path": str(item["cand_path"].resolve()),
+            }
+            for item in selected
+        ]
+    }
+    cmd = _build_pms_python_cmd(_ECHOGRAM_JEPA_BATCH_SCRIPT)
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=json.dumps(batch_payload),
+            capture_output=True,
+            text=True,
+            cwd=str(pms_root),
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return _empty_echogram_report(
+            available=False,
+            reason=f"ECHOGRAM/JEPA batch timed out after {timeout_s}s",
+            pms_root=pms_root,
+            pairs_total=total_pairs,
+        )
+    except OSError as exc:
+        return _empty_echogram_report(
+            available=False,
+            reason=f"failed to invoke ECHOGRAM/JEPA subprocess: {exc}",
+            pms_root=pms_root,
+            pairs_total=total_pairs,
+        )
+
+    wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip().splitlines()
+        tail = " | ".join(detail[-3:]) if detail else f"exit {proc.returncode}"
+        return _empty_echogram_report(
+            available=False,
+            reason=f"ECHOGRAM/JEPA subprocess failed (exit {proc.returncode}): {tail}",
+            pms_root=pms_root,
+            pairs_total=total_pairs,
+        )
+
+    stdout_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    if not stdout_lines:
+        return _empty_echogram_report(
+            available=False,
+            reason="ECHOGRAM/JEPA subprocess produced empty output",
+            pms_root=pms_root,
+            pairs_total=total_pairs,
+        )
+
+    try:
+        parsed = json.loads(stdout_lines[-1])
+    except json.JSONDecodeError as exc:
+        return _empty_echogram_report(
+            available=False,
+            reason=f"failed to parse ECHOGRAM/JEPA JSON output: {exc}",
+            pms_root=pms_root,
+            pairs_total=total_pairs,
+        )
+
+    pairs_out = parsed.get("pairs", [])
+    void_scores = [p["void_score"] for p in pairs_out if isinstance(p.get("void_score"), (int, float))]
+    jepa_dists = [p["jepa_distance"] for p in pairs_out if isinstance(p.get("jepa_distance"), (int, float))]
+    jepa_sims = [p["jepa_similarity"] for p in pairs_out if isinstance(p.get("jepa_similarity"), (int, float))]
+
+    clean_count = sum(1 for p in pairs_out if p.get("status") == "CLEAN")
+    warn_count = sum(1 for p in pairs_out if p.get("status") == "WARN")
+    fail_count = sum(1 for p in pairs_out if p.get("status") == "FAIL")
+    errored_count = sum(1 for p in pairs_out if p.get("error"))
+    vacuum_count = sum(1 for p in pairs_out if "VACUUM_VOID" in (p.get("issues") or []))
+    white_hiss_count = sum(1 for p in pairs_out if "WHITE_HISS_OVERSHOOT" in (p.get("issues") or []))
+
+    return {
+        "available": True,
+        "reason": None,
+        "pms_root": str(pms_root),
+        "jepa_available": bool(parsed.get("jepa_available", False)),
+        "jepa_error": parsed.get("jepa_error"),
+        "pairs_total": total_pairs,
+        "pairs_evaluated": len(pairs_out),
+        "pairs_errored": errored_count,
+        "mean_void_score": round(sum(void_scores) / len(void_scores), 2) if void_scores else None,
+        "min_void_score": round(min(void_scores), 2) if void_scores else None,
+        "clean_count": clean_count,
+        "warn_count": warn_count,
+        "fail_count": fail_count,
+        "vacuum_void_count": vacuum_count,
+        "white_hiss_count": white_hiss_count,
+        "mean_jepa_score": round(sum(jepa_dists) / len(jepa_dists), 4) if jepa_dists else None,
+        "mean_jepa_similarity": round(sum(jepa_sims) / len(jepa_sims), 4) if jepa_sims else None,
+        "compute_ms": float(parsed.get("compute_ms", wall_ms)),
+        "wall_ms": wall_ms,
+        "pairs": pairs_out,
+    }
+
+
+def summarize_ab_pairs(ab_wavs: list[Path], extract_dir: Path) -> dict[str, Any]:
+    pair_paths = collect_ab_pair_paths(ab_wavs, extract_dir)
+    pairs: list[dict[str, Any]] = []
+    step_ratios: dict[str, list[float]] = {}
+    for item in pair_paths:
+        ref_path = item["ref_path"]
+        cand_path = item["cand_path"]
+        ref_m = compute_wav_metrics(ref_path)
+        cand_m = compute_wav_metrics(cand_path)
+        zcr_ratio = (
+            round(cand_m["zcr_hz"] / ref_m["zcr_hz"], 4)
+            if ref_m["zcr_hz"] > 0.0
+            else None
+        )
+        rel_dir = item["step_dir"]
+        if zcr_ratio is not None:
+            step_ratios.setdefault(rel_dir, []).append(zcr_ratio)
+        pairs.append(
+            {
+                "step_dir": rel_dir,
+                "stem": item["stem"],
+                "ref_file": item["ref_file"],
+                "cand_file": item["cand_file"],
+                "ref": {
+                    "duration_s": ref_m["duration_s"],
+                    "sample_rate": ref_m["sample_rate"],
+                    "peak_dbfs": ref_m["peak_dbfs"],
+                    "rms_dbfs": ref_m["rms_dbfs"],
+                    "zcr_hz": ref_m["zcr_hz"],
+                },
+                "voxvoc02": {
+                    "duration_s": cand_m["duration_s"],
+                    "sample_rate": cand_m["sample_rate"],
+                    "peak_dbfs": cand_m["peak_dbfs"],
+                    "rms_dbfs": cand_m["rms_dbfs"],
+                    "zcr_hz": cand_m["zcr_hz"],
+                },
+                "zcr_ratio": zcr_ratio,
+                "peak_dbfs_delta": round(cand_m["peak_dbfs"] - ref_m["peak_dbfs"], 2),
+                "rms_dbfs_delta": round(cand_m["rms_dbfs"] - ref_m["rms_dbfs"], 2),
+                "step_label": item["step_label"],
+            }
+        )
 
     ratios = [p["zcr_ratio"] for p in pairs if p["zcr_ratio"] is not None]
     peak_deltas = [p["peak_dbfs_delta"] for p in pairs]
@@ -641,9 +971,9 @@ def render_release_notes(report: dict[str, Any], license_note: str | None) -> st
     b = report["bundle"]
     v = report["vocoder_header"]
     ab = report["ab_pairs"]
-    e2e = report["rust_e2e"]
-    em = e2e["metrics"]
+    e2e = report.get("rust_e2e")
     mh = report.get("metrics_history")
+    ej = report.get("echogram_jepa")
 
     lines = [
         f"Verified `{v['magic']}` vocoder bundle processed by `scripts/ursula_colab_forge.py`.",
@@ -676,23 +1006,40 @@ def render_release_notes(report: dict[str, Any], license_note: str | None) -> st
             ]
         )
 
-    lines.extend(
-        [
-            "",
-            f"### Pure-Rust E2E Smoke Test (`singer={report['config']['singer']}`)",
-            f"- **Candidate (`{v['magic']}`):** wall `{e2e['wall_ms']:.1f} ms`, rust RTF `{e2e['rust_rtf']}x`, wall RTF `{e2e['wall_rtf']}x`, peak `{em['peak_dbfs']:.2f} dBFS`, RMS `{em['rms_dbfs']:.2f} dBFS`, ZCR `{em['zcr_hz']:.1f} Hz`",
-        ]
-    )
-    base = report.get("baseline_e2e")
-    delta = report.get("baseline_delta")
-    if base and delta:
-        bm = base["metrics"]
-        lines.append(
-            f"- **Baseline (`{report['baseline_header']['magic']}`):** wall `{base['wall_ms']:.1f} ms`, rust RTF `{base['rust_rtf']}x`, peak `{bm['peak_dbfs']:.2f} dBFS`, RMS `{bm['rms_dbfs']:.2f} dBFS`, ZCR `{bm['zcr_hz']:.1f} Hz`"
+    if ej and ej.get("available") and ej.get("pairs_evaluated", 0) > 0:
+        jepa_txt = (
+            f" | **Mean JEPA dist:** `{ej['mean_jepa_score']:.4f}` (sim `{ej['mean_jepa_similarity']:.4f}`)"
+            if ej.get("mean_jepa_score") is not None
+            else ""
         )
-        lines.append(
-            f"- **Candidate vs Baseline:** ZCR ratio `{delta['zcr_hz_ratio']}x`, peak `{delta['peak_dbfs_delta']:+.2f} dB`, RMS `{delta['rms_dbfs_delta']:+.2f} dB`, wall `{delta['wall_ms_delta']:+.1f} ms`"
+        lines.extend(
+            [
+                "",
+                "### ECHOGRAM + SomaAudioJepa Audit",
+                f"- **Pairs:** {ej['pairs_evaluated']}/{ej['pairs_total']} | **Mean VoidScore:** `{ej['mean_void_score']}` | **Min VoidScore:** `{ej['min_void_score']}`{jepa_txt}",
+                f"- **Statuses:** CLEAN `{ej['clean_count']}`, WARN `{ej['warn_count']}`, FAIL `{ej['fail_count']}` | **VACUUM_VOID:** `{ej['vacuum_void_count']}` | **WHITE_HISS:** `{ej['white_hiss_count']}`",
+            ]
         )
+
+    if e2e is not None:
+        em = e2e["metrics"]
+        lines.extend(
+            [
+                "",
+                f"### Pure-Rust E2E Smoke Test (`singer={report['config']['singer']}`)",
+                f"- **Candidate (`{v['magic']}`):** wall `{e2e['wall_ms']:.1f} ms`, rust RTF `{e2e['rust_rtf']}x`, wall RTF `{e2e['wall_rtf']}x`, peak `{em['peak_dbfs']:.2f} dBFS`, RMS `{em['rms_dbfs']:.2f} dBFS`, ZCR `{em['zcr_hz']:.1f} Hz`",
+            ]
+        )
+        base = report.get("baseline_e2e")
+        delta = report.get("baseline_delta")
+        if base and delta:
+            bm = base["metrics"]
+            lines.append(
+                f"- **Baseline (`{report['baseline_header']['magic']}`):** wall `{base['wall_ms']:.1f} ms`, rust RTF `{base['rust_rtf']}x`, peak `{bm['peak_dbfs']:.2f} dBFS`, RMS `{bm['rms_dbfs']:.2f} dBFS`, ZCR `{bm['zcr_hz']:.1f} Hz`"
+            )
+            lines.append(
+                f"- **Candidate vs Baseline:** ZCR ratio `{delta['zcr_hz_ratio']}x`, peak `{delta['peak_dbfs_delta']:+.2f} dB`, RMS `{delta['rms_dbfs_delta']:+.2f} dB`, wall `{delta['wall_ms_delta']:+.1f} ms`"
+            )
 
     if license_note:
         lines.extend(["", license_note.strip()])
@@ -747,9 +1094,9 @@ def format_human_table(report: dict[str, Any]) -> str:
     b = report["bundle"]
     v = report["vocoder_header"]
     ab = report["ab_pairs"]
-    e2e = report["rust_e2e"]
-    em = e2e["metrics"]
+    e2e = report.get("rust_e2e")
     mh = report.get("metrics_history")
+    ej = report.get("echogram_jepa")
 
     lines = [
         "=== Ursula Colab Forge Report ===",
@@ -788,27 +1135,65 @@ def format_human_table(report: dict[str, Any]) -> str:
     else:
         lines.append("No ab_step_*/*_{ref,voxvoc02}.wav pairs found.")
 
+    lines.extend(["", "--- ECHOGRAM + SomaAudioJepa Audit ---"])
+    if not ej or not ej.get("available"):
+        reason = ej.get("reason") if ej else "not run"
+        lines.append(f"Skipped      : {reason}")
+    elif ej.get("pairs_evaluated", 0) == 0:
+        lines.append(f"Evaluated    : 0 pairs ({ej.get('reason') or 'none'})")
+    else:
+        mean_vs = f"{ej['mean_void_score']:.2f}" if ej.get("mean_void_score") is not None else "n/a"
+        min_vs = f"{ej['min_void_score']:.2f}" if ej.get("min_void_score") is not None else "n/a"
+        mean_jepa = f"{ej['mean_jepa_score']:.4f}" if ej.get("mean_jepa_score") is not None else "n/a"
+        lines.append(
+            f"Summary      : pairs={ej['pairs_evaluated']}/{ej['pairs_total']}  "
+            f"mean_void={mean_vs}  min_void={min_vs}  clean={ej['clean_count']}  "
+            f"vacuum_void={ej['vacuum_void_count']}  white_hiss={ej['white_hiss_count']}  "
+            f"mean_jepa={mean_jepa}"
+        )
+        lines.append(
+            f"{'Stem':<24} {'Void':>6} {'Status':<6} {'TiltD':>7} {'ECP':>6} {'Clk':>4} "
+            f"{'ERes':>6} {'JEPA_D':>7} {'JEPA_S':>7} Issues"
+        )
+        for p in ej.get("pairs", []):
+            vs_s = f"{p['void_score']:6.2f}" if isinstance(p.get("void_score"), (int, float)) else "   n/a"
+            tilt_s = f"{p['e_ih_tilt_diff']:+7.2f}" if isinstance(p.get("e_ih_tilt_diff"), (int, float)) else "    n/a"
+            ecp_s = f"{p['e_cp_score']:6.1f}" if isinstance(p.get("e_cp_score"), (int, float)) else "   n/a"
+            clk_s = f"{p['e_gap_clicks']:4d}" if isinstance(p.get("e_gap_clicks"), int) else " n/a"
+            eres_s = f"{p['e_res_score']:6.1f}" if isinstance(p.get("e_res_score"), (int, float)) else "   n/a"
+            jd_s = f"{p['jepa_distance']:7.4f}" if isinstance(p.get("jepa_distance"), (int, float)) else "    n/a"
+            js_s = f"{p['jepa_similarity']:7.4f}" if isinstance(p.get("jepa_similarity"), (int, float)) else "    n/a"
+            issues_s = ",".join(p.get("issues") or []) or "-"
+            lines.append(
+                f"{p['stem'][:24]:<24} {vs_s} {p.get('status', '?'):<6} {tilt_s} {ecp_s} {clk_s} "
+                f"{eres_s} {jd_s} {js_s} {issues_s}"
+            )
+
     lines.extend(["", f"--- Rust E2E Smoke Test (singer={report['config']['singer']}) ---"])
-    lines.append(f"{'Run':<14} {'Magic':<10} {'Wall ms':>9} {'RustRTF':>8} {'Peak dB':>9} {'RMS dB':>9} {'ZCR Hz':>9}")
-    lines.append(
-        f"{'candidate':<14} {v['magic']:<10} {e2e['wall_ms']:>9.1f} "
-        f"{str(e2e['rust_rtf']) + 'x' if e2e['rust_rtf'] is not None else 'n/a':>8} "
-        f"{em['peak_dbfs']:>9.2f} {em['rms_dbfs']:>9.2f} {em['zcr_hz']:>9.1f}"
-    )
-    base = report.get("baseline_e2e")
-    delta = report.get("baseline_delta")
-    if base and delta:
-        bm = base["metrics"]
-        bh = report["baseline_header"]
+    if e2e is None:
+        lines.append("Skipped      : --skip-rust set")
+    else:
+        em = e2e["metrics"]
+        lines.append(f"{'Run':<14} {'Magic':<10} {'Wall ms':>9} {'RustRTF':>8} {'Peak dB':>9} {'RMS dB':>9} {'ZCR Hz':>9}")
         lines.append(
-            f"{'baseline':<14} {bh['magic']:<10} {base['wall_ms']:>9.1f} "
-            f"{str(base['rust_rtf']) + 'x' if base['rust_rtf'] is not None else 'n/a':>8} "
-            f"{bm['peak_dbfs']:>9.2f} {bm['rms_dbfs']:>9.2f} {bm['zcr_hz']:>9.1f}"
+            f"{'candidate':<14} {v['magic']:<10} {e2e['wall_ms']:>9.1f} "
+            f"{str(e2e['rust_rtf']) + 'x' if e2e['rust_rtf'] is not None else 'n/a':>8} "
+            f"{em['peak_dbfs']:>9.2f} {em['rms_dbfs']:>9.2f} {em['zcr_hz']:>9.1f}"
         )
-        lines.append(
-            f"Delta        : zcr_ratio={delta['zcr_hz_ratio']}x  dPeak={delta['peak_dbfs_delta']:+.2f} dB  "
-            f"dRMS={delta['rms_dbfs_delta']:+.2f} dB  dWall={delta['wall_ms_delta']:+.1f} ms"
-        )
+        base = report.get("baseline_e2e")
+        delta = report.get("baseline_delta")
+        if base and delta:
+            bm = base["metrics"]
+            bh = report["baseline_header"]
+            lines.append(
+                f"{'baseline':<14} {bh['magic']:<10} {base['wall_ms']:>9.1f} "
+                f"{str(base['rust_rtf']) + 'x' if base['rust_rtf'] is not None else 'n/a':>8} "
+                f"{bm['peak_dbfs']:>9.2f} {bm['rms_dbfs']:>9.2f} {bm['zcr_hz']:>9.1f}"
+            )
+            lines.append(
+                f"Delta        : zcr_ratio={delta['zcr_hz_ratio']}x  dPeak={delta['peak_dbfs_delta']:+.2f} dB  "
+                f"dRMS={delta['rms_dbfs_delta']:+.2f} dB  dWall={delta['wall_ms_delta']:+.1f} ms"
+            )
 
     rel = report["release"]
     lines.extend(["", "--- Release ---"])
@@ -823,7 +1208,7 @@ def format_human_table(report: dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Verify Colab vocoder bundle, run pure-Rust E2E smoke test, compute AB stats, and optionally publish GitHub release."
+        description="Verify Colab vocoder bundle, run pure-Rust E2E smoke test, compute AB stats + ECHOGRAM/SomaAudioJepa audit, and optionally publish GitHub release."
     )
     p.add_argument("--bundle", required=True, help="Path to downloaded bundle .zip archive")
     p.add_argument("--expected-sha256", default=None, help="Expected hex SHA-256 of bundle.zip")
@@ -848,6 +1233,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="License/NC/research notice appended verbatim to generated release notes",
     )
     p.add_argument("--no-release", action="store_true", help="Skip GitHub release creation")
+    p.add_argument(
+        "--skip-rust",
+        action="store_true",
+        help="Skip pure-Rust `ursula sing` E2E smoke test",
+    )
+    p.add_argument(
+        "--pms-root",
+        default=DEFAULT_PMS_ROOT,
+        help="Path to local pms-education repo for ECHOGRAM + SomaAudioJepa audit",
+    )
+    p.add_argument(
+        "--no-echogram",
+        action="store_true",
+        help="Disable ECHOGRAM + SomaAudioJepa audit",
+    )
+    p.add_argument(
+        "--echogram-max-pairs",
+        type=int,
+        default=DEFAULT_ECHOGRAM_MAX_PAIRS,
+        help="Max ab_step_* (ref, cand) pairs to audit (prioritizing latest step)",
+    )
+    p.add_argument(
+        "--echogram-timeout",
+        type=int,
+        default=DEFAULT_ECHOGRAM_TIMEOUT_S,
+        help="Timeout in seconds for the ECHOGRAM + SomaAudioJepa batch subprocess",
+    )
+    p.add_argument(
+        "--min-void-score",
+        type=float,
+        default=None,
+        help="Optional quality gate: fail if mean_void_score < threshold",
+    )
     p.add_argument("--json", action="store_true", help="Emit JSON report only on stdout")
     return p
 
@@ -872,34 +1290,67 @@ def run_forge(args: argparse.Namespace) -> dict[str, Any]:
     cand_header = vocoder_headers[0]
     cand_bin = Path(cand_header["path"])
 
+    skip_rust = bool(getattr(args, "skip_rust", False))
     ursula_bin = resolve_repo_path(args.ursula_bin, repo_root)
-    if not ursula_bin.is_file():
-        raise ForgeError(f"ursula binary not found: {ursula_bin}")
     flow_bin = resolve_repo_path(args.flow_bin, repo_root)
-    if not flow_bin.is_file():
-        raise ForgeError(f"flow model binary not found: {flow_bin}")
-
-    cand_wav = out_dir / f"rust_e2e_{args.singer}_{cand_header['magic'].lower()}.wav"
-    cand_e2e = run_ursula_sing(
-        ursula_bin, flow_bin, cand_bin, args.singer, args.lyrics, args.midi, cand_wav
-    )
-
+    cand_wav: Path | None = None
+    cand_e2e: dict[str, Any] | None = None
     baseline_header: dict[str, Any] | None = None
     baseline_e2e: dict[str, Any] | None = None
     baseline_delta: dict[str, Any] | None = None
-    if args.baseline_vocoder:
-        baseline_path = resolve_repo_path(args.baseline_vocoder, repo_root)
-        if baseline_path.is_file() and baseline_path.resolve() != cand_bin.resolve():
-            baseline_header = inspect_vocoder_header(baseline_path)
-            base_wav = out_dir / f"rust_e2e_{args.singer}_baseline_{baseline_header['magic'].lower()}.wav"
-            baseline_e2e = run_ursula_sing(
-                ursula_bin, flow_bin, baseline_path, args.singer, args.lyrics, args.midi, base_wav
-            )
-            baseline_delta = compute_baseline_delta(cand_e2e, baseline_e2e)
+
+    if not skip_rust:
+        if not ursula_bin.is_file():
+            raise ForgeError(f"ursula binary not found: {ursula_bin}")
+        if not flow_bin.is_file():
+            raise ForgeError(f"flow model binary not found: {flow_bin}")
+
+        cand_wav = out_dir / f"rust_e2e_{args.singer}_{cand_header['magic'].lower()}.wav"
+        cand_e2e = run_ursula_sing(
+            ursula_bin, flow_bin, cand_bin, args.singer, args.lyrics, args.midi, cand_wav
+        )
+
+        if args.baseline_vocoder:
+            baseline_path = resolve_repo_path(args.baseline_vocoder, repo_root)
+            if baseline_path.is_file() and baseline_path.resolve() != cand_bin.resolve():
+                baseline_header = inspect_vocoder_header(baseline_path)
+                base_wav = out_dir / f"rust_e2e_{args.singer}_baseline_{baseline_header['magic'].lower()}.wav"
+                baseline_e2e = run_ursula_sing(
+                    ursula_bin, flow_bin, baseline_path, args.singer, args.lyrics, args.midi, base_wav
+                )
+                baseline_delta = compute_baseline_delta(cand_e2e, baseline_e2e)
 
     ab_pairs = summarize_ab_pairs(extracted["ab_wavs"], extract_dir)
     metrics_path = extracted["metrics_history"][0] if extracted["metrics_history"] else None
     metrics_history = summarize_metrics_history(metrics_path)
+
+    pms_root_raw = getattr(args, "pms_root", DEFAULT_PMS_ROOT)
+    pms_root = Path(pms_root_raw).expanduser().resolve() if pms_root_raw else None
+    echogram_jepa = run_echogram_jepa_audit(
+        extracted["ab_wavs"],
+        extract_dir,
+        pms_root=pms_root,
+        enabled=not bool(getattr(args, "no_echogram", False)),
+        max_pairs=int(getattr(args, "echogram_max_pairs", DEFAULT_ECHOGRAM_MAX_PAIRS)),
+        timeout_s=int(getattr(args, "echogram_timeout", DEFAULT_ECHOGRAM_TIMEOUT_S)),
+    )
+
+    min_void_score = getattr(args, "min_void_score", None)
+    if min_void_score is not None:
+        if not echogram_jepa.get("available"):
+            raise ForgeError(
+                f"--min-void-score={min_void_score:.2f} gate failed: "
+                f"ECHOGRAM unavailable ({echogram_jepa.get('reason')})"
+            )
+        mean_vs = echogram_jepa.get("mean_void_score")
+        if mean_vs is None:
+            raise ForgeError(
+                f"--min-void-score={min_void_score:.2f} gate failed: no valid ECHOGRAM void scores computed"
+            )
+        if mean_vs < min_void_score:
+            raise ForgeError(
+                f"--min-void-score gate failed: mean_void_score={mean_vs:.2f} < {min_void_score:.2f}"
+            )
 
     report: dict[str, Any] = {
         "ok": True,
@@ -907,11 +1358,16 @@ def run_forge(args: argparse.Namespace) -> dict[str, Any]:
         "config": {
             "ursula_bin": str(ursula_bin),
             "flow_bin": str(flow_bin),
+            "skip_rust": skip_rust,
             "singer": args.singer,
             "lyrics": args.lyrics,
             "midi": args.midi,
             "repo": args.repo,
             "license_note": args.license_note,
+            "pms_root": str(pms_root) if pms_root is not None else None,
+            "echogram_enabled": not bool(getattr(args, "no_echogram", False)),
+            "echogram_max_pairs": int(getattr(args, "echogram_max_pairs", DEFAULT_ECHOGRAM_MAX_PAIRS)),
+            "min_void_score": min_void_score,
         },
         "bundle": bundle_info,
         "extracted": {
@@ -923,6 +1379,7 @@ def run_forge(args: argparse.Namespace) -> dict[str, Any]:
         "all_vocoder_headers": vocoder_headers,
         "metrics_history": metrics_history,
         "ab_pairs": ab_pairs,
+        "echogram_jepa": echogram_jepa,
         "rust_e2e": cand_e2e,
         "baseline_header": baseline_header,
         "baseline_e2e": baseline_e2e,
@@ -938,7 +1395,9 @@ def run_forge(args: argparse.Namespace) -> dict[str, Any]:
     if args.no_release:
         report["release"] = {"created": False, "reason": "--no-release set"}
     elif args.release_tag:
-        assets: list[Path] = [bundle_path.resolve(), cand_wav]
+        assets: list[Path] = [bundle_path.resolve()]
+        if cand_wav is not None and cand_wav.is_file():
+            assets.append(cand_wav)
         if metrics_path is not None and metrics_path.is_file():
             assets.append(metrics_path)
         release_title = args.release_title or args.release_tag
