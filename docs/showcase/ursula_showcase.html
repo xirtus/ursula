@@ -1,0 +1,1094 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Ursula — Pure-Rust 48 kHz Neural Singing Showcase</title>
+<style>
+  :root {
+    --bg: #05070c;
+    --bg-2: #0a0e18;
+    --glass: rgba(18, 24, 38, 0.58);
+    --glass-strong: rgba(22, 30, 48, 0.78);
+    --glass-border: rgba(255, 255, 255, 0.11);
+    --glass-highlight: rgba(255, 255, 255, 0.22);
+    --text: #f3f6fc;
+    --text-dim: #9aa7bd;
+    --text-muted: #6c7a92;
+    --cyan: #56d8ff;
+    --violet: #a78bfa;
+    --mint: #4ade80;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --radius: 22px;
+    --radius-sm: 14px;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    font-family: var(--sans);
+    color: var(--text);
+    background:
+      radial-gradient(1200px 680px at 12% -8%, rgba(86, 216, 255, 0.16), transparent 60%),
+      radial-gradient(900px 600px at 88% 8%, rgba(167, 139, 250, 0.16), transparent 58%),
+      radial-gradient(800px 560px at 50% 95%, rgba(74, 222, 128, 0.10), transparent 62%),
+      linear-gradient(180deg, #05070c 0%, #070b14 55%, #05070c 100%);
+    -webkit-font-smoothing: antialiased;
+    line-height: 1.5;
+  }
+
+  .shell {
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 28px 22px 84px;
+  }
+
+  /* Sticky Liquid Glass Topbar */
+  .topbar {
+    position: sticky;
+    top: 14px;
+    z-index: 40;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 12px 20px;
+    margin-bottom: 30px;
+    border-radius: 999px;
+    background: rgba(12, 17, 29, 0.72);
+    backdrop-filter: blur(26px) saturate(170%);
+    -webkit-backdrop-filter: blur(26px) saturate(170%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 12px 38px rgba(0, 0, 0, 0.45), inset 0 1px 0 var(--glass-highlight);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    font-size: 15px;
+  }
+  .brand-orb {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: conic-gradient(from 210deg, var(--cyan), var(--violet), var(--mint), var(--cyan));
+    box-shadow: 0 0 18px rgba(86, 216, 255, 0.55);
+  }
+  .nav-links {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .nav-links a {
+    color: var(--text-dim);
+    text-decoration: none;
+    font-size: 13px;
+    font-weight: 500;
+    padding: 6px 13px;
+    border-radius: 999px;
+    transition: all 0.18s ease;
+  }
+  .nav-links a:hover {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  /* Hero Glass Card */
+  .hero {
+    position: relative;
+    overflow: hidden;
+    padding: 44px 40px 38px;
+    border-radius: 30px;
+    background: linear-gradient(145deg, rgba(22, 31, 52, 0.74), rgba(11, 15, 26, 0.68));
+    backdrop-filter: blur(32px) saturate(180%);
+    -webkit-backdrop-filter: blur(32px) saturate(180%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55), inset 0 1px 0 var(--glass-highlight);
+    margin-bottom: 42px;
+  }
+  .hero::after {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    pointer-events: none;
+    border-radius: 30px;
+    background: radial-gradient(600px 220px at 82% 0%, rgba(86, 216, 255, 0.16), transparent 65%);
+  }
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 13px;
+    border-radius: 999px;
+    background: rgba(86, 216, 255, 0.12);
+    border: 1px solid rgba(86, 216, 255, 0.30);
+    color: var(--cyan);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .dot-live {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--mint);
+    box-shadow: 0 0 10px var(--mint);
+  }
+  h1 {
+    margin: 16px 0 12px;
+    font-size: clamp(32px, 4.6vw, 52px);
+    font-weight: 800;
+    letter-spacing: -0.035em;
+    line-height: 1.07;
+    background: linear-gradient(135deg, #ffffff 10%, #cceeff 55%, #c7b8ff 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+  .hero-sub {
+    max-width: 760px;
+    margin: 0 0 26px;
+    font-size: 16.5px;
+    color: var(--text-dim);
+  }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+  }
+  .kpi {
+    padding: 14px 16px;
+    border-radius: 16px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+  .kpi-val {
+    font-family: var(--mono);
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--text);
+    letter-spacing: -0.02em;
+  }
+  .kpi-val.cyan { color: var(--cyan); }
+  .kpi-val.mint { color: var(--mint); }
+  .kpi-val.violet { color: var(--violet); }
+  .kpi-lbl {
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  /* Sections */
+  section {
+    margin-bottom: 54px;
+    scroll-margin-top: 86px;
+  }
+  .sec-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+  .sec-tag {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--cyan);
+    margin-bottom: 4px;
+  }
+  h2 {
+    margin: 0;
+    font-size: clamp(22px, 2.8vw, 30px);
+    font-weight: 750;
+    letter-spacing: -0.025em;
+  }
+  .sec-desc {
+    margin: 6px 0 0;
+    color: var(--text-dim);
+    font-size: 14.5px;
+    max-width: 720px;
+  }
+
+  /* Glass Card */
+  .glass {
+    background: var(--glass);
+    backdrop-filter: blur(26px) saturate(165%);
+    -webkit-backdrop-filter: blur(26px) saturate(165%);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius);
+    padding: 22px;
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.40), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+  }
+  .glass:hover {
+    border-color: rgba(255, 255, 255, 0.20);
+  }
+  .glass.playing {
+    border-color: rgba(86, 216, 255, 0.55);
+    box-shadow: 0 18px 54px rgba(86, 216, 255, 0.16), inset 0 1px 0 rgba(86, 216, 255, 0.30);
+  }
+
+  /* A/B Sync Switcher Bar */
+  .ab-deck {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 16px 20px;
+    margin-bottom: 18px;
+    border-radius: 18px;
+    background: linear-gradient(135deg, rgba(86, 216, 255, 0.10), rgba(167, 139, 250, 0.10));
+    border: 1px solid rgba(86, 216, 255, 0.26);
+    backdrop-filter: blur(24px);
+  }
+  .ab-buttons {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .ab-btn {
+    appearance: none;
+    cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(12, 17, 30, 0.72);
+    color: var(--text-dim);
+    font-family: var(--sans);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 9px 15px;
+    border-radius: 12px;
+    transition: all 0.16s ease;
+  }
+  .ab-btn:hover {
+    color: var(--text);
+    border-color: rgba(86, 216, 255, 0.45);
+  }
+  .ab-btn.active {
+    background: linear-gradient(135deg, rgba(86, 216, 255, 0.28), rgba(167, 139, 250, 0.28));
+    color: #fff;
+    border-color: var(--cyan);
+    box-shadow: 0 0 22px rgba(86, 216, 255, 0.25);
+  }
+  .ab-stop {
+    background: rgba(251, 113, 133, 0.12);
+    border-color: rgba(251, 113, 133, 0.32);
+    color: #fda4af;
+  }
+  .ab-meta {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+
+  /* Grids */
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 18px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+  }
+  .clone-grid {
+    display: grid;
+    grid-template-columns: 1fr 0.92fr 1fr;
+    gap: 18px;
+    align-items: stretch;
+  }
+  @media (max-width: 980px) {
+    .grid-3, .clone-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 780px) {
+    .grid-2 { grid-template-columns: 1fr; }
+    .hero { padding: 28px 22px; }
+  }
+
+  /* Clip Card Internals */
+  .card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .card-title {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+  }
+  .card-sub {
+    margin: 3px 0 0;
+    font-size: 12.5px;
+    color: var(--text-dim);
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 9px;
+    border-radius: 999px;
+    white-space: nowrap;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-dim);
+  }
+  .pill.clean {
+    background: rgba(74, 222, 128, 0.14);
+    border-color: rgba(74, 222, 128, 0.35);
+    color: var(--mint);
+  }
+  .pill.champ {
+    background: rgba(86, 216, 255, 0.14);
+    border-color: rgba(86, 216, 255, 0.36);
+    color: var(--cyan);
+  }
+  .pill.violet {
+    background: rgba(167, 139, 250, 0.15);
+    border-color: rgba(167, 139, 250, 0.38);
+    color: #c4b5fd;
+  }
+  .pill.amber {
+    background: rgba(251, 191, 36, 0.14);
+    border-color: rgba(251, 191, 36, 0.34);
+    color: var(--amber);
+  }
+
+  .lyrics {
+    font-style: italic;
+    font-size: 13px;
+    color: #cfe0f5;
+    margin: 8px 0 12px;
+    padding: 7px 11px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.035);
+    border-left: 2px solid rgba(86, 216, 255, 0.45);
+  }
+
+  /* Real Waveform Visualizer */
+  .wave-wrap {
+    position: relative;
+    height: 54px;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 6px 8px;
+    margin: 10px 0 12px;
+    border-radius: 12px;
+    background: rgba(4, 7, 14, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    cursor: pointer;
+    user-select: none;
+  }
+  .wave-bar {
+    flex: 1;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.32);
+    transition: background 0.08s linear;
+    min-height: 4px;
+  }
+  .wave-bar.played {
+    background: linear-gradient(180deg, var(--cyan), var(--violet));
+    box-shadow: 0 0 8px rgba(86, 216, 255, 0.4);
+  }
+  .wave-bar.played.mint {
+    background: linear-gradient(180deg, var(--mint), var(--cyan));
+  }
+
+  audio {
+    width: 100%;
+    height: 38px;
+    border-radius: 10px;
+    outline: none;
+    filter: invert(0.92) hue-rotate(180deg) saturate(1.25);
+    opacity: 0.92;
+  }
+
+  .metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 12px;
+  }
+  .m-chip {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--text-dim);
+  }
+  .m-chip strong {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  /* Shell Fingerprint Center Card */
+  .shell-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    background: linear-gradient(160deg, rgba(167, 139, 250, 0.14), rgba(14, 20, 35, 0.78));
+    border-color: rgba(167, 139, 250, 0.32);
+  }
+  .blend-row {
+    margin: 7px 0;
+  }
+  .blend-lbl {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-dim);
+    margin-bottom: 3px;
+  }
+  .blend-track {
+    height: 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+  .blend-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--cyan), var(--violet));
+  }
+  .hash-box {
+    margin-top: 12px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.38);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    word-break: break-all;
+  }
+
+  /* Prompt Rule Box */
+  .prompt-box {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: rgba(167, 139, 250, 0.09);
+    border: 1px solid rgba(167, 139, 250, 0.25);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: #ddd6fe;
+  }
+
+  /* VST Mockup Gallery */
+  .vst-card {
+    padding: 14px;
+    cursor: pointer;
+    overflow: hidden;
+  }
+  .vst-card:hover {
+    transform: translateY(-3px);
+  }
+  .vst-img-wrap {
+    position: relative;
+    border-radius: 14px;
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    aspect-ratio: 16 / 10;
+    background: #0a0f1c;
+  }
+  .vst-img-wrap img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: transform 0.35s ease;
+  }
+  .vst-card:hover .vst-img-wrap img {
+    transform: scale(1.03);
+  }
+  .vst-cap {
+    padding: 12px 4px 4px;
+  }
+  .vst-cap h3 {
+    margin: 0 0 4px;
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .vst-cap p {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--text-dim);
+  }
+
+  /* Lightbox Modal */
+  .lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 28px;
+    background: rgba(3, 5, 10, 0.86);
+    backdrop-filter: blur(22px);
+  }
+  .lightbox.open { display: flex; }
+  .lightbox-inner {
+    max-width: 1080px;
+    width: 100%;
+    border-radius: 22px;
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(14, 19, 32, 0.92);
+    box-shadow: 0 30px 90px rgba(0, 0, 0, 0.75);
+  }
+  .lightbox-inner img {
+    width: 100%;
+    max-height: 76vh;
+    object-fit: contain;
+    display: block;
+    background: #05070c;
+  }
+  .lightbox-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 14px 20px;
+    border-top: 1px solid rgba(255, 255, 255, 0.10);
+  }
+  .lightbox-close {
+    cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text);
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  footer {
+    margin-top: 40px;
+    padding-top: 22px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    font-family: var(--mono);
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-orb"></div>
+      <span>URSULA · Interactive 48 kHz Showcase</span>
+    </div>
+    <nav class="nav-links">
+      <a href="#ab-showdown">A/B Vocoder Showdown</a>
+      <a href="#voice-cloning">12.4 ms Voice Cloning</a>
+      <a href="#presets">Presets &amp; Prompt-to-Sliders</a>
+      <a href="#vst-vision">VST3 Liquid Glass</a>
+    </nav>
+  </header>
+
+  <section class="hero">
+    <div class="eyebrow"><span class="dot-live"></span> 100% Real CPU-Rendered 48 kHz Audio · Zero External Crates</div>
+    <h1>Studio-Grade Neural Singing.<br/>1.4 MB Pure Rust. Real-Time on CPU.</h1>
+    <p class="hero-sub">
+      Every waveform below was synthesized live on CPU by the standalone <code>ursula</code> release binary
+      (<code>VOXFLOW2</code> + <code>VOXVOC02</code>) with zero Python runtime, zero external Rust crates, and zero cloud calls.
+      Audition the three vocoder generations side-by-side, inspect 12.4 ms <code>URSHELL1</code> voice cloning, and explore curated presets &amp; deterministic prompt-to-sliders.
+    </p>
+    <div class="kpi-row">
+      <div class="kpi">
+        <div class="kpi-val cyan">0.192x–0.412x</div>
+        <div class="kpi-lbl">Measured CPU RTF (2.4x–5.2x RT)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val mint">12.44 ms</div>
+        <div class="kpi-lbl">URSHELL1 Clone (477x faster than RT)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val violet">94.77 / 100</div>
+        <div class="kpi-lbl">VOXVOC02-P3 WavLM (JEPA CE 1.6520)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val mint">8/8 CLEAN</div>
+        <div class="kpi-lbl">VOXVOC02-OMNI-ECHO (92.69/100)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val">1.4 MB · 0 Crates</div>
+        <div class="kpi-lbl">Standalone Pure-Rust 48 kHz Binary</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 1: A/B VOCODER SHOWDOWN -->
+  <section id="ab-showdown">
+    <div class="sec-head">
+      <div>
+        <div class="sec-tag">01 · Side-by-Side Vocoder Evolution</div>
+        <h2>A/B/C Vocoder Showdown</h2>
+        <p class="sec-desc">
+          Identical singer (<code>natalie_2</code>), identical seed (<code>42</code>), identical lyrics &amp; MIDI melody (<code>64,67,71,69,67,64</code> @ 92 BPM) —
+          only the 48 kHz vocoder changes. Use the synced A/B/C deck below to switch mid-phrase without losing your playback position.
+        </p>
+      </div>
+    </div>
+
+    <div class="ab-deck">
+      <div class="ab-buttons">
+        <button class="ab-btn" data-ab-target="audio-ab-1">A · VOXVOC01 Legacy</button>
+        <button class="ab-btn" data-ab-target="audio-ab-2">B · VOXVOC02-P3 WavLM</button>
+        <button class="ab-btn" data-ab-target="audio-ab-3">C · VOXVOC02-OMNI-ECHO</button>
+        <button class="ab-btn ab-stop" id="ab-stop-btn">■ Stop</button>
+      </div>
+      <div class="ab-meta" id="ab-status">Synced A/B/C Deck Ready · Click A, B, or C to audition live</div>
+    </div>
+
+    <div class="grid-3">
+      <article class="glass" data-card="audio-ab-1">
+        <div class="card-top">
+          <div>
+            <h3 class="card-title">A · VOXVOC01 Legacy</h3>
+            <p class="card-sub"><code>ursula_vocos_48k.bin</code> · Baseline</p>
+          </div>
+          <span class="pill">Legacy</span>
+        </div>
+        <div class="lyrics">“shine bright in the night sky” · 3.56s · Mono 48 kHz</div>
+        <div class="wave-wrap" data-wave="ab_01_voxvoc01_legacy.wav" data-audio="audio-ab-1"></div>
+        <audio id="audio-ab-1" controls preload="metadata" src="./audio/ab_01_voxvoc01_legacy.wav"></audio>
+        <div class="metrics">
+          <span class="m-chip">RTF <strong>0.441x</strong></span>
+          <span class="m-chip">HNR <strong>29.30 dB</strong></span>
+          <span class="m-chip">E_ih <strong>-3.52 dB/oct</strong></span>
+          <span class="m-chip">Flat <strong>0.2094</strong></span>
+          <span class="m-chip">Peak <strong>-8.82 dBFS</strong></span>
+        </div>
+      </article>
+
+      <article class="glass" data-card="audio-ab-2">
+        <div class="card-top">
+          <div>
+            <h3 class="card-title">B · VOXVOC02-P3 WavLM</h3>
+            <p class="card-sub"><code>ursula_vocos_p3_wavlm_48k.bin</code> · Vocal Champion</p>
+          </div>
+          <span class="pill champ">94.77/100</span>
+        </div>
+        <div class="lyrics">“shine bright in the night sky” · 3.56s · Mono 48 kHz</div>
+        <div class="wave-wrap" data-wave="ab_02_voxvoc02_p3_wavlm.wav" data-audio="audio-ab-2"></div>
+        <audio id="audio-ab-2" controls preload="metadata" src="./audio/ab_02_voxvoc02_p3_wavlm.wav"></audio>
+        <div class="metrics">
+          <span class="m-chip">RTF <strong>0.405x</strong></span>
+          <span class="m-chip">JEPA CE <strong>1.6520</strong></span>
+          <span class="m-chip">HNR <strong>29.76 dB</strong></span>
+          <span class="m-chip">E_ih <strong>-3.55 dB/oct</strong></span>
+          <span class="m-chip">Flat <strong>0.2663</strong></span>
+        </div>
+      </article>
+
+      <article class="glass" data-card="audio-ab-3">
+        <div class="card-top">
+          <div>
+            <h3 class="card-title">C · VOXVOC02-OMNI-ECHO</h3>
+            <p class="card-sub"><code>ursula_vocos_v2_48k.bin</code> · Unified 4-Domain + E_ih</p>
+          </div>
+          <span class="pill clean">8/8 CLEAN · 92.69</span>
+        </div>
+        <div class="lyrics">“shine bright in the night sky” · 3.56s · Mono 48 kHz</div>
+        <div class="wave-wrap" data-wave="ab_03_voxvoc02_omni_echo.wav" data-audio="audio-ab-3" data-accent="mint"></div>
+        <audio id="audio-ab-3" controls preload="metadata" src="./audio/ab_03_voxvoc02_omni_echo.wav"></audio>
+        <div class="metrics">
+          <span class="m-chip">RTF <strong>0.412x</strong></span>
+          <span class="m-chip">HNR <strong>30.64 dB</strong></span>
+          <span class="m-chip">E_ih <strong>-3.72 dB/oct</strong></span>
+          <span class="m-chip">Flat <strong>0.2800</strong></span>
+          <span class="m-chip">Peak <strong>-8.46 dBFS</strong></span>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- SECTION 2: INSTANT VOICE CLONING -->
+  <section id="voice-cloning">
+    <div class="sec-head">
+      <div>
+        <div class="sec-tag">02 · Zero-Training Instant Voice Shell</div>
+        <h2>12.44 ms <code>URSHELL1</code> Voice Cloning</h2>
+        <p class="sec-desc">
+          Pure-Rust acoustic fingerprinting extracts pitch bounds, 7-band spectral balance, HNR, and ECHOGRAM <code>E_ih</code> tilt from a 5.93s dry studio vocal
+          in <strong>12.44 ms</strong> (477x faster than real-time), emitting a SHA-256-verified 1.5 KB <code>.shell</code> ready for immediate <code>ursula sing</code>.
+        </p>
+      </div>
+    </div>
+
+    <div class="clone-grid">
+      <article class="glass" data-card="audio-clone-1">
+        <div class="card-top">
+          <div>
+            <h3 class="card-title">1 · Dry Studio Reference</h3>
+            <p class="card-sub"><code>clone_01_ref.wav</code> · 5.93s @ 48 kHz</p>
+          </div>
+          <span class="pill">Input WAV</span>
+        </div>
+        <div class="lyrics">Source vocal fed into <code>ursula clone-shell</code></div>
+        <div class="wave-wrap" data-wave="clone_01_ref.wav" data-audio="audio-clone-1"></div>
+        <audio id="audio-clone-1" controls preload="metadata" src="./audio/clone_01_ref.wav"></audio>
+        <div class="metrics">
+          <span class="m-chip">F0 Med <strong>395.9 Hz</strong></span>
+          <span class="m-chip">HNR <strong>29.27 dB</strong></span>
+          <span class="m-chip">E_ih <strong>-4.47 dB/oct</strong></span>
+          <span class="m-chip">Flat <strong>0.2804</strong></span>
+        </div>
+      </article>
+
+      <article class="glass shell-card">
+        <div>
+          <div class="card-top">
+            <div>
+              <h3 class="card-title">URSHELL1 Fingerprint</h3>
+              <p class="card-sub"><code>cloned_voice.shell</code> · 1.5 KB</p>
+            </div>
+            <span class="pill violet">12.44 ms</span>
+          </div>
+          <div class="blend-row">
+            <div class="blend-lbl"><span>nus48e_ZHIY</span><span>27.6%</span></div>
+            <div class="blend-track"><div class="blend-fill" style="width:27.6%"></div></div>
+          </div>
+          <div class="blend-row">
+            <div class="blend-lbl"><span>mo_xu</span><span>24.9%</span></div>
+            <div class="blend-track"><div class="blend-fill" style="width:24.9%"></div></div>
+          </div>
+          <div class="blend-row">
+            <div class="blend-lbl"><span>solaria</span><span>24.6%</span></div>
+            <div class="blend-track"><div class="blend-fill" style="width:24.6%"></div></div>
+          </div>
+          <div class="blend-row">
+            <div class="blend-lbl"><span>nus48e_SAMF</span><span>22.9%</span></div>
+            <div class="blend-track"><div class="blend-fill" style="width:22.9%"></div></div>
+          </div>
+        </div>
+        <div class="hash-box">
+          AUTO-SLIDERS: air=0.48 · breath=0.36 · bright=0.42 · tension=0.46 · mode=power<br/>
+          SHA-256: 00f078ab6459f54d3d15c715240005cc19dfcd69d532cee74a5f30d4bd499a9f
+        </div>
+      </article>
+
+      <article class="glass" data-card="audio-clone-2">
+        <div class="card-top">
+          <div>
+            <h3 class="card-title">2 · Cloned Ursula Synthesis</h3>
+            <p class="card-sub"><code>--shell cloned_voice.shell</code> + OMNI-ECHO</p>
+          </div>
+          <span class="pill clean">0.200x RTF</span>
+        </div>
+        <div class="lyrics">“echoes of gold across the tide” · 3.73s · Mono 48 kHz</div>
+        <div class="wave-wrap" data-wave="clone_02_ursula_sing.wav" data-audio="audio-clone-2" data-accent="mint"></div>
+        <audio id="audio-clone-2" controls preload="metadata" src="./audio/clone_02_ursula_sing.wav"></audio>
+        <div class="metrics">
+          <span class="m-chip">RTF <strong>0.200x</strong></span>
+          <span class="m-chip">HNR <strong>18.51 dB</strong></span>
+          <span class="m-chip">E_ih <strong>-5.66 dB/oct</strong></span>
+          <span class="m-chip">Status <strong>CLEAN</strong></span>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- SECTION 3: CURATED PRESETS & PROMPT-TO-SLIDERS -->
+  <section id="presets">
+    <div class="sec-head">
+      <div>
+        <div class="sec-tag">03 · 18-Preset Vault &amp; Deterministic Prompt Compiler</div>
+        <h2>Curated Voice Presets &amp; Prompt-to-Sliders</h2>
+        <p class="sec-desc">
+          Four contrasting vocal characters rendered through <code>VOXVOC02-OMNI-ECHO</code> — from double-tracked stereo pop &amp; warm soul
+          to airy Swedish Nordic folk and natural-language prompt compilation.
+        </p>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <article class="glass" data-card="audio-p1">
+        <div class="card-top">
+          <div>
+            <h3 class="card-title">Silk Pop Lead · Soprano</h3>
+            <p class="card-sub"><code>--preset 01_pop_lead_silk</code> · Natalie 2 · Stereo 48 kHz</p>
+          </div>
+          <span class="pill clean">0.192x RTF</span>
+        </div>
+        <div class="lyrics">“dancing on waves of neon light” · MIDI 64,67,69,71,69,67 · 100 BPM</div>
+        <div class="wave-wrap" data-wave="preset_01_pop_soprano.wav" data-audio="audio-p1"></div>
+        <audio id="audio-p1" controls preload="metadata" src="./audio/preset_01_pop_soprano.wav"></audio>
+        <div class="metrics">
+          <span class="m-chip">2ch Stereo</span>
+          <span class="m-chip">Dur <strong>3.42s</strong></span>
+          <span class="m-chip">HNR <strong>24.79 dB</strong></span>
+          <span class="m-chip">E_ih <strong>-4.54 dB/oct</strong></span>
+          <span class="m-chip">Peak <strong>-10.95 dBFS</strong></span>
+        </div>
+      </article>
+
+      <article class="glass" data-card="audio-p2">
+        <div class="card-top">
+          <div>
+            <h3 class="card-title">Warm Soul · Tenor Belt</h3>
+            <p class="card-sub"><code>--preset 14_warm_soul</code> · Hayden 2 · Stereo 48 kHz</p>
+          </div>
+          <span class="pill amber">0.274x RTF</span>
+        </div>
+        <div class="lyrics">“hold my heart till morning comes” · MIDI 55,57,60,62,60,57 · 86 BPM</div>
+        <div class="wave-wrap" data-wave="preset_02_soul_belt.wav" data-audio="audio-p2"></div>
+        <audio id="audio-p2" controls preload="metadata" src="./audio/preset_02_soul_belt.wav"></audio>
+        <div class="metrics">
+          <span class="m-chip">2ch Stereo</span>
+          <span class="m-chip">Dur <strong>3.92s</strong></span>
+          <span class="m-chip">HNR <strong>26.58 dB</strong></span>
+          <span class="m-chip">E_ih <strong>-1.95 dB/oct</strong></span>
+          <span class="m-chip">F0 <strong>260.4 Hz</strong></span>
+        </div>
+      </article>
+
+      <article class="glass" data-card="audio-p3">
+        <div class="card-top">
+          <div>
+            <h3 class="card-title">Swedish Nordic Folk</h3>
+            <p class="card-sub"><code>--preset 13_swedish_nordic_folk</code> · Suno Snalla · Stereo 48 kHz</p>
+          </div>
+          <span class="pill champ">0.264x RTF</span>
+        </div>
+        <div class="lyrics">“cold wind sings over frozen pines” · MIDI 64,67,69,71,69,64 · 84 BPM</div>
+        <div class="wave-wrap" data-wave="preset_03_nordic_folk.wav" data-audio="audio-p3"></div>
+        <audio id="audio-p3" controls preload="metadata" src="./audio/preset_03_nordic_folk.wav"></audio>
+        <div class="metrics">
+          <span class="m-chip">2ch Stereo</span>
+          <span class="m-chip">Dur <strong>4.04s</strong></span>
+          <span class="m-chip">HNR <strong>9.85 dB</strong></span>
+          <span class="m-chip">E_ih <strong>-1.31 dB/oct</strong></span>
+          <span class="m-chip">F0 <strong>441.9 Hz</strong></span>
+        </div>
+      </article>
+
+      <article class="glass" data-card="audio-p4">
+        <div class="card-top">
+          <div>
+            <h3 class="card-title">Prompt-to-Sliders · Indie Vocal</h3>
+            <p class="card-sub"><code>--prompt "warm breathy female indie vocal with soft air"</code></p>
+          </div>
+          <span class="pill violet">0.344x RTF</span>
+        </div>
+        <div class="lyrics">“soft rain falls on quiet streets” · MIDI 62,64,67,66,64,62 · 88 BPM</div>
+        <div class="wave-wrap" data-wave="preset_04_prompt_indie.wav" data-audio="audio-p4" data-accent="mint"></div>
+        <audio id="audio-p4" controls preload="metadata" src="./audio/preset_04_prompt_indie.wav"></audio>
+        <div class="prompt-box">
+          MATCHED RULES: [warm, breathy, soft] → breath=0.65 · air=0.45 · brightness=-0.28 · chest=0.25 · tension=-0.40 · mode=soft
+        </div>
+        <div class="metrics">
+          <span class="m-chip">HNR <strong>31.54 dB</strong></span>
+          <span class="m-chip">E_ih <strong>-3.01 dB/oct</strong></span>
+          <span class="m-chip">Status <strong>CLEAN</strong></span>
+          <span class="m-chip">Peak <strong>-16.47 dBFS</strong></span>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- SECTION 4: VST3 LIQUID GLASS CONCEPT ART -->
+  <section id="vst-vision">
+    <div class="sec-head">
+      <div>
+        <div class="sec-tag">04 · DAW Plugin Surface</div>
+        <h2>Ursula VST3 / AU — Dark Liquid Glass Vision</h2>
+        <p class="sec-desc">
+          Click any render to inspect full-resolution concept art for the native Ursula plugin: piano-roll expression curves,
+          the 18-preset voice designer with live prompt-to-sliders, and MPE stage performance with instant <code>URSHELL1</code> drop-in cloning.
+        </p>
+      </div>
+    </div>
+
+    <div class="grid-3">
+      <article class="glass vst-card" data-lightbox="../mockups/vst_v2/01_ursula_vst_main_liquid_glass.jpg" data-title="01 · Main Liquid Glass Piano Roll &amp; Expression Surface">
+        <div class="vst-img-wrap">
+          <img src="../mockups/vst_v2/01_ursula_vst_main_liquid_glass.jpg" alt="Ursula VST Main Liquid Glass UI" loading="lazy" />
+        </div>
+        <div class="vst-cap">
+          <h3>Main Liquid Glass Surface</h3>
+          <p>Piano roll, phoneme alignment, vibrato/pitch curves, and real-time 48 kHz waveform feedback.</p>
+        </div>
+      </article>
+
+      <article class="glass vst-card" data-lightbox="../mockups/vst_v2/02_ursula_vst_voice_designer_presets.jpg" data-title="02 · Voice Designer, 18-Preset Vault &amp; Prompt-to-Sliders">
+        <div class="vst-img-wrap">
+          <img src="../mockups/vst_v2/02_ursula_vst_voice_designer_presets.jpg" alt="Ursula VST Voice Designer and Presets" loading="lazy" />
+        </div>
+        <div class="vst-cap">
+          <h3>Voice Designer &amp; Preset Vault</h3>
+          <p>18 curated vocal characters, multi-singer blending, and deterministic natural-language prompt compilation.</p>
+        </div>
+      </article>
+
+      <article class="glass vst-card" data-lightbox="../mockups/vst_v2/03_ursula_vst_live_mpe_stage.jpg" data-title="03 · Live MPE Stage &amp; Sub-15 ms URSHELL1 Cloning">
+        <div class="vst-img-wrap">
+          <img src="../mockups/vst_v2/03_ursula_vst_live_mpe_stage.jpg" alt="Ursula VST Live MPE Stage" loading="lazy" />
+        </div>
+        <div class="vst-cap">
+          <h3>Live MPE Stage &amp; Cloning</h3>
+          <p>Low-latency MPE performance controls paired with drag-and-drop 12 ms URSHELL1 vocal cloning.</p>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <footer>
+    <span>Ursula Pure-Rust Engine · 48 kHz PCM16 · Zero External Crates · 1.4 MB Release Binary</span>
+    <span>9 Verified WAVs · 1 Verified URSHELL1 · 3 VST3 Renders</span>
+  </footer>
+</div>
+
+<!-- Lightbox Modal -->
+<div class="lightbox" id="lightbox">
+  <div class="lightbox-inner">
+    <img id="lightbox-img" src="" alt="Ursula VST Concept Render" />
+    <div class="lightbox-bar">
+      <span id="lightbox-title" style="font-weight:600;font-size:14px;"></span>
+      <button class="lightbox-close" id="lightbox-close">Close (Esc)</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const WAVE_PEAKS = {"ab_01_voxvoc01_legacy.wav": [0.217, 0.21, 0.585, 0.467, 0.357, 0.326, 0.341, 0.257, 0.201, 0.357, 0.661, 0.588, 0.951, 1.0, 0.783, 0.642, 0.447, 0.308, 0.04, 0.482, 0.318, 0.136, 0.126, 0.231, 0.259, 0.275, 0.163, 0.12, 0.202, 0.076, 0.49, 0.443, 0.251, 0.305, 0.429, 0.418, 0.261, 0.298, 0.477, 0.497, 0.819, 0.885, 0.586, 0.457, 0.592, 0.313, 0.413, 0.573, 0.514, 0.367, 0.196, 0.38, 0.343, 0.251, 0.315, 0.302, 0.243, 0.174, 0.064, 0.013], "ab_02_voxvoc02_p3_wavlm.wav": [0.174, 0.16, 0.498, 0.396, 0.276, 0.388, 0.34, 0.329, 0.236, 0.362, 0.714, 0.59, 0.938, 1.0, 0.79, 0.679, 0.476, 0.254, 0.044, 0.481, 0.199, 0.175, 0.176, 0.315, 0.335, 0.35, 0.165, 0.175, 0.178, 0.082, 0.544, 0.494, 0.273, 0.308, 0.439, 0.464, 0.28, 0.314, 0.533, 0.433, 0.781, 0.872, 0.6, 0.38, 0.479, 0.264, 0.362, 0.456, 0.471, 0.275, 0.19, 0.51, 0.525, 0.346, 0.346, 0.322, 0.254, 0.178, 0.073, 0.016], "ab_03_voxvoc02_omni_echo.wav": [0.161, 0.129, 0.443, 0.369, 0.309, 0.355, 0.351, 0.316, 0.218, 0.33, 0.684, 0.608, 0.917, 1.0, 0.761, 0.635, 0.475, 0.298, 0.037, 0.423, 0.186, 0.171, 0.149, 0.257, 0.28, 0.3, 0.143, 0.15, 0.154, 0.079, 0.519, 0.461, 0.259, 0.304, 0.454, 0.399, 0.227, 0.269, 0.462, 0.391, 0.761, 0.816, 0.558, 0.394, 0.463, 0.27, 0.35, 0.424, 0.455, 0.238, 0.228, 0.459, 0.493, 0.369, 0.331, 0.331, 0.229, 0.164, 0.075, 0.014], "clone_01_ref.wav": [0.051, 0.704, 0.753, 0.83, 0.812, 0.822, 0.74, 0.91, 0.906, 0.749, 0.687, 0.72, 0.575, 0.865, 0.746, 0.721, 0.904, 1.0, 0.931, 0.877, 0.883, 0.873, 0.75, 0.826, 0.782, 0.761, 0.677, 0.543, 0.587, 0.5, 0.25, 0.563, 0.719, 0.697, 0.68, 0.679, 0.647, 0.577, 0.789, 0.746, 0.659, 0.539, 0.643, 0.649, 0.695, 0.7, 0.63, 0.145, 0.666, 0.792, 0.798, 0.56, 0.344, 0.608, 0.728, 0.713, 0.72, 0.683, 0.49, 0.083], "clone_02_ursula_sing.wav": [0.04, 0.034, 0.543, 0.924, 0.91, 0.471, 0.086, 0.206, 0.773, 0.732, 0.59, 0.453, 0.402, 0.656, 0.654, 0.29, 0.051, 0.707, 1.0, 0.972, 0.693, 0.358, 0.526, 0.616, 0.57, 0.563, 0.552, 0.476, 0.138, 0.081, 0.217, 0.473, 0.845, 0.833, 0.648, 0.385, 0.344, 0.207, 0.251, 0.046, 0.601, 0.573, 0.53, 0.466, 0.427, 0.377, 0.191, 0.011, 0.011, 0.359, 0.572, 0.539, 0.584, 0.614, 0.589, 0.531, 0.41, 0.22, 0.039, 0.006], "preset_01_pop_soprano.wav": [0.015, 0.009, 0.167, 0.485, 0.512, 0.387, 0.612, 0.618, 0.542, 0.509, 0.477, 0.346, 0.694, 0.733, 0.58, 0.701, 0.799, 0.839, 0.682, 0.383, 0.493, 0.51, 0.484, 0.456, 0.455, 0.471, 0.491, 0.466, 0.122, 0.235, 0.299, 0.29, 0.286, 0.299, 0.301, 0.306, 0.287, 0.265, 0.25, 0.199, 0.5, 0.506, 0.467, 0.472, 0.49, 0.454, 0.358, 0.327, 0.368, 0.528, 0.811, 1.0, 0.979, 0.882, 0.685, 0.31, 0.022, 0.154, 0.036, 0.006], "preset_02_soul_belt.wav": [0.08, 0.068, 0.064, 0.597, 0.599, 0.534, 0.523, 0.533, 0.613, 0.641, 0.618, 0.545, 0.532, 0.611, 0.604, 0.536, 0.362, 0.517, 0.506, 0.467, 0.714, 0.665, 0.779, 0.833, 0.824, 0.883, 0.9, 0.89, 0.829, 0.785, 0.74, 0.557, 0.636, 0.593, 0.646, 0.642, 0.643, 0.62, 0.572, 0.359, 0.312, 0.77, 0.968, 0.97, 1.0, 0.981, 0.895, 0.819, 0.595, 0.509, 0.389, 0.491, 0.49, 0.525, 0.537, 0.529, 0.44, 0.253, 0.241, 0.019], "preset_03_nordic_folk.wav": [0.194, 0.133, 0.382, 0.482, 0.581, 0.506, 0.396, 0.517, 0.566, 0.545, 0.48, 0.676, 0.581, 0.601, 0.677, 0.639, 0.511, 0.407, 0.643, 1.0, 0.931, 0.594, 0.441, 0.481, 0.289, 0.373, 0.474, 0.752, 0.654, 0.583, 0.374, 0.515, 0.413, 0.395, 0.43, 0.426, 0.388, 0.411, 0.424, 0.252, 0.204, 0.386, 0.439, 0.434, 0.482, 0.448, 0.397, 0.438, 0.52, 0.517, 0.523, 0.457, 0.481, 0.43, 0.463, 0.275, 0.23, 0.268, 0.259, 0.052], "preset_04_prompt_indie.wav": [0.371, 0.356, 0.458, 0.277, 0.472, 0.281, 0.205, 0.673, 0.746, 0.965, 0.591, 0.215, 0.227, 0.688, 0.688, 0.621, 0.865, 0.761, 0.995, 0.794, 0.429, 0.527, 0.257, 0.553, 0.638, 0.612, 0.578, 0.321, 0.364, 0.339, 0.25, 0.76, 0.647, 0.585, 0.623, 0.29, 0.346, 0.271, 0.33, 0.165, 0.409, 0.473, 0.345, 0.275, 0.216, 0.248, 0.135, 0.11, 0.431, 0.629, 0.379, 0.411, 0.381, 0.596, 0.451, 0.218, 1.0, 0.872, 0.249, 0.027]};
+
+// Build real 60-bar waveforms from measured WAV amplitude envelopes
+document.querySelectorAll('.wave-wrap').forEach(wrap => {
+  const fname = wrap.dataset.wave;
+  const audioId = wrap.dataset.audio;
+  const accent = wrap.dataset.accent || '';
+  const peaks = WAVE_PEAKS[fname] || [];
+  peaks.forEach(p => {
+    const bar = document.createElement('div');
+    bar.className = 'wave-bar' + (accent ? ' ' + accent : '');
+    bar.style.height = Math.max(10, Math.round(p * 100)) + '%';
+    wrap.appendChild(bar);
+  });
+  wrap.addEventListener('click', (e) => {
+    const audio = document.getElementById(audioId);
+    if (!audio || !audio.duration) return;
+    const rect = wrap.getBoundingClientRect();
+    const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    audio.currentTime = frac * audio.duration;
+    if (audio.paused) audio.play();
+  });
+});
+
+const allAudios = Array.from(document.querySelectorAll('audio'));
+const abIds = ['audio-ab-1', 'audio-ab-2', 'audio-ab-3'];
+const abBtns = Array.from(document.querySelectorAll('.ab-btn[data-ab-target]'));
+const abStatus = document.getElementById('ab-status');
+
+function pauseOthers(activeId) {
+  allAudios.forEach(a => {
+    if (a.id !== activeId && !a.paused) a.pause();
+  });
+}
+
+function updateWaveProgress(audio) {
+  const wrap = document.querySelector('.wave-wrap[data-audio="' + audio.id + '"]');
+  if (!wrap) return;
+  const bars = wrap.children;
+  const frac = audio.duration ? (audio.currentTime / audio.duration) : 0;
+  const playedCount = Math.floor(frac * bars.length);
+  for (let i = 0; i < bars.length; i++) {
+    bars[i].classList.toggle('played', i < playedCount);
+  }
+}
+
+allAudios.forEach(audio => {
+  const card = document.querySelector('[data-card="' + audio.id + '"]');
+  audio.addEventListener('play', () => {
+    pauseOthers(audio.id);
+    document.querySelectorAll('.glass.playing').forEach(c => c.classList.remove('playing'));
+    if (card) card.classList.add('playing');
+    abBtns.forEach(b => b.classList.toggle('active', b.dataset.abTarget === audio.id));
+  });
+  audio.addEventListener('pause', () => {
+    if (card) card.classList.remove('playing');
+  });
+  audio.addEventListener('ended', () => {
+    if (card) card.classList.remove('playing');
+    updateWaveProgress(audio);
+  });
+  audio.addEventListener('timeupdate', () => updateWaveProgress(audio));
+});
+
+// Synced A/B/C Showdown Switcher
+abBtns.forEach(btn => {
+  btn.addEventListener('click', () => {
+    const targetId = btn.dataset.abTarget;
+    const target = document.getElementById(targetId);
+    if (!target) return;
+    let currentT = 0;
+    for (const id of abIds) {
+      const a = document.getElementById(id);
+      if (a && !a.paused) {
+        currentT = a.currentTime;
+        break;
+      }
+    }
+    pauseOthers(targetId);
+    if (currentT > 0 && target.readyState >= 1) {
+      target.currentTime = Math.min(currentT, Math.max(0, (target.duration || currentT) - 0.05));
+    }
+    target.play();
+    abStatus.textContent = 'Auditioning: ' + btn.textContent + ' (synced @ ' + currentT.toFixed(2) + 's)';
+  });
+});
+
+document.getElementById('ab-stop-btn').addEventListener('click', () => {
+  abIds.forEach(id => {
+    const a = document.getElementById(id);
+    if (a) { a.pause(); a.currentTime = 0; updateWaveProgress(a); }
+  });
+  abBtns.forEach(b => b.classList.remove('active'));
+  abStatus.textContent = 'Stopped · Click A, B, or C to audition live';
+});
+
+// Lightbox for VST Concept Renders
+const lb = document.getElementById('lightbox');
+const lbImg = document.getElementById('lightbox-img');
+const lbTitle = document.getElementById('lightbox-title');
+document.querySelectorAll('.vst-card').forEach(card => {
+  card.addEventListener('click', () => {
+    lbImg.src = card.dataset.lightbox;
+    lbTitle.textContent = card.dataset.title;
+    lb.classList.add('open');
+  });
+});
+function closeLb() { lb.classList.remove('open'); }
+document.getElementById('lightbox-close').addEventListener('click', closeLb);
+lb.addEventListener('click', (e) => { if (e.target === lb) closeLb(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeLb(); });
+</script>
+</body>
+</html>

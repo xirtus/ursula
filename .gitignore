@@ -11,3 +11,4 @@ models/ursula_flow2_22.bin
 models/ursula_vocos_v2_48k.bin
 
 models/ursula_vocos_*.bin
+docs/showcase/audio/

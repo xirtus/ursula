@@ -100,13 +100,13 @@
 
   /* ==================== MASTERING CONSOLE TOP BAR ==================== */
   .topbar {
-    background: linear-gradient(180deg, rgba(17, 25, 40, 0.94) 0%, rgba(10, 15, 26, 0.96) 100%);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
-    border: 1px solid var(--border-hairline);
-    border-top-color: rgba(148, 197, 235, 0.22);
+    background: linear-gradient(180deg, rgba(16, 24, 40, 0.78) 0%, rgba(7, 11, 20, 0.88) 100%);
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    border: 1px solid rgba(186, 214, 245, 0.14);
+    border-top-color: rgba(255, 255, 255, 0.17);
     border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-chassis);
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.11);
     padding: 10px 15px;
     display: flex;
     flex-direction: column;
@@ -520,12 +520,13 @@
 
   /* ==================== LEFT COLLAPSIBLE VOICE SHELLS (29) SIDEBAR ==================== */
   .voice-sidebar {
-    background: linear-gradient(180deg, rgba(13, 19, 32, 0.92), rgba(7, 11, 20, 0.96));
-    backdrop-filter: blur(16px);
-    border: 1px solid var(--border-hairline);
-    border-top-color: rgba(148, 197, 235, 0.18);
+    background: linear-gradient(180deg, rgba(13, 20, 34, 0.76) 0%, rgba(6, 10, 18, 0.88) 100%);
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    border: 1px solid rgba(186, 214, 245, 0.13);
+    border-top-color: rgba(255, 255, 255, 0.15);
     border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-chassis);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.66), inset 0 1px 0 rgba(255, 255, 255, 0.11);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -792,12 +793,13 @@
 
   /* ==================== CENTER WORKSPACE ==================== */
   .workspace {
-    background: linear-gradient(180deg, rgba(13, 19, 32, 0.92), rgba(7, 11, 20, 0.96));
-    backdrop-filter: blur(16px);
-    border: 1px solid var(--border-hairline);
-    border-top-color: rgba(148, 197, 235, 0.18);
+    background: linear-gradient(180deg, rgba(12, 19, 32, 0.74) 0%, rgba(5, 9, 17, 0.88) 100%);
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    border: 1px solid rgba(186, 214, 245, 0.13);
+    border-top-color: rgba(255, 255, 255, 0.14);
     border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-chassis);
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.11);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -815,11 +817,13 @@
 
   /* Mastering Console Panel Card */
   .console-card {
-    background: linear-gradient(180deg, rgba(13, 20, 34, 0.86), rgba(6, 10, 19, 0.92));
-    border: 1px solid var(--border-hairline);
-    border-top-color: rgba(255, 255, 255, 0.08);
+    background: linear-gradient(180deg, rgba(14, 22, 37, 0.72) 0%, rgba(5, 9, 17, 0.86) 100%);
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    border: 1px solid rgba(186, 214, 245, 0.13);
+    border-top-color: rgba(255, 255, 255, 0.14);
     border-radius: var(--radius-md);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 8px 22px rgba(0, 0, 0, 0.34);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.11), 0 12px 30px rgba(0, 0, 0, 0.48);
     padding: 11px 13px;
     display: flex;
     flex-direction: column;
@@ -1122,12 +1126,14 @@
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
-    background: linear-gradient(180deg, rgba(16, 23, 38, 0.92), rgba(7, 11, 20, 0.96));
-    border: 1px solid var(--border-hairline);
-    border-top-color: rgba(255, 255, 255, 0.08);
+    background: linear-gradient(180deg, rgba(15, 23, 39, 0.76) 0%, rgba(5, 9, 17, 0.90) 100%);
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    border: 1px solid rgba(186, 214, 245, 0.14);
+    border-top-color: rgba(255, 255, 255, 0.15);
     border-radius: var(--radius-md);
     padding: 12px 14px;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.11), 0 12px 28px rgba(0, 0, 0, 0.48);
   }
 
   .knobs-row {
@@ -2362,11 +2368,122 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 10px;
-    padding: 10px 13px;
+    padding: 11px 14px;
     border-radius: var(--radius-md);
-    background: linear-gradient(180deg, rgba(16, 24, 39, 0.92), rgba(9, 14, 24, 0.96));
-    border: 1px solid rgba(34, 211, 238, 0.22);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 22px rgba(0, 0, 0, 0.35);
+    background: linear-gradient(180deg, rgba(15, 24, 41, 0.76) 0%, rgba(6, 10, 19, 0.89) 100%);
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    border: 1px solid rgba(34, 211, 238, 0.20);
+    border-top-color: rgba(255, 255, 255, 0.16);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.11), 0 14px 32px rgba(0, 0, 0, 0.48);
+  }
+
+  /* Hero Quick-Pick Preset Strip (6 One-Click Curated Voices) */
+  .hero-quick-presets {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    padding-bottom: 9px;
+    border-bottom: 1px solid rgba(148, 175, 210, 0.11);
+  }
+  .hero-qp-label {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.11em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    white-space: nowrap;
+    margin-right: 2px;
+  }
+  .quick-preset-pill {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: linear-gradient(180deg, rgba(22, 33, 54, 0.72), rgba(9, 14, 25, 0.86));
+    border: 1px solid rgba(186, 214, 245, 0.15);
+    border-top-color: rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 4px 12px rgba(0, 0, 0, 0.34);
+    color: #dbe8f8;
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s ease;
+    white-space: nowrap;
+  }
+  .quick-preset-pill .qp-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--qp-accent, #22d3ee);
+    box-shadow: 0 0 8px var(--qp-accent, #22d3ee);
+    flex-shrink: 0;
+  }
+  .quick-preset-pill:hover {
+    border-color: var(--qp-accent, rgba(34, 211, 238, 0.62));
+    color: #ffffff;
+    transform: translateY(-1px);
+    box-shadow: 0 0 16px rgba(34, 211, 238, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  }
+  .quick-preset-pill.active {
+    background: linear-gradient(135deg, rgba(22, 68, 92, 0.84), rgba(54, 28, 86, 0.80));
+    border-color: var(--qp-accent, rgba(34, 211, 238, 0.88));
+    color: #ffffff;
+    box-shadow: 0 0 20px rgba(34, 211, 238, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  }
+
+  /* Live Vocoder Status Pill & Keyboard Shortcut Cap */
+  .vocoder-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: linear-gradient(180deg, rgba(10, 32, 30, 0.78), rgba(5, 16, 20, 0.90));
+    border: 1px solid rgba(16, 185, 129, 0.42);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 0 16px rgba(16, 185, 129, 0.16);
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    color: #6ee7b7;
+    white-space: nowrap;
+  }
+  .vocoder-status-pill.mode-v1 {
+    background: linear-gradient(180deg, rgba(34, 18, 56, 0.78), rgba(14, 9, 26, 0.90));
+    border-color: rgba(192, 132, 252, 0.45);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 0 14px rgba(168, 85, 247, 0.18);
+    color: #e9d5ff;
+  }
+  .vocoder-status-pill.mode-retro {
+    background: linear-gradient(180deg, rgba(48, 30, 12, 0.78), rgba(20, 12, 6, 0.90));
+    border-color: rgba(251, 191, 36, 0.48);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 0 14px rgba(245, 158, 11, 0.20);
+    color: #fde68a;
+  }
+  .vocoder-status-pill .voc-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    box-shadow: 0 0 8px currentColor;
+  }
+  .kbd-hint {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: rgba(4, 16, 25, 0.34);
+    border: 1px solid rgba(4, 16, 25, 0.36);
+    color: #041019;
+    letter-spacing: 0.02em;
   }
   .preset-prompt-group {
     display: flex;
@@ -2484,16 +2601,46 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    padding-top: 8px;
+    padding: 8px 11px;
     margin-top: 2px;
-    border-top: 1px solid rgba(148, 175, 210, 0.12);
-    transition: background 0.15s ease, border-color 0.15s ease;
+    border-radius: 10px;
+    background: linear-gradient(180deg, rgba(8, 15, 26, 0.72), rgba(4, 8, 16, 0.84));
+    border: 1px dashed rgba(34, 211, 238, 0.24);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    transition: background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
   }
+  .clone-shell-row:hover {
+    border-color: rgba(34, 211, 238, 0.44);
+  }
+  .clone-shell-row.dragover,
   .clone-shell-row.drag-over {
-    background: rgba(16, 185, 129, 0.10);
-    border-color: rgba(16, 185, 129, 0.45);
-    border-radius: 7px;
-    padding: 8px;
+    background: linear-gradient(180deg, rgba(14, 52, 72, 0.68), rgba(8, 28, 42, 0.82));
+    border: 1px solid rgba(34, 211, 238, 0.88);
+    box-shadow: 0 0 24px rgba(34, 211, 238, 0.34), inset 0 0 18px rgba(34, 211, 238, 0.18);
+  }
+  .clone-metrics-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.13);
+    border: 1px solid rgba(16, 185, 129, 0.40);
+    color: #6ee7b7;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    white-space: nowrap;
+  }
+  .clone-metrics-badge .cm-sep {
+    opacity: 0.45;
+  }
+  .clone-metrics-badge .cm-f0 {
+    color: var(--cyan-bright);
+  }
+  .clone-metrics-badge .cm-ms {
+    color: #c4b5fd;
   }
   .clone-file-input {
     font-family: var(--font-mono);
@@ -2570,7 +2717,7 @@
             <div class="brand-title">URSULA</div>
             <div class="brand-sub">
               <span class="dot"></span>
-              <span id="engineBadgeText">VOXVOC02-P2 48 kHz · VOXFLOW2</span>
+              <span id="engineBadgeText">VOXVOC02-OMNI-ECHO 48k · VOXFLOW2</span>
             </div>
           </div>
         </div>
@@ -2596,9 +2743,14 @@
       </nav>
 
       <div class="vocoder-ab-cluster" role="group" aria-label="Vocoder A/B Selector">
-        <button class="voc-ab-btn active" id="btnVocV2" onclick="setVocoderMode('studio_v2')" title="VOXVOC02-P2 48 kHz H=256 (95.01/100 ECHOGRAM CLEAN default)">VOXVOC02-P2 48k</button>
+        <button class="voc-ab-btn active" id="btnVocV2" onclick="setVocoderMode('studio_v2')" title="VOXVOC02-OMNI-ECHO 48 kHz H=256 (8/8 ECHOGRAM CLEAN default)">VOXVOC02-OMNI 48k</button>
         <button class="voc-ab-btn" id="btnVocV1" onclick="setVocoderMode('studio_v1')" title="VOXVOC01 Legacy 48 kHz HNM-Vocos for 1-click A/B">VOXVOC01 Legacy</button>
         <button class="voc-ab-btn" id="btnVocRetro" onclick="setVocoderMode('retro')" title="VOXNSF01 1 MB Retro Vocalizer">VOXNSF01 Retro</button>
+      </div>
+
+      <div class="vocoder-status-pill" id="vocoderStatusPill" title="Active Neural-Acoustic Vocoder Status">
+        <span class="voc-dot"></span>
+        <span id="vocoderStatusText">VOXVOC02-OMNI-ECHO 48k · 8/8 CLEAN</span>
       </div>
 
       <!-- Right Status, Utilities & Live Stereo Vertical LED Peak Meter -->
@@ -2637,7 +2789,7 @@
     <div class="master-strip">
       <div class="mini-osc-box">
         <canvas id="oscCanvas"></canvas>
-        <div class="mini-osc-tag">HNM OUT · <span id="fftModeTag" style="color:var(--cyan);">VOXVOC01 48k</span></div>
+        <div class="mini-osc-tag">HNM OUT · <span id="fftModeTag" style="color:var(--cyan);">VOXVOC02-OMNI-ECHO 48k</span></div>
       </div>
 
       <div class="transport-inline">
@@ -2795,6 +2947,9 @@
 
         <!-- Voice Preset Vault (18 Curated Voices) & Deterministic Prompt-to-Sliders Bar -->
         <div class="preset-prompt-bar">
+          <div class="hero-quick-presets" id="heroQuickPresets" aria-label="One-Click Curated Voice Presets">
+            <span class="hero-qp-label">✦ Quick Voices</span>
+          </div>
           <div class="preset-prompt-group">
             <span class="preset-prompt-label">◈ Voice Preset</span>
             <select class="select" id="voicePresetSelect" style="width:auto; min-width:235px; padding:5px 10px; font-size:12px;" onchange="applySelectedVoicePreset()">
@@ -2813,16 +2968,17 @@
           </div>
           <div class="prompt-readout" id="promptReadout" style="display:none;"></div>
           <div class="clone-shell-row" id="cloneShellDropZone"
-               ondragover="event.preventDefault(); this.classList.add('drag-over');"
-               ondragleave="this.classList.remove('drag-over');"
+               ondragover="event.preventDefault(); this.classList.add('dragover','drag-over');"
+               ondragleave="if(!this.contains(event.relatedTarget)){ this.classList.remove('dragover','drag-over'); }"
                ondrop="handleCloneWavDrop(event)">
-            <span class="preset-prompt-label" style="color:#6ee7b7;">◎ Clone Any Voice (.wav → .shell)</span>
-            <input type="file" class="clone-file-input" id="cloneWavInput" accept=".wav,audio/wav" title="Pick or drop a dry vocal .wav (<= 15 MB)" />
-            <input type="text" class="input" id="cloneShellName" placeholder="Shell name (optional)…" style="width:155px; padding:5px 8px; font-size:11.5px;" />
-            <button class="mini-btn" id="btnCloneVoice" onclick="cloneVoiceFromWav()" style="border-color:rgba(16,185,129,0.55); color:#6ee7b7;">Clone Voice</button>
-            <select class="select" id="clonedShellSelect" style="width:auto; min-width:190px; padding:5px 9px; font-size:11.5px;" onchange="onClonedShellChanged()">
+            <span class="preset-prompt-label" style="color:#67e8f9;">◎ 6 ms URSHELL1 Cloner · Drop .wav</span>
+            <input type="file" class="clone-file-input" id="cloneWavInput" accept=".wav,audio/wav" title="Pick or drag-and-drop a dry vocal .wav (<= 15 MB)" />
+            <input type="text" class="input" id="cloneShellName" placeholder="Voice shell name (auto)…" style="width:155px; padding:5px 8px; font-size:11.5px;" />
+            <button class="mini-btn" id="btnCloneVoice" onclick="cloneVoiceFromWav()" style="border-color:rgba(34,211,238,0.55); color:#67e8f9;">Clone Voice</button>
+            <select class="select" id="clonedShellSelect" style="width:auto; min-width:185px; padding:5px 9px; font-size:11.5px;" onchange="onClonedShellChanged()">
               <option value="">Active Shell: Stock Voice</option>
             </select>
+            <span id="cloneShellBadge" class="clone-metrics-badge" style="display:none;"></span>
             <span id="cloneShellStatus" style="font-family:var(--font-mono); font-size:10px; color:var(--text-dim);"></span>
           </div>
         </div>
@@ -2919,9 +3075,10 @@
 
         <!-- Primary Synthesize Action Bar -->
         <div class="synth-action-bar">
-          <button class="btn-synthesize" id="btnSynthesize" onclick="synthesizePhrase()">
+          <button class="btn-synthesize" id="btnSynthesize" onclick="synthesizePhrase()" title="Synthesize & Sing (⌘/Ctrl + Enter)">
             <span id="btnSynthIcon">✦</span>
             <span id="btnSynthLabel">Synthesize &amp; Sing</span>
+            <span class="kbd-hint">⌘↵</span>
           </button>
           <div class="synth-status" id="synthStatus">
             <span>Press Synthesize &amp; Sing (or ⌘/Ctrl + Enter) to render live in pure zero-dep Rust.</span>
@@ -4439,9 +4596,69 @@ async function loadPresets() {
         vSel.appendChild(grp);
       }
     }
+    renderQuickPresetStrip();
   } catch (err) {
     console.warn('Preset load error:', err);
   }
+}
+
+const HERO_QUICK_PRESET_PREFS = [
+  { id: '03_glass_soprano', accent: '#67e8f9' },
+  { id: '14_warm_soul', accent: '#fbbf24' },
+  { id: '13_swedish_nordic_folk', accent: '#a78bfa' },
+  { id: '04_smoky_baritone', accent: '#38bdf8' },
+  { id: '11_whisper_intimate', accent: '#34d399' },
+  { id: '18_vintage_retro_vocalizer', accent: '#f472b6' },
+];
+
+function renderQuickPresetStrip() {
+  const strip = document.getElementById('heroQuickPresets');
+  if (!strip) return;
+  const presets = (state.voicePresets || []).filter(p => p.available !== false);
+  if (!presets.length) return;
+
+  const picked = [];
+  const used = new Set();
+  for (const pref of HERO_QUICK_PRESET_PREFS) {
+    const match = presets.find(p => p.id === pref.id);
+    if (match && !used.has(match.id)) {
+      picked.push({ preset: match, accent: pref.accent });
+      used.add(match.id);
+    }
+  }
+  const fallbackAccents = ['#22d3ee', '#fbbf24', '#c084fc', '#38bdf8', '#10b981', '#f472b6'];
+  for (const p of presets) {
+    if (picked.length >= 6) break;
+    if (!used.has(p.id)) {
+      picked.push({ preset: p, accent: fallbackAccents[picked.length % fallbackAccents.length] });
+      used.add(p.id);
+    }
+  }
+
+  strip.innerHTML = '<span class="hero-qp-label">✦ Quick Voices</span>';
+  for (const { preset, accent } of picked.slice(0, 6)) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'quick-preset-pill' + (state.activePresetId === preset.id ? ' active' : '');
+    btn.dataset.presetId = preset.id;
+    btn.style.setProperty('--qp-accent', accent);
+    btn.title = preset.description || preset.tagline || `Load ${preset.name} preset`;
+    btn.innerHTML = `<span class="qp-dot"></span><span>${preset.name}</span>`;
+    btn.onclick = () => {
+      const vSel = document.getElementById('voicePresetSelect');
+      if (vSel) vSel.value = preset.id;
+      applySelectedVoicePreset();
+    };
+    strip.appendChild(btn);
+  }
+}
+
+function syncQuickPresetHighlight() {
+  const strip = document.getElementById('heroQuickPresets');
+  if (!strip) return;
+  strip.querySelectorAll('.quick-preset-pill').forEach(btn => {
+    btn.classList.toggle('active', Boolean(state.activePresetId && btn.dataset.presetId === state.activePresetId));
+  });
 }
 
 function applySlidersToUI(sliders, opts = {}) {
@@ -4498,6 +4715,7 @@ function applySelectedVoicePreset() {
   const id = sel ? sel.value : '';
   if (!id) {
     state.activePresetId = null;
+    syncQuickPresetHighlight();
     renderPromptReadout([]);
     return;
   }
@@ -4505,6 +4723,7 @@ function applySelectedVoicePreset() {
   if (!vp) return;
 
   state.activePresetId = vp.id;
+  syncQuickPresetHighlight();
   const targetVoice = state.voices.find(v => v.id === vp.voice_id && v.available);
   if (targetVoice) {
     state.selectedVoiceId = targetVoice.id;
@@ -4563,6 +4782,7 @@ async function applyPromptToSliders() {
       state.activePresetId = data.base_preset_id;
       const vSel = document.getElementById('voicePresetSelect');
       if (vSel) vSel.value = data.base_preset_id;
+      syncQuickPresetHighlight();
     }
     applySlidersToUI(data.sliders || {}, { vocoder: data.vocoder });
 
@@ -4590,6 +4810,7 @@ function clearVoicePresetAndPrompt() {
   if (vSel) vSel.value = '';
   const pIn = document.getElementById('promptInput');
   if (pIn) pIn.value = '';
+  syncQuickPresetHighlight();
   renderPromptReadout([]);
   showToast('Cleared active voice preset & prompt');
 }
@@ -4772,21 +4993,32 @@ function setVocoderMode(mode) {
   if (fftTag) {
     fftTag.textContent = norm === 'retro'
       ? 'VOXNSF01 1MB'
-      : (norm === 'studio_v1' ? 'VOXVOC01 48k' : 'VOXVOC02-P2 48k');
+      : (norm === 'studio_v1' ? 'VOXVOC01 48k' : 'VOXVOC02-OMNI-ECHO 48k');
+  }
+  const statusPill = document.getElementById('vocoderStatusPill');
+  const statusText = document.getElementById('vocoderStatusText');
+  if (statusPill && statusText) {
+    statusPill.classList.toggle('mode-v1', norm === 'studio_v1');
+    statusPill.classList.toggle('mode-retro', norm === 'retro');
+    statusText.textContent = norm === 'retro'
+      ? 'VOXNSF01-RETRO 1MB · LO-FI'
+      : (norm === 'studio_v1'
+        ? 'VOXVOC01-LEGACY 48k · A/B'
+        : 'VOXVOC02-OMNI-ECHO 48k · 8/8 CLEAN');
   }
   updateEngineBadge();
   const toastMsg = norm === 'retro'
     ? 'Switched to VOXNSF01 Retro 1MB'
     : (norm === 'studio_v1'
       ? 'Switched to VOXVOC01 Legacy 48 kHz (A/B)'
-      : 'Switched to VOXVOC02-P2 48 kHz H=256');
+      : 'Switched to VOXVOC02-OMNI-ECHO 48k · 8/8 CLEAN');
   showToast(toastMsg);
 }
 
 function updateEngineBadge() {
   const vocLabel = state.vocoderMode === 'retro'
     ? 'VOXNSF01 RETRO 1MB'
-    : (state.vocoderMode === 'studio_v1' ? 'VOXVOC01 LEGACY 48k' : 'VOXVOC02-P2 48 kHz');
+    : (state.vocoderMode === 'studio_v1' ? 'VOXVOC01 LEGACY 48k' : 'VOXVOC02-OMNI-ECHO 48k');
   document.getElementById('engineBadgeText').textContent = `${vocLabel} · ${state.activeFlowModel}`;
 }
 
@@ -4837,20 +5069,39 @@ function onClonedShellChanged() {
 function handleCloneWavDrop(ev) {
   ev.preventDefault();
   const dz = document.getElementById('cloneShellDropZone');
-  if (dz) dz.classList.remove('drag-over');
+  if (dz) dz.classList.remove('dragover', 'drag-over');
   const files = ev.dataTransfer && ev.dataTransfer.files;
   if (!files || !files.length) return;
+  const wavFile = Array.from(files).find(f => /\.wav$/i.test(f.name) || f.type === 'audio/wav') || files[0];
   const input = document.getElementById('cloneWavInput');
   if (input && typeof DataTransfer !== 'undefined') {
     const dt = new DataTransfer();
-    dt.items.add(files[0]);
+    dt.items.add(wavFile);
     input.files = dt.files;
   }
   const nameIn = document.getElementById('cloneShellName');
-  if (nameIn && !nameIn.value.trim()) {
-    nameIn.value = files[0].name.replace(/\.wav$/i, '');
+  if (nameIn) {
+    nameIn.value = wavFile.name.replace(/\.wav$/i, '');
   }
-  showToast(`Loaded ${files[0].name} — click Clone Voice`);
+  showToast(`Dropped ${wavFile.name} — cloning 6 ms URSHELL1…`);
+  cloneVoiceFromWav();
+}
+
+function renderCloneMetricsBadge(data) {
+  const badgeEl = document.getElementById('cloneShellBadge');
+  if (!badgeEl) return;
+  if (!data) {
+    badgeEl.style.display = 'none';
+    badgeEl.innerHTML = '';
+    return;
+  }
+  const f0Raw = data.f0_median_hz ?? data.metrics?.f0_median_hz ?? data.shell?.f0_median_hz;
+  const f0Str = (typeof f0Raw === 'number' && isFinite(f0Raw)) ? `F0 ${Math.round(f0Raw)} Hz` : 'F0 —';
+  const eihRaw = data.e_ih_status ?? data.metrics?.e_ih_status ?? data.shell?.e_ih_status ?? 'URSHELL1';
+  const msRaw = data.elapsed_ms ?? data.metrics?.elapsed_ms ?? 0;
+  const msStr = `${Math.round(Number(msRaw) || 0)} ms`;
+  badgeEl.innerHTML = `<span class="cm-f0">${f0Str}</span><span class="cm-sep">·</span><span>${String(eihRaw)}</span><span class="cm-sep">·</span><span class="cm-ms">${msStr}</span>`;
+  badgeEl.style.display = 'inline-flex';
 }
 
 function _readFileAsBase64(file) {
@@ -4882,7 +5133,7 @@ async function cloneVoiceFromWav() {
   const btn = document.getElementById('btnCloneVoice');
   const statusEl = document.getElementById('cloneShellStatus');
   if (btn) btn.disabled = true;
-  if (statusEl) statusEl.textContent = 'Cloning voice shell…';
+  if (statusEl) statusEl.textContent = 'Cloning URSHELL1…';
   try {
     const wavBase64 = await _readFileAsBase64(file);
     const res = await fetch('/api/clone-shell', {
@@ -4895,8 +5146,9 @@ async function cloneVoiceFromWav() {
       throw new Error(data.error || `HTTP ${res.status}`);
     }
     await loadClonedShells(data.shell_id);
-    if (statusEl) statusEl.textContent = `✓ Cloned ${data.shell_id} (${data.elapsed_ms || 0} ms)`;
-    showToast(`Cloned voice shell: ${data.name || data.shell_id}`);
+    renderCloneMetricsBadge(data);
+    if (statusEl) statusEl.textContent = `✓ ${data.shell_id}`;
+    showToast(`Cloned voice shell: ${data.name || data.shell_id} (${data.elapsed_ms || 0} ms)`);
   } catch (err) {
     if (statusEl) statusEl.textContent = 'Clone error';
     showToast(`Clone error: ${err.message}`);
@@ -6113,7 +6365,7 @@ window.addEventListener('keydown', ev => {
     return;
   }
   const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : '';
-  if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+  if (tag === 'input' || tag === 'textarea' || tag === 'select' || (ev.target && ev.target.isContentEditable)) return;
 
   if (ev.code === 'Space' && state.activeTab === 'phrase') {
     ev.preventDefault();
