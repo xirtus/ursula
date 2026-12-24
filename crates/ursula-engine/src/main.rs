@@ -245,6 +245,16 @@ impl Vocoder {
             Self::Vocos(m) => m.vocode(mel, f0_hz, seed),
         }
     }
+
+    fn with_urslora1_blocks(&self, lora_blocks: &[String]) -> Result<Self, String> {
+        match self {
+            Self::Vocos(m) => Ok(Self::Vocos(m.with_urslora1_entries(lora_blocks)?)),
+            Self::Nsf(_) => Err(
+                "URSLORA1 voice-shell adapters require a VOXVOC01/VOXVOC02 vocoder (not VOXNSF01)"
+                    .to_string(),
+            ),
+        }
+    }
 }
 
 fn validate_model_pair(
@@ -2743,7 +2753,7 @@ fn resolve_cli_synth_controls(
     presets_file_opt: Option<&str>,
     prompt_opt: Option<&str>,
     shell_opt: Option<&str>,
-) -> Result<(AcousticSynthOpts, Option<SliderState>), String> {
+) -> Result<(AcousticSynthOpts, Option<SliderState>, Vec<String>), String> {
     if preset_opt.is_none() && prompt_opt.is_none() && shell_opt.is_none() {
         return Ok((
             AcousticSynthOpts {
@@ -2758,6 +2768,7 @@ fn resolve_cli_synth_controls(
                 use_duration_net: false,
             },
             None,
+            Vec::new(),
         ));
     }
 
@@ -2770,6 +2781,10 @@ fn resolve_cli_synth_controls(
     let singer_blend = loaded_shell
         .as_ref()
         .map(|sh| sh.singer_blend.clone())
+        .unwrap_or_default();
+    let lora_blocks = loaded_shell
+        .as_ref()
+        .map(|sh| sh.lora_blocks.clone())
         .unwrap_or_default();
 
     let base_sliders = if let Some(pid) = preset_opt {
@@ -2824,6 +2839,7 @@ fn resolve_cli_synth_controls(
             use_duration_net: false,
         },
         Some(sliders),
+        lora_blocks,
     ))
 }
 
@@ -3041,7 +3057,7 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
 
     let t0 = Instant::now();
     let singer_id = resolve_singer_id(singer_arg)?;
-    let (mut opts, mut slider_dsp) = resolve_cli_synth_controls(
+    let (mut opts, mut slider_dsp, lora_blocks) = resolve_cli_synth_controls(
         singer_id,
         seed,
         0.2,
@@ -3074,8 +3090,11 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
     opts.use_duration_net = use_duration_net;
 
     let acoustic = AcousticModel::from_file(flow_path)?;
-    let vocoder = Vocoder::from_file(voc_path)?;
+    let mut vocoder = Vocoder::from_file(voc_path)?;
     validate_model_pair(&acoustic, &vocoder, singer_id, flow_path)?;
+    if !lora_blocks.is_empty() {
+        vocoder = vocoder.with_urslora1_blocks(&lora_blocks)?;
+    }
 
     render_and_write_wav(
         &acoustic,
@@ -3271,7 +3290,7 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
 
     let t0 = Instant::now();
     let singer_id = resolve_singer_id(singer_arg)?;
-    let (opts, mut slider_dsp) = resolve_cli_synth_controls(
+    let (opts, mut slider_dsp, lora_blocks) = resolve_cli_synth_controls(
         singer_id,
         seed,
         0.15,
@@ -3303,8 +3322,11 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
     }
 
     let acoustic = AcousticModel::from_file(flow_path)?;
-    let vocoder = Vocoder::from_file(voc_path)?;
+    let mut vocoder = Vocoder::from_file(voc_path)?;
     validate_model_pair(&acoustic, &vocoder, singer_id, flow_path)?;
+    if !lora_blocks.is_empty() {
+        vocoder = vocoder.with_urslora1_blocks(&lora_blocks)?;
+    }
 
     let score = build_play_note_score(vowel_ph, midi, dur_s)?;
 

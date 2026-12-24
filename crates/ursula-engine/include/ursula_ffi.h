@@ -77,6 +77,38 @@ int32_t ursula_engine_sing_wav(
 );
 
 /**
+ * Extended 6-slider in-process synthesis entry point (0 ms reload).
+ *
+ * Drives all 6 expression sliders (breath, tension, chest, air, brightness, fry)
+ * plus clean_studio, and automatically folds any embedded URSLORA1 adapters from
+ * shell_path without mutating the preloaded vocoder weights.
+ *
+ * Optional C-string parameters (shell_path, preset_id, prompt) may be NULL or "".
+ *
+ * Returns URSULA_OK (0) on success, or a negative error code with details in err_buf.
+ */
+int32_t ursula_engine_sing_wav_ex(
+    const UrsulaEngineHandle* handle,
+    uint32_t singer_id,
+    const char* lyrics,
+    const char* midi_csv,
+    float tempo,
+    float breath,
+    float tension,
+    float chest,
+    float air,
+    float brightness,
+    float fry,
+    float clean_studio,
+    const char* shell_path,
+    const char* preset_id,
+    const char* prompt,
+    const char* out_wav_path,
+    char* err_buf,
+    size_t err_cap
+);
+
+/**
  * Extracts a verified URSHELL1 voice/instrument shell from wav_path, optionally saves
  * it to out_shell_path (if non-NULL and non-empty), and writes compact shell JSON into
  * out_json_buf (always NUL-terminated when out_json_buf != NULL && out_json_cap > 0).

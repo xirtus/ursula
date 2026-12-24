@@ -313,9 +313,174 @@ pub extern "C" fn ursula_engine_destroy(handle: *mut UrsulaEngineHandle) {
     }));
 }
 
+#[allow(clippy::too_many_arguments)]
+fn sing_wav_inner(
+    handle: *const UrsulaEngineHandle,
+    singer_id: u32,
+    lyrics: *const c_char,
+    midi_csv: *const c_char,
+    tempo: f32,
+    breath: f32,
+    tension: f32,
+    ext_sliders: Option<(f32, f32, f32, f32)>,
+    clean_studio: f32,
+    shell_path: *const c_char,
+    preset_id: *const c_char,
+    prompt: *const c_char,
+    out_wav_path: *const c_char,
+) -> Result<(), (i32, String)> {
+    if handle.is_null() {
+        return Err((URSULA_ERR_NULL_PTR, "engine handle is NULL".to_string()));
+    }
+    // SAFETY: Checked non-null; caller guarantees handle is live for the duration of the call.
+    let engine = unsafe { &*handle };
+
+    let lyrics_str = read_required_cstr(lyrics, "lyrics")?;
+    let midi_str = read_required_cstr(midi_csv, "midi_csv")?;
+    let out_wav_str = read_required_cstr(out_wav_path, "out_wav_path")?;
+    let shell_opt = read_optional_cstr(shell_path, "shell_path")?;
+    let preset_opt = read_optional_cstr(preset_id, "preset_id")?;
+    let prompt_opt = read_optional_cstr(prompt, "prompt")?;
+
+    let sid = singer_id as usize;
+    if sid >= engine.flow.header.n_singers {
+        return Err((
+            URSULA_ERR_INVALID_ARG,
+            format!(
+                "singer_id {} out of range (model n_singers={})",
+                sid, engine.flow.header.n_singers
+            ),
+        ));
+    }
+    if !tempo.is_finite() || tempo <= 0.0 {
+        return Err((
+            URSULA_ERR_INVALID_ARG,
+            format!("tempo must be finite and > 0 (got {tempo})"),
+        ));
+    }
+    if !breath.is_finite() || !tension.is_finite() || !clean_studio.is_finite() {
+        return Err((
+            URSULA_ERR_INVALID_ARG,
+            "breath, tension, and clean_studio must be finite floats".to_string(),
+        ));
+    }
+    if let Some((chest, air, brightness, fry)) = ext_sliders {
+        if !chest.is_finite() || !air.is_finite() || !brightness.is_finite() || !fry.is_finite() {
+            return Err((
+                URSULA_ERR_INVALID_ARG,
+                "chest, air, brightness, and fry must be finite floats".to_string(),
+            ));
+        }
+    }
+
+    let score = align_lyrics_and_midi(lyrics_str, midi_str, tempo.max(20.0))
+        .map_err(|e| (URSULA_ERR_INVALID_ARG, e))?;
+
+    let loaded_shell = if let Some(sp) = shell_opt {
+        Some(load_shell(Path::new(sp)).map_err(|e| (URSULA_ERR_MODEL_LOAD, e))?)
+    } else {
+        None
+    };
+    let singer_blend = loaded_shell
+        .as_ref()
+        .map(|sh| sh.singer_blend.clone())
+        .unwrap_or_default();
+
+    let mut base_sliders = if let Some(pid) = preset_opt {
+        let vault_path = resolve_presets_vault_path(engine.model_dir.as_deref())
+            .map_err(|e| (URSULA_ERR_MODEL_LOAD, e))?;
+        let vault = PresetVault::load_from_file(&vault_path)
+            .map_err(|e| (URSULA_ERR_MODEL_LOAD, e))?;
+        let preset = vault.find_by_id_or_name(pid).ok_or_else(|| {
+            (
+                URSULA_ERR_MODEL_LOAD,
+                format!("unknown preset '{pid}' in '{}'", vault_path.display()),
+            )
+        })?;
+        preset.sliders.clone()
+    } else if let Some(sh) = &loaded_shell {
+        sh.sliders.clone()
+    } else {
+        SliderState {
+            breath: breath.clamp(0.0, 1.0),
+            tension: tension.clamp(-1.0, 1.0),
+            clean_studio: clean_studio.clamp(0.0, 1.0),
+            refine_steps: 8,
+            refine_sigma: 0.08,
+            ..SliderState::default()
+        }
+        .clamped()
+    };
+
+    if let Some((chest, air, brightness, fry)) = ext_sliders {
+        base_sliders.breath = breath;
+        base_sliders.tension = tension;
+        base_sliders.chest_weight = chest;
+        base_sliders.air = air;
+        base_sliders.brightness = brightness;
+        base_sliders.fry = fry;
+        base_sliders.clean_studio = clean_studio;
+        base_sliders = base_sliders.clamped();
+    }
+
+    let sliders = if let Some(p_str) = prompt_opt {
+        presets::compile_prompt_to_sliders(&base_sliders, p_str).0
+    } else {
+        base_sliders.clamped()
+    };
+
+    let params = Flow2Params {
+        singer_id: sid,
+        singer_blend,
+        seed: 42,
+        breath: sliders.breath,
+        tension: sliders.tension,
+        clean_studio: sliders.clean_studio,
+        refine_steps: sliders.refine_steps as usize,
+        refine_sigma: sliders.refine_sigma,
+        use_duration_net: true,
+    };
+
+    // Fold any embedded URSLORA1 adapters into a per-render clone (leaving engine.vocoder untouched).
+    let folded_vocoder;
+    let active_vocoder = if let Some(sh) = &loaded_shell {
+        if !sh.lora_blocks.is_empty() {
+            folded_vocoder = engine
+                .vocoder
+                .with_urslora1_entries(&sh.lora_blocks)
+                .map_err(|e| (URSULA_ERR_MODEL_LOAD, e))?;
+            &folded_vocoder
+        } else {
+            &engine.vocoder
+        }
+    } else {
+        &engine.vocoder
+    };
+
+    let flow_out = engine
+        .flow
+        .infer_score(&score, &params)
+        .map_err(|e| (URSULA_ERR_SYNTH, e))?;
+    let wav_raw = active_vocoder
+        .vocode(&flow_out.mel, &flow_out.f0_hz, params.seed)
+        .map_err(|e| (URSULA_ERR_SYNTH, e))?;
+
+    let sr = active_vocoder.header.sample_rate as u32;
+    let (proc_l, opt_r) = presets::apply_slider_dsp(&wav_raw, sr, &sliders);
+    if let Some(proc_r) = opt_r {
+        write_wav_stereo_format(out_wav_str, &proc_l, &proc_r, sr, WavFormat::Pcm16)
+            .map_err(|e| (URSULA_ERR_IO, e))?;
+    } else {
+        write_wav_mono_format(out_wav_str, &proc_l, sr, WavFormat::Pcm16)
+            .map_err(|e| (URSULA_ERR_IO, e))?;
+    }
+    Ok(())
+}
+
 /// Runs full in-process `VOXFLOW2` + `VOXVOC01`/`VOXVOC02` synthesis with optional `URSHELL1`
-/// voice shell, preset vault lookup, and deterministic prompt-to-sliders modifiers, applies the
-/// `presets::apply_slider_dsp` post-DSP chain, and writes a 48 kHz 16-bit PCM WAV file.
+/// voice shell (including embedded `URSLORA1` weight folding), preset vault lookup, and
+/// deterministic prompt-to-sliders modifiers, applies the `presets::apply_slider_dsp` post-DSP
+/// chain, and writes a 48 kHz 16-bit PCM WAV file.
 ///
 /// Returns `0` (`URSULA_OK`) on success, or a negative error code with details in `err_buf`.
 #[no_mangle]
@@ -336,120 +501,23 @@ pub extern "C" fn ursula_engine_sing_wav(
     err_buf: *mut c_char,
     err_cap: usize,
 ) -> i32 {
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), (i32, String)> {
+    let result = catch_unwind(AssertUnwindSafe(|| {
         clear_c_string(err_buf, err_cap);
-        if handle.is_null() {
-            return Err((URSULA_ERR_NULL_PTR, "engine handle is NULL".to_string()));
-        }
-        // SAFETY: Checked non-null; caller guarantees handle is live for the duration of the call.
-        let engine = unsafe { &*handle };
-
-        let lyrics_str = read_required_cstr(lyrics, "lyrics")?;
-        let midi_str = read_required_cstr(midi_csv, "midi_csv")?;
-        let out_wav_str = read_required_cstr(out_wav_path, "out_wav_path")?;
-        let shell_opt = read_optional_cstr(shell_path, "shell_path")?;
-        let preset_opt = read_optional_cstr(preset_id, "preset_id")?;
-        let prompt_opt = read_optional_cstr(prompt, "prompt")?;
-
-        let sid = singer_id as usize;
-        if sid >= engine.flow.header.n_singers {
-            return Err((
-                URSULA_ERR_INVALID_ARG,
-                format!(
-                    "singer_id {} out of range (model n_singers={})",
-                    sid, engine.flow.header.n_singers
-                ),
-            ));
-        }
-        if !tempo.is_finite() || tempo <= 0.0 {
-            return Err((
-                URSULA_ERR_INVALID_ARG,
-                format!("tempo must be finite and > 0 (got {tempo})"),
-            ));
-        }
-        if !breath.is_finite() || !tension.is_finite() || !clean_studio.is_finite() {
-            return Err((
-                URSULA_ERR_INVALID_ARG,
-                "breath, tension, and clean_studio must be finite floats".to_string(),
-            ));
-        }
-
-        let score = align_lyrics_and_midi(lyrics_str, midi_str, tempo.max(20.0))
-            .map_err(|e| (URSULA_ERR_INVALID_ARG, e))?;
-
-        let loaded_shell = if let Some(sp) = shell_opt {
-            Some(load_shell(Path::new(sp)).map_err(|e| (URSULA_ERR_MODEL_LOAD, e))?)
-        } else {
-            None
-        };
-        let singer_blend = loaded_shell
-            .as_ref()
-            .map(|sh| sh.singer_blend.clone())
-            .unwrap_or_default();
-
-        let base_sliders = if let Some(pid) = preset_opt {
-            let vault_path = resolve_presets_vault_path(engine.model_dir.as_deref())
-                .map_err(|e| (URSULA_ERR_MODEL_LOAD, e))?;
-            let vault = PresetVault::load_from_file(&vault_path)
-                .map_err(|e| (URSULA_ERR_MODEL_LOAD, e))?;
-            let preset = vault.find_by_id_or_name(pid).ok_or_else(|| {
-                (
-                    URSULA_ERR_MODEL_LOAD,
-                    format!("unknown preset '{pid}' in '{}'", vault_path.display()),
-                )
-            })?;
-            preset.sliders.clone()
-        } else if let Some(sh) = &loaded_shell {
-            sh.sliders.clone()
-        } else {
-            SliderState {
-                breath: breath.clamp(0.0, 1.0),
-                tension: tension.clamp(-1.0, 1.0),
-                clean_studio: clean_studio.clamp(0.0, 1.0),
-                refine_steps: 8,
-                refine_sigma: 0.08,
-                ..SliderState::default()
-            }
-            .clamped()
-        };
-
-        let sliders = if let Some(p_str) = prompt_opt {
-            presets::compile_prompt_to_sliders(&base_sliders, p_str).0
-        } else {
-            base_sliders.clamped()
-        };
-
-        let params = Flow2Params {
-            singer_id: sid,
-            singer_blend,
-            seed: 42,
-            breath: sliders.breath,
-            tension: sliders.tension,
-            clean_studio: sliders.clean_studio,
-            refine_steps: sliders.refine_steps as usize,
-            refine_sigma: sliders.refine_sigma,
-            use_duration_net: true,
-        };
-
-        let flow_out = engine
-            .flow
-            .infer_score(&score, &params)
-            .map_err(|e| (URSULA_ERR_SYNTH, e))?;
-        let wav_raw = engine
-            .vocoder
-            .vocode(&flow_out.mel, &flow_out.f0_hz, params.seed)
-            .map_err(|e| (URSULA_ERR_SYNTH, e))?;
-
-        let sr = engine.vocoder.header.sample_rate as u32;
-        let (proc_l, opt_r) = presets::apply_slider_dsp(&wav_raw, sr, &sliders);
-        if let Some(proc_r) = opt_r {
-            write_wav_stereo_format(out_wav_str, &proc_l, &proc_r, sr, WavFormat::Pcm16)
-                .map_err(|e| (URSULA_ERR_IO, e))?;
-        } else {
-            write_wav_mono_format(out_wav_str, &proc_l, sr, WavFormat::Pcm16)
-                .map_err(|e| (URSULA_ERR_IO, e))?;
-        }
-        Ok(())
+        sing_wav_inner(
+            handle,
+            singer_id,
+            lyrics,
+            midi_csv,
+            tempo,
+            breath,
+            tension,
+            None,
+            clean_studio,
+            shell_path,
+            preset_id,
+            prompt,
+            out_wav_path,
+        )
     }));
 
     match result {
@@ -460,6 +528,66 @@ pub extern "C" fn ursula_engine_sing_wav(
         }
         Err(_) => {
             write_c_string(err_buf, err_cap, "internal panic in ursula_engine_sing_wav");
+            URSULA_ERR_PANIC
+        }
+    }
+}
+
+/// Extended 6-slider in-process synthesis entry point for native hosts (SwiftUI `UrsulaGlass`,
+/// AU/VST3, Moan). Drives all 6 expression sliders (`breath`, `tension`, `chest`, `air`,
+/// `brightness`, `fry`) plus `clean_studio` with **0 ms reload**, and folds any embedded
+/// `URSLORA1` adapters from `shell_path` without mutating the preloaded vocoder.
+///
+/// Returns `0` (`URSULA_OK`) on success, or a negative error code with details in `err_buf`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn ursula_engine_sing_wav_ex(
+    handle: *const UrsulaEngineHandle,
+    singer_id: u32,
+    lyrics: *const c_char,
+    midi_csv: *const c_char,
+    tempo: f32,
+    breath: f32,
+    tension: f32,
+    chest: f32,
+    air: f32,
+    brightness: f32,
+    fry: f32,
+    clean_studio: f32,
+    shell_path: *const c_char,
+    preset_id: *const c_char,
+    prompt: *const c_char,
+    out_wav_path: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        clear_c_string(err_buf, err_cap);
+        sing_wav_inner(
+            handle,
+            singer_id,
+            lyrics,
+            midi_csv,
+            tempo,
+            breath,
+            tension,
+            Some((chest, air, brightness, fry)),
+            clean_studio,
+            shell_path,
+            preset_id,
+            prompt,
+            out_wav_path,
+        )
+    }));
+
+    match result {
+        Ok(Ok(())) => URSULA_OK,
+        Ok(Err((code, msg))) => {
+            write_c_string(err_buf, err_cap, &msg);
+            code
+        }
+        Err(_) => {
+            write_c_string(err_buf, err_cap, "internal panic in ursula_engine_sing_wav_ex");
             URSULA_ERR_PANIC
         }
     }
@@ -673,6 +801,30 @@ mod tests {
             err.len(),
         );
         assert_eq!(rc, URSULA_ERR_NULL_PTR);
+        assert!(buf_to_string(&err).contains("NULL"));
+
+        // Extended 6-slider sing with NULL handle must return URSULA_ERR_NULL_PTR.
+        let rc_ex = ursula_engine_sing_wav_ex(
+            ptr::null(),
+            0,
+            ptr::null(),
+            ptr::null(),
+            120.0,
+            0.2,
+            0.0,
+            0.3,
+            0.4,
+            0.1,
+            0.05,
+            1.0,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_ex, URSULA_ERR_NULL_PTR);
         assert!(buf_to_string(&err).contains("NULL"));
 
         // Prompt-to-sliders with NULL prompt or NULL output buffer.

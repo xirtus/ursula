@@ -28,8 +28,11 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
 
-use crate::f16::{read_f16_vec, read_f32_vec, read_u32, write_f16_slice, write_f32_slice};
+use crate::f16::{
+    f16_to_f32, f32_to_f16, read_f16_vec, read_f32_vec, read_u32, write_f16_slice, write_f32_slice,
+};
 use crate::nn::{Conv1d, LayerNorm, Rng};
+use crate::osing::sha256;
 
 pub const VOXVOC01_MAGIC: &[u8; 8] = b"VOXVOC01";
 pub const VOXVOC02_MAGIC: &[u8; 8] = b"VOXVOC02";
@@ -42,6 +45,21 @@ pub const FLAG_CARRIER_COVERAGE_MASK: u32 = 1 << 0;
 /// Enable power-conserving harmonic/noise residual weighting using raised-cosine coverage mask
 /// (`w_h = sqrt(alpha * mask_cov)`, `w_n = sqrt(1 - alpha * mask_cov)`).
 pub const FLAG_NOISE_RESIDUAL_WEIGHT: u32 = 1 << 1;
+
+/// Magic header for self-verifying FP16 Rank-r LoRA adapter containers (`URSLORA1`).
+pub const URSLORA1_MAGIC: &[u8; 8] = b"URSLORA1";
+/// Supported `URSLORA1` container format version.
+pub const URSLORA1_VERSION: u32 = 1;
+/// Exact byte size of `URSLORA1` header (`<8sIIfIIIII`).
+pub const URSLORA1_HEADER_BYTES: usize = 40;
+/// Exact byte size of each `URSLORA1` adapter record header (`<IIII`).
+pub const URSLORA1_RECORD_BYTES: usize = 16;
+/// Exact byte size of trailing raw SHA-256 integrity digest.
+pub const URSLORA1_FOOTER_BYTES: usize = 32;
+/// Target layer ID for `ConvNeXtBlock::pwconv1`.
+pub const URSLORA1_LAYER_PWCONV1: u32 = 0;
+/// Target layer ID for `ConvNeXtBlock::pwconv2`.
+pub const URSLORA1_LAYER_PWCONV2: u32 = 1;
 
 const HARMONIC_LEAKAGE_FLOOR_RATIO: f32 = 1e-3;
 const DEFAULT_COVERAGE_FADE_HZ: f32 = 500.0;
@@ -1978,6 +1996,415 @@ impl VoxVocosModel {
         }
         Ok(wav)
     }
+
+    /// Fold a verified [`UrsLora1`] adapter container directly into this vocoder's ConvNeXt
+    /// `pwconv1`/`pwconv2` weights (`W' = W + (alpha / r) * B @ A`) for **0 extra inference FLOPs**.
+    ///
+    /// Transactional: validates every record's block index, layer target, and dimensions before
+    /// modifying any weight.
+    pub fn apply_urslora1(&mut self, lora: &UrsLora1) -> Result<(), String> {
+        let h = &lora.header;
+        if h.dim != self.header.dim
+            || h.hidden_dim != self.header.hidden_dim
+            || h.n_blocks != self.header.n_blocks
+        {
+            return Err(format!(
+                "URSLORA1 architecture mismatch: lora(dim={}, hidden_dim={}, n_blocks={}) != vocoder(dim={}, hidden_dim={}, n_blocks={})",
+                h.dim,
+                h.hidden_dim,
+                h.n_blocks,
+                self.header.dim,
+                self.header.hidden_dim,
+                self.header.n_blocks
+            ));
+        }
+        if h.rank == 0 || !h.alpha.is_finite() || h.alpha <= 0.0 {
+            return Err(format!(
+                "URSLORA1 invalid rank={} or alpha={}",
+                h.rank, h.alpha
+            ));
+        }
+
+        // Pre-validate every record before mutating any weights.
+        for (idx, rec) in lora.records.iter().enumerate() {
+            if rec.block_idx >= self.blocks.len() {
+                return Err(format!(
+                    "URSLORA1 record[{idx}] block_idx={} out of range (n_blocks={})",
+                    rec.block_idx,
+                    self.blocks.len()
+                ));
+            }
+            let target = match rec.layer_id {
+                URSLORA1_LAYER_PWCONV1 => &self.blocks[rec.block_idx].pwconv1,
+                URSLORA1_LAYER_PWCONV2 => &self.blocks[rec.block_idx].pwconv2,
+                other => {
+                    return Err(format!(
+                        "URSLORA1 record[{idx}] unsupported layer_id={other} (expected 0=pwconv1 or 1=pwconv2)"
+                    ));
+                }
+            };
+            if rec.in_features != target.in_features || rec.out_features != target.out_features {
+                return Err(format!(
+                    "URSLORA1 record[{idx}] block={} layer={} shape ({} -> {}) != target ({} -> {})",
+                    rec.block_idx,
+                    rec.layer_id,
+                    rec.in_features,
+                    rec.out_features,
+                    target.in_features,
+                    target.out_features
+                ));
+            }
+            let expected_a = h
+                .rank
+                .checked_mul(rec.in_features)
+                .ok_or_else(|| "URSLORA1 A tensor length overflow".to_string())?;
+            let expected_b = rec
+                .out_features
+                .checked_mul(h.rank)
+                .ok_or_else(|| "URSLORA1 B tensor length overflow".to_string())?;
+            if rec.lora_a.len() != expected_a || rec.lora_b.len() != expected_b {
+                return Err(format!(
+                    "URSLORA1 record[{idx}] tensor length mismatch: A={} (expected {}), B={} (expected {})",
+                    rec.lora_a.len(),
+                    expected_a,
+                    rec.lora_b.len(),
+                    expected_b
+                ));
+            }
+        }
+
+        let rank = h.rank;
+        let scale = h.alpha / (rank as f32);
+
+        for rec in &lora.records {
+            let target = match rec.layer_id {
+                URSLORA1_LAYER_PWCONV1 => &mut self.blocks[rec.block_idx].pwconv1,
+                URSLORA1_LAYER_PWCONV2 => &mut self.blocks[rec.block_idx].pwconv2,
+                _ => continue,
+            };
+            let in_f = rec.in_features;
+            let out_f = rec.out_features;
+            let a = &rec.lora_a;
+            let b = &rec.lora_b;
+
+            // Contiguous inner loop over `in_f` auto-vectorizes cleanly; skipping `b_ok == 0.0`
+            // guarantees bit-exact identity when `B` is zero-initialized.
+            for o in 0..out_f {
+                let w_row = &mut target.weight[o * in_f..(o + 1) * in_f];
+                let b_row = &b[o * rank..(o + 1) * rank];
+                for k in 0..rank {
+                    let b_ok = b_row[k] * scale;
+                    if b_ok != 0.0 {
+                        let a_row = &a[k * in_f..(k + 1) * in_f];
+                        for i in 0..in_f {
+                            w_row[i] += b_ok * a_row[i];
+                        }
+                    }
+                }
+            }
+
+            if !target.weight.iter().all(|v| v.is_finite()) {
+                return Err(format!(
+                    "URSLORA1 fold produced non-finite weight in block {} layer {}",
+                    rec.block_idx, rec.layer_id
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Parse, SHA-256 verify, and fold raw `URSLORA1` bytes into this vocoder in place.
+    pub fn apply_urslora1_bytes(&mut self, lora_bytes: &[u8]) -> Result<(), String> {
+        let lora = UrsLora1::from_bytes(lora_bytes)?;
+        self.apply_urslora1(&lora)
+    }
+
+    /// Return a cloned `VoxVocosModel` with verified `URSLORA1` adapters folded into its
+    /// ConvNeXt `pwconv1`/`pwconv2` weights, leaving `self` completely untouched.
+    pub fn with_urslora1(&self, lora_bytes: &[u8]) -> Result<Self, String> {
+        let lora = UrsLora1::from_bytes(lora_bytes)?;
+        let mut cloned = self.clone();
+        cloned.apply_urslora1(&lora)?;
+        Ok(cloned)
+    }
+
+    /// Decode, SHA-256 verify, and fold one or more `URSHELL1.lora_blocks` entries (supporting
+    /// both `urslora1:...:b64:<base64>` and raw base64) into a cloned `VoxVocosModel`,
+    /// leaving `self` completely untouched.
+    pub fn with_urslora1_entries(&self, entries: &[String]) -> Result<Self, String> {
+        let mut decoded = Vec::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.trim().is_empty() {
+                continue;
+            }
+            let raw = crate::shell::decode_urslora1_block_entry(entry)
+                .map_err(|e| format!("lora_blocks[{idx}]: {e}"))?;
+            let lora = UrsLora1::from_bytes(&raw)
+                .map_err(|e| format!("lora_blocks[{idx}]: {e}"))?;
+            decoded.push(lora);
+        }
+        let mut cloned = self.clone();
+        for lora in &decoded {
+            cloned.apply_urslora1(lora)?;
+        }
+        Ok(cloned)
+    }
+}
+
+// ============================================================================
+// Self-Verifying `URSLORA1` FP16 Rank-r Adapter Container (Zero-Dep Pure Rust)
+// ============================================================================
+
+/// Exact 40-byte little-endian `URSLORA1` header (`<8sIIfIIIII`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UrsLora1Header {
+    pub version: u32,
+    pub rank: usize,
+    pub alpha: f32,
+    pub dim: usize,
+    pub hidden_dim: usize,
+    pub n_blocks: usize,
+    pub n_adapters: usize,
+    pub flags: u32,
+}
+
+/// Single FP16-decoded LoRA adapter record targeting a `ConvNeXtBlock` `pwconv1` or `pwconv2`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UrsLora1Record {
+    pub block_idx: usize,
+    pub layer_id: u32,
+    pub in_features: usize,
+    pub out_features: usize,
+    /// Row-major `[rank, in_features]` decoded from little-endian IEEE-754 binary16.
+    pub lora_a: Vec<f32>,
+    /// Row-major `[out_features, rank]` decoded from little-endian IEEE-754 binary16.
+    pub lora_b: Vec<f32>,
+}
+
+/// Parsed and SHA-256 verified `URSLORA1` binary container.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UrsLora1 {
+    pub header: UrsLora1Header,
+    pub records: Vec<UrsLora1Record>,
+    pub sha256: [u8; 32],
+}
+
+fn read_f16_finite_vec(data: &[u8], cursor: &mut usize, count: usize) -> Result<Vec<f32>, String> {
+    let n_bytes = count
+        .checked_mul(2)
+        .ok_or_else(|| "URSLORA1 FP16 byte length overflow".to_string())?;
+    let end = cursor
+        .checked_add(n_bytes)
+        .ok_or_else(|| "URSLORA1 cursor overflow".to_string())?;
+    if end > data.len() {
+        return Err(format!(
+            "URSLORA1 truncated tensor payload: need {n_bytes} bytes at offset {}, body len {}",
+            *cursor,
+            data.len()
+        ));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| format!("URSLORA1 failed to allocate {count} floats"))?;
+    let slice = &data[*cursor..end];
+    for ch in slice.chunks_exact(2) {
+        let bits = u16::from_le_bytes([ch[0], ch[1]]);
+        let v = f16_to_f32(bits);
+        if !v.is_finite() {
+            return Err("URSLORA1 contains non-finite (NaN/Inf) FP16 weight".to_string());
+        }
+        out.push(v);
+    }
+    *cursor = end;
+    Ok(out)
+}
+
+impl UrsLora1 {
+    /// Parse and strictly verify a `URSLORA1` binary blob (trailing 32-byte SHA-256 verified
+    /// FIRST via `crate::osing::sha256` before trusting any header field or weight).
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        let min_len = URSLORA1_HEADER_BYTES + URSLORA1_FOOTER_BYTES;
+        if data.len() < min_len {
+            return Err(format!(
+                "URSLORA1 payload too short: {} bytes (need >= {})",
+                data.len(),
+                min_len
+            ));
+        }
+
+        let body_len = data.len() - URSLORA1_FOOTER_BYTES;
+        let body = &data[..body_len];
+        let expected_digest = &data[body_len..];
+        let actual_digest = sha256(body);
+        if actual_digest.as_slice() != expected_digest {
+            return Err("URSLORA1 SHA-256 integrity mismatch".to_string());
+        }
+
+        if &body[0..8] != URSLORA1_MAGIC {
+            return Err(format!(
+                "invalid URSLORA1 magic: {:?} (expected {:?})",
+                &body[0..8],
+                URSLORA1_MAGIC
+            ));
+        }
+
+        let mut cur = 8usize;
+        let version = read_u32(body, &mut cur)?;
+        let rank_u32 = read_u32(body, &mut cur)?;
+        let alpha_bits = read_u32(body, &mut cur)?;
+        let alpha = f32::from_bits(alpha_bits);
+        let dim = read_u32(body, &mut cur)? as usize;
+        let hidden_dim = read_u32(body, &mut cur)? as usize;
+        let n_blocks = read_u32(body, &mut cur)? as usize;
+        let n_adapters = read_u32(body, &mut cur)? as usize;
+        let flags = read_u32(body, &mut cur)?;
+        debug_assert_eq!(cur, URSLORA1_HEADER_BYTES);
+
+        if version != URSLORA1_VERSION {
+            return Err(format!(
+                "unsupported URSLORA1 version {version} (expected {URSLORA1_VERSION})"
+            ));
+        }
+        let rank = rank_u32 as usize;
+        if rank == 0 {
+            return Err("invalid URSLORA1 rank == 0".to_string());
+        }
+        if !alpha.is_finite() || alpha <= 0.0 {
+            return Err(format!("invalid URSLORA1 alpha={alpha} (must be finite and > 0)"));
+        }
+        if dim == 0 || hidden_dim == 0 || n_blocks == 0 {
+            return Err(format!(
+                "invalid URSLORA1 zero dimension: dim={dim}, hidden_dim={hidden_dim}, n_blocks={n_blocks}"
+            ));
+        }
+
+        let rem_bytes = body_len.saturating_sub(cur);
+        if n_adapters > rem_bytes / URSLORA1_RECORD_BYTES {
+            return Err(format!(
+                "URSLORA1 n_adapters={n_adapters} exceeds remaining {rem_bytes} body bytes"
+            ));
+        }
+
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(n_adapters)
+            .map_err(|_| format!("URSLORA1 failed to allocate {n_adapters} adapter records"))?;
+
+        for idx in 0..n_adapters {
+            if cur + URSLORA1_RECORD_BYTES > body_len {
+                return Err(format!("truncated URSLORA1 record[{idx}] header"));
+            }
+            let block_idx = read_u32(body, &mut cur)? as usize;
+            let layer_id = read_u32(body, &mut cur)?;
+            let in_features = read_u32(body, &mut cur)? as usize;
+            let out_features = read_u32(body, &mut cur)? as usize;
+
+            if layer_id != URSLORA1_LAYER_PWCONV1 && layer_id != URSLORA1_LAYER_PWCONV2 {
+                return Err(format!(
+                    "URSLORA1 record[{idx}] invalid layer_id={layer_id} (expected 0 or 1)"
+                ));
+            }
+            if in_features == 0 || out_features == 0 {
+                return Err(format!(
+                    "URSLORA1 record[{idx}] invalid zero features: in={in_features}, out={out_features}"
+                ));
+            }
+            let n_a = rank
+                .checked_mul(in_features)
+                .ok_or_else(|| format!("URSLORA1 record[{idx}] A size overflow"))?;
+            let n_b = out_features
+                .checked_mul(rank)
+                .ok_or_else(|| format!("URSLORA1 record[{idx}] B size overflow"))?;
+
+            let lora_a = read_f16_finite_vec(body, &mut cur, n_a)?;
+            let lora_b = read_f16_finite_vec(body, &mut cur, n_b)?;
+
+            records.push(UrsLora1Record {
+                block_idx,
+                layer_id,
+                in_features,
+                out_features,
+                lora_a,
+                lora_b,
+            });
+        }
+
+        if cur != body_len {
+            return Err(format!(
+                "trailing bytes in URSLORA1 payload: {} unread bytes",
+                body_len - cur
+            ));
+        }
+
+        Ok(Self {
+            header: UrsLora1Header {
+                version,
+                rank,
+                alpha,
+                dim,
+                hidden_dim,
+                n_blocks,
+                n_adapters,
+                flags,
+            },
+            records,
+            sha256: actual_digest,
+        })
+    }
+
+    /// Pack this `UrsLora1` into a self-verifying `URSLORA1` binary blob (FP16 weights + SHA-256 footer).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let h = &self.header;
+        if h.rank == 0 {
+            return Err("URSLORA1 rank must be > 0".to_string());
+        }
+        if !h.alpha.is_finite() || h.alpha <= 0.0 {
+            return Err(format!("URSLORA1 alpha must be finite and > 0, got {}", h.alpha));
+        }
+        let mut out = Vec::with_capacity(URSLORA1_HEADER_BYTES + URSLORA1_FOOTER_BYTES);
+        out.extend_from_slice(URSLORA1_MAGIC);
+        out.extend_from_slice(&h.version.to_le_bytes());
+        out.extend_from_slice(&(h.rank as u32).to_le_bytes());
+        out.extend_from_slice(&h.alpha.to_bits().to_le_bytes());
+        out.extend_from_slice(&(h.dim as u32).to_le_bytes());
+        out.extend_from_slice(&(h.hidden_dim as u32).to_le_bytes());
+        out.extend_from_slice(&(h.n_blocks as u32).to_le_bytes());
+        out.extend_from_slice(&(self.records.len() as u32).to_le_bytes());
+        out.extend_from_slice(&h.flags.to_le_bytes());
+        debug_assert_eq!(out.len(), URSLORA1_HEADER_BYTES);
+
+        for (idx, rec) in self.records.iter().enumerate() {
+            let n_a = h
+                .rank
+                .checked_mul(rec.in_features)
+                .ok_or_else(|| "URSLORA1 A size overflow".to_string())?;
+            let n_b = rec
+                .out_features
+                .checked_mul(h.rank)
+                .ok_or_else(|| "URSLORA1 B size overflow".to_string())?;
+            if rec.lora_a.len() != n_a || rec.lora_b.len() != n_b {
+                return Err(format!("URSLORA1 record[{idx}] tensor length mismatch"));
+            }
+            if !rec.lora_a.iter().all(|v| v.is_finite()) || !rec.lora_b.iter().all(|v| v.is_finite()) {
+                return Err(format!("URSLORA1 record[{idx}] contains non-finite weight"));
+            }
+            out.extend_from_slice(&(rec.block_idx as u32).to_le_bytes());
+            out.extend_from_slice(&rec.layer_id.to_le_bytes());
+            out.extend_from_slice(&(rec.in_features as u32).to_le_bytes());
+            out.extend_from_slice(&(rec.out_features as u32).to_le_bytes());
+            for &v in &rec.lora_a {
+                out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+            }
+            for &v in &rec.lora_b {
+                out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+            }
+        }
+
+        let digest = sha256(&out);
+        out.extend_from_slice(&digest);
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -2413,5 +2840,265 @@ mod tests {
         assert!(w1.iter().chain(w2.iter()).chain(w2b.iter()).all(|v| v.is_finite()));
         assert!(max_abs_diff(&w1, &w2) > 1e-5, "v2 leakage floor should alter waveform vs v1");
         assert!(max_abs_diff(&w2, &w2b) > 1e-5, "noise residual weight should alter waveform");
+    }
+
+    #[test]
+    fn test_urslora1_zero_init_bit_exact_nonzero_shift_and_tamper_reject() {
+        let base = make_synthetic_vocos(
+            FLAG_CARRIER_COVERAGE_MASK | FLAG_NOISE_RESIDUAL_WEIGHT,
+            0,
+        );
+        let dim = base.header.dim;
+        let hidden_dim = base.header.hidden_dim;
+        let n_blocks = base.header.n_blocks;
+        let rank = 4usize;
+        let alpha = 8.0f32;
+
+        let n_frames = 12usize;
+        let mut mel = vec![-4.5f32; base.header.n_mels * n_frames];
+        for m in 0..base.header.n_mels {
+            for t in 0..n_frames {
+                mel[m * n_frames + t] = -5.0 + 0.03 * (m as f32) + 0.1 * (t as f32).sin();
+            }
+        }
+        let f0_hz: Vec<f32> = (0..n_frames)
+            .map(|t| if t < 2 { 0.0 } else { 220.0 })
+            .collect();
+        let base_wav = base.vocode(&mel, &f0_hz, 42).expect("base vocode");
+
+        // (a) Zero-init B = 0 must produce BIT-EXACT identical waveform to base VocosVocoder.
+        let mut rng = Rng::new(777);
+        let mut zero_records = Vec::new();
+        for b in 0..n_blocks {
+            zero_records.push(UrsLora1Record {
+                block_idx: b,
+                layer_id: URSLORA1_LAYER_PWCONV1,
+                in_features: dim,
+                out_features: hidden_dim,
+                lora_a: (0..rank * dim).map(|_| rng.randn() * 0.1).collect(),
+                lora_b: vec![0.0f32; hidden_dim * rank],
+            });
+            zero_records.push(UrsLora1Record {
+                block_idx: b,
+                layer_id: URSLORA1_LAYER_PWCONV2,
+                in_features: hidden_dim,
+                out_features: dim,
+                lora_a: (0..rank * hidden_dim).map(|_| rng.randn() * 0.1).collect(),
+                lora_b: vec![0.0f32; dim * rank],
+            });
+        }
+        let zero_lora = UrsLora1 {
+            header: UrsLora1Header {
+                version: URSLORA1_VERSION,
+                rank,
+                alpha,
+                dim,
+                hidden_dim,
+                n_blocks,
+                n_adapters: zero_records.len(),
+                flags: 0,
+            },
+            records: zero_records,
+            sha256: [0u8; 32],
+        };
+        let zero_bytes = zero_lora.to_bytes().expect("pack zero-B URSLORA1");
+        let folded_zero = base.with_urslora1(&zero_bytes).expect("fold zero-B URSLORA1");
+        let zero_wav = folded_zero.vocode(&mel, &f0_hz, 42).expect("zero-B vocode");
+        assert_eq!(base_wav.len(), zero_wav.len());
+        for (i, (&a, &b)) in base_wav.iter().zip(zero_wav.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "zero-init B sample {i} must be bit-exact identical ({a} vs {b})"
+            );
+        }
+
+        // (b) Non-zero A, B produces finite, deterministically shifted output and leaves base untouched.
+        let mut nz_records = Vec::new();
+        for b in 0..n_blocks {
+            nz_records.push(UrsLora1Record {
+                block_idx: b,
+                layer_id: URSLORA1_LAYER_PWCONV1,
+                in_features: dim,
+                out_features: hidden_dim,
+                lora_a: (0..rank * dim).map(|_| rng.randn() * 0.35).collect(),
+                lora_b: (0..hidden_dim * rank).map(|_| rng.randn() * 0.35).collect(),
+            });
+            nz_records.push(UrsLora1Record {
+                block_idx: b,
+                layer_id: URSLORA1_LAYER_PWCONV2,
+                in_features: hidden_dim,
+                out_features: dim,
+                lora_a: (0..rank * hidden_dim).map(|_| rng.randn() * 0.35).collect(),
+                lora_b: (0..dim * rank).map(|_| rng.randn() * 0.35).collect(),
+            });
+        }
+        let nz_lora = UrsLora1 {
+            header: UrsLora1Header {
+                version: URSLORA1_VERSION,
+                rank,
+                alpha,
+                dim,
+                hidden_dim,
+                n_blocks,
+                n_adapters: nz_records.len(),
+                flags: 0,
+            },
+            records: nz_records,
+            sha256: [0u8; 32],
+        };
+        let nz_bytes = nz_lora.to_bytes().expect("pack non-zero URSLORA1");
+        let folded_nz = base.with_urslora1(&nz_bytes).expect("fold non-zero URSLORA1");
+        let nz_wav_1 = folded_nz.vocode(&mel, &f0_hz, 42).expect("non-zero vocode 1");
+        let nz_wav_2 = folded_nz.vocode(&mel, &f0_hz, 42).expect("non-zero vocode 2");
+        assert!(nz_wav_1.iter().all(|v| v.is_finite()));
+        assert_eq!(nz_wav_1, nz_wav_2, "folded vocoder must be deterministic");
+        let shift_diff = max_abs_diff(&base_wav, &nz_wav_1);
+        assert!(
+            shift_diff > 1e-4,
+            "non-zero LoRA must shift synthesized waveform (got max_abs_diff={shift_diff})"
+        );
+        // Base model must remain bit-exact untouched!
+        let base_wav_after = base.vocode(&mel, &f0_hz, 42).expect("base vocode after");
+        assert_eq!(base_wav, base_wav_after);
+
+        // (c) Tampered 1-bit flip in URSLORA1 payload (header, tensor weight, and footer) must fail
+        //     SHA-256 verification cleanly with Err (zero panic!).
+        for flip_pos in [12usize, URSLORA1_HEADER_BYTES + 20, nz_bytes.len() - 1] {
+            let mut tampered = nz_bytes.clone();
+            tampered[flip_pos] ^= 0x01;
+            let err = base
+                .with_urslora1(&tampered)
+                .expect_err("1-bit flipped URSLORA1 must fail SHA-256");
+            assert!(
+                err.contains("SHA-256"),
+                "expected SHA-256 mismatch error at byte {flip_pos}, got: {err}"
+            );
+        }
+
+        // (d) Reject non-finite FP16 (NaN) even with recomputed SHA-256.
+        let mut nan_blob = nz_bytes.clone();
+        let body_len = nan_blob.len() - URSLORA1_FOOTER_BYTES;
+        let w_off = URSLORA1_HEADER_BYTES + URSLORA1_RECORD_BYTES;
+        nan_blob[w_off..w_off + 2].copy_from_slice(&0x7E00u16.to_le_bytes()); // FP16 qNaN
+        let new_digest = sha256(&nan_blob[..body_len]);
+        nan_blob[body_len..].copy_from_slice(&new_digest);
+        let nan_err = base
+            .with_urslora1(&nan_blob)
+            .expect_err("NaN FP16 weight must be rejected");
+        assert!(nan_err.contains("non-finite"), "got: {nan_err}");
+    }
+
+    #[test]
+    fn test_urslora1_full_scale_fold_latency() {
+        // Full VOXVOC02 scale: dim=384, hidden_dim=1152, n_blocks=10, rank=16 (20 adapters).
+        let dim = 384usize;
+        let hidden_dim = 1152usize;
+        let n_blocks = 10usize;
+        let rank = 16usize;
+        let header = VoxVocosHeader {
+            dim,
+            hidden_dim,
+            n_blocks,
+            n_fft: 64,
+            hop_length: 16,
+            head_out_dim: 4 * 33,
+            flags: FLAG_CARRIER_COVERAGE_MASK | FLAG_NOISE_RESIDUAL_WEIGHT,
+            ..VoxVocosHeader::default()
+        };
+        let make_lin = |inf: usize, outf: usize| Linear {
+            in_features: inf,
+            out_features: outf,
+            weight: vec![0.01f32; outf * inf],
+            bias: vec![0.0f32; outf],
+        };
+        let make_ln = |ch: usize| LayerNorm {
+            channels: ch,
+            eps: VOCOS_LN_EPS,
+            weight: vec![1.0; ch],
+            bias: vec![0.0; ch],
+        };
+        let mut model = VoxVocosModel {
+            header: header.clone(),
+            mel_mean: vec![-5.0; header.n_mels],
+            mel_std: vec![2.0; header.n_mels],
+            embed_conv: Conv1d {
+                c_in: header.in_channels,
+                c_out: dim,
+                kernel_size: 7,
+                stride: 1,
+                padding: 3,
+                dilation: 1,
+                weight: vec![0.0; dim * header.in_channels * 7],
+                bias: vec![0.0; dim],
+            },
+            embed_norm: make_ln(dim),
+            blocks: (0..n_blocks)
+                .map(|_| ConvNeXtBlock {
+                    dwconv: DepthwiseConv1d {
+                        channels: dim,
+                        kernel_size: 7,
+                        padding: 3,
+                        weight: vec![0.0; dim * 7],
+                        bias: vec![0.0; dim],
+                    },
+                    norm: make_ln(dim),
+                    pwconv1: make_lin(dim, hidden_dim),
+                    pwconv2: make_lin(hidden_dim, dim),
+                    gamma: vec![0.01; dim],
+                })
+                .collect(),
+            final_norm: make_ln(dim),
+            head: make_lin(dim, header.head_out_dim),
+        };
+
+        let mut records = Vec::with_capacity(n_blocks * 2);
+        for b in 0..n_blocks {
+            records.push(UrsLora1Record {
+                block_idx: b,
+                layer_id: URSLORA1_LAYER_PWCONV1,
+                in_features: dim,
+                out_features: hidden_dim,
+                lora_a: vec![0.02f32; rank * dim],
+                lora_b: vec![0.01f32; hidden_dim * rank],
+            });
+            records.push(UrsLora1Record {
+                block_idx: b,
+                layer_id: URSLORA1_LAYER_PWCONV2,
+                in_features: hidden_dim,
+                out_features: dim,
+                lora_a: vec![0.02f32; rank * hidden_dim],
+                lora_b: vec![0.01f32; dim * rank],
+            });
+        }
+        let lora = UrsLora1 {
+            header: UrsLora1Header {
+                version: URSLORA1_VERSION,
+                rank,
+                alpha: 16.0,
+                dim,
+                hidden_dim,
+                n_blocks,
+                n_adapters: records.len(),
+                flags: 0,
+            },
+            records,
+            sha256: [0u8; 32],
+        };
+        let bytes = lora.to_bytes().expect("pack full-scale URSLORA1");
+        let t0 = std::time::Instant::now();
+        model
+            .apply_urslora1_bytes(&bytes)
+            .expect("apply full-scale URSLORA1");
+        let fold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "URSLORA1 full-scale (10 blocks x 2, rank=16, {} bytes) parse+verify+fold: {:.2} ms",
+            bytes.len(),
+            fold_ms
+        );
+        // Verify exact mathematical delta: 0.01 + (16/16) * (16 * 0.01 * 0.02) = 0.0132
+        let expected = 0.01f32 + 16.0 * (f16_to_f32(f32_to_f16(0.01)) * f16_to_f32(f32_to_f16(0.02)));
+        assert!((model.blocks[0].pwconv1.weight[0] - expected).abs() < 1e-5);
+        assert!((model.blocks[9].pwconv2.weight[0] - expected).abs() < 1e-5);
     }
 }

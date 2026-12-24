@@ -873,6 +873,168 @@ impl UrsulaShell {
             .map(|&(id, _)| id)
             .unwrap_or(0)
     }
+
+    /// Decode and SHA-256 verify all embedded `URSLORA1` entries in `self.lora_blocks`.
+    pub fn decode_urslora1_blocks(&self) -> Result<Vec<Vec<u8>>, String> {
+        let mut out = Vec::new();
+        for (idx, entry) in self.lora_blocks.iter().enumerate() {
+            if entry.trim().is_empty() {
+                continue;
+            }
+            let raw = decode_urslora1_block_entry(entry)
+                .map_err(|e| format!("lora_blocks[{idx}]: {e}"))?;
+            out.push(raw);
+        }
+        Ok(out)
+    }
+}
+
+/// Zero-dependency RFC 4648 standard Base64 decoder (zero `unwrap()`, ignores ASCII whitespace).
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad_count = 0usize;
+    let mut saw_pad = false;
+
+    for &b in input.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            saw_pad = true;
+            pad_count += 1;
+            if pad_count > 2 {
+                return Err("invalid base64: more than two '=' padding bytes".to_string());
+            }
+            vals.push(0u8);
+            continue;
+        }
+        if saw_pad {
+            return Err("invalid base64: data character after '=' padding".to_string());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => {
+                return Err(format!("invalid base64 byte 0x{b:02x}"));
+            }
+        };
+        vals.push(v);
+    }
+
+    if vals.is_empty() {
+        return Ok(Vec::new());
+    }
+    if vals.len() % 4 != 0 {
+        return Err(format!(
+            "invalid base64 length {} (must be a multiple of 4)",
+            vals.len()
+        ));
+    }
+
+    let n_groups = vals.len() / 4;
+    let out_len = n_groups * 3 - pad_count;
+    let mut out = Vec::with_capacity(out_len);
+
+    for g in 0..n_groups {
+        let base = g * 4;
+        let a = vals[base] as u32;
+        let b = vals[base + 1] as u32;
+        let c = vals[base + 2] as u32;
+        let d = vals[base + 3] as u32;
+        let is_last = g + 1 == n_groups;
+
+        if is_last && pad_count == 2 {
+            if (b & 0x0F) != 0 {
+                return Err("invalid base64: non-zero trailing bits before '=='".to_string());
+            }
+            out.push(((a << 2) | (b >> 4)) as u8);
+        } else if is_last && pad_count == 1 {
+            if (c & 0x03) != 0 {
+                return Err("invalid base64: non-zero trailing bits before '='".to_string());
+            }
+            out.push(((a << 2) | (b >> 4)) as u8);
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+        } else {
+            out.push(((a << 2) | (b >> 4)) as u8);
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+            out.push((((c & 0x03) << 6) | d) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Zero-dependency RFC 4648 standard Base64 encoder.
+pub fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i + 3 <= data.len() {
+        let n = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8) | (data[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+        i += 3;
+    }
+    let rem = data.len() - i;
+    if rem == 1 {
+        let n = (data[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+/// Decode and SHA-256 verify a `URSLORA1` entry from `UrsulaShell.lora_blocks`.
+///
+/// Accepts both the self-describing `train_urshell_lora.py` format
+/// (`urslora1:r<rank>:a<alpha>:sha256:<hex16>:b64:<base64>`) and raw standard Base64.
+pub fn decode_urslora1_block_entry(entry: &str) -> Result<Vec<u8>, String> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return Err("empty URSLORA1 block entry".to_string());
+    }
+
+    let (b64_part, expected_sha_prefix) = if let Some(rest) = trimmed.strip_prefix("urslora1:") {
+        let (meta_part, b64) = rest
+            .split_once(":b64:")
+            .ok_or_else(|| "invalid urslora1 block entry: missing ':b64:' marker".to_string())?;
+        let sha_prefix = meta_part
+            .split(":sha256:")
+            .nth(1)
+            .map(|s| s.split(':').next().unwrap_or(""))
+            .filter(|s| !s.is_empty());
+        (b64, sha_prefix)
+    } else {
+        (trimmed, None)
+    };
+
+    let raw = base64_decode(b64_part)?;
+    let parsed = crate::vocos::UrsLora1::from_bytes(&raw)?;
+    if let Some(prefix) = expected_sha_prefix {
+        let mut hex = String::with_capacity(64);
+        for b in &parsed.sha256 {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        if !hex.starts_with(prefix) {
+            return Err(format!(
+                "URSLORA1 entry sha256 prefix mismatch: header says '{prefix}', actual '{hex}'"
+            ));
+        }
+    }
+    Ok(raw)
 }
 
 /// Load and strictly verify an `URSHELL1` `.shell` file from disk.
@@ -1157,5 +1319,72 @@ mod tests {
                 "malformed input must return Err: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_base64_and_urslora1_block_entry_roundtrip_and_tamper() {
+        // Base64 round-trip across padding cases (0, 1, 2, 3, 17 bytes)
+        for sample in [&b""[..], b"a", b"ab", b"abc", b"URSLORA1_test_123"] {
+            let enc = base64_encode(sample);
+            let dec = base64_decode(&enc).expect("base64_decode");
+            assert_eq!(dec, sample);
+        }
+        // Invalid base64 inputs must cleanly return Err (zero panic)
+        for bad in ["abc", "====", "a===", "ab=c", "ab$d", "AB=="] {
+            assert!(base64_decode(bad).is_err(), "bad base64 must fail: {bad:?}");
+        }
+
+        // Build a valid URSLORA1 payload and test both `urslora1:...:b64:...` and raw base64.
+        use crate::vocos::{
+            UrsLora1, UrsLora1Header, UrsLora1Record, URSLORA1_LAYER_PWCONV1, URSLORA1_VERSION,
+        };
+        let lora = UrsLora1 {
+            header: UrsLora1Header {
+                version: URSLORA1_VERSION,
+                rank: 2,
+                alpha: 4.0,
+                dim: 8,
+                hidden_dim: 16,
+                n_blocks: 1,
+                n_adapters: 1,
+                flags: 0,
+            },
+            records: vec![UrsLora1Record {
+                block_idx: 0,
+                layer_id: URSLORA1_LAYER_PWCONV1,
+                in_features: 8,
+                out_features: 16,
+                lora_a: vec![0.1f32; 2 * 8],
+                lora_b: vec![0.05f32; 16 * 2],
+            }],
+            sha256: [0u8; 32],
+        };
+        let raw = lora.to_bytes().expect("pack URSLORA1");
+        let sha_hex = sha256_hex(&raw[..raw.len() - 32]);
+        let b64 = base64_encode(&raw);
+        let tagged = format!("urslora1:r2:a4:sha256:{}:b64:{b64}", &sha_hex[..16]);
+
+        assert_eq!(
+            decode_urslora1_block_entry(&tagged).expect("tagged urslora1 decode"),
+            raw
+        );
+        assert_eq!(
+            decode_urslora1_block_entry(&b64).expect("raw base64 urslora1 decode"),
+            raw
+        );
+
+        // Tampered sha256 prefix must be rejected
+        let bad_prefix = format!("urslora1:r2:a4:sha256:0000000000000000:b64:{b64}");
+        assert!(decode_urslora1_block_entry(&bad_prefix).is_err());
+
+        // Tampered payload byte must be rejected by SHA-256
+        let mut tampered_raw = raw.clone();
+        tampered_raw[44] ^= 0x01;
+        let tampered_tagged = format!(
+            "urslora1:r2:a4:sha256:{}:b64:{}",
+            &sha_hex[..16],
+            base64_encode(&tampered_raw)
+        );
+        assert!(decode_urslora1_block_entry(&tampered_tagged).is_err());
     }
 }

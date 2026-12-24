@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -55,6 +56,14 @@ struct ExpressionSliders: Sendable, Equatable {
         if let v = payload.brightness { brightness = min(max(v, -1.0), 1.0) }
         if let v = payload.fry { fry = min(max(v, 0.0), 1.0) }
         if let m = payload.mode, !m.isEmpty { mode = m }
+    }
+
+    /// True when the 4 extended sliders (chest, air, brightness, fry) are at their Rust defaults.
+    var hasNeutralExtendedSliders: Bool {
+        abs(chest) < 0.005
+            && abs(air - 0.25) < 0.005
+            && abs(brightness) < 0.005
+            && abs(fry) < 0.005
     }
 }
 
@@ -286,6 +295,7 @@ enum EngineBridgeError: LocalizedError {
     case modelNotFound(String)
     case nonZeroExit(code: Int32, stderr: String)
     case invalidJSON(String)
+    case ffiError(String)
 
     var errorDescription: String? {
         switch self {
@@ -298,7 +308,394 @@ enum EngineBridgeError: LocalizedError {
             return trimmed.isEmpty ? "ursula exited with status \(code)" : trimmed
         case .invalidJSON(let detail):
             return "Failed to parse ursula JSON output: \(detail)"
+        case .ffiError(let detail):
+            return "Ursula FFI error: \(detail)"
         }
+    }
+}
+
+// MARK: - Native dlopen Zero-Reload FFI Actor
+
+private struct FFISingOutcome: Sendable {
+    let reloaded: Bool
+    let usedEx: Bool
+}
+
+private actor UrsulaFFIActor {
+    private static let statusOK: Int32 = 0
+    private static let statusBufferTooSmall: Int32 = -7
+
+    private typealias UrsulaVersionFn = @convention(c) () -> UnsafePointer<CChar>?
+    private typealias UrsulaEngineCreateFn = @convention(c) (
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafeMutablePointer<CChar>?,
+        size_t
+    ) -> OpaquePointer?
+    private typealias UrsulaEngineDestroyFn = @convention(c) (OpaquePointer?) -> Void
+    private typealias UrsulaEngineSingWavFn = @convention(c) (
+        OpaquePointer?,
+        UInt32,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        Float,
+        Float,
+        Float,
+        Float,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafeMutablePointer<CChar>?,
+        size_t
+    ) -> Int32
+    private typealias UrsulaEngineSingWavExFn = @convention(c) (
+        OpaquePointer?,
+        UInt32,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        Float,
+        Float,
+        Float,
+        Float,
+        Float,
+        Float,
+        Float,
+        Float,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafeMutablePointer<CChar>?,
+        size_t
+    ) -> Int32
+    private typealias UrsulaCloneShellJsonFn = @convention(c) (
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafeMutablePointer<CChar>?,
+        size_t
+    ) -> Int32
+    private typealias UrsulaPromptToSlidersJsonFn = @convention(c) (
+        UnsafePointer<CChar>?,
+        UnsafeMutablePointer<CChar>?,
+        size_t
+    ) -> Int32
+
+    private struct EngineKey: Equatable {
+        let flowPath: String
+        let vocoderPath: String
+    }
+
+    private struct SendableRawPointer: @unchecked Sendable {
+        let raw: UnsafeMutableRawPointer
+    }
+
+    private struct SendableOpaquePointer: @unchecked Sendable {
+        let raw: OpaquePointer
+    }
+
+    private let repoRoot: URL
+    private var didAttemptLoad: Bool = false
+    private var dylibHandle: SendableRawPointer?
+    private var loadedDylibPath: String?
+
+    private var fnVersion: UrsulaVersionFn?
+    private var fnCreate: UrsulaEngineCreateFn?
+    private var fnDestroy: UrsulaEngineDestroyFn?
+    private var fnSingWav: UrsulaEngineSingWavFn?
+    private var fnSingWavEx: UrsulaEngineSingWavExFn?
+    private var fnCloneShellJson: UrsulaCloneShellJsonFn?
+    private var fnPromptToSlidersJson: UrsulaPromptToSlidersJsonFn?
+
+    private var cachedKey: EngineKey?
+    private var cachedEngine: SendableOpaquePointer?
+
+    init(repoRoot: URL) {
+        self.repoRoot = repoRoot
+    }
+
+    deinit {
+        if let engine = cachedEngine?.raw, let destroy = fnDestroy {
+            destroy(engine)
+        }
+        if let handle = dylibHandle?.raw {
+            dlclose(handle)
+        }
+    }
+
+    private func ensureLoaded() -> Bool {
+        if dylibHandle != nil {
+            return true
+        }
+        if didAttemptLoad {
+            return false
+        }
+        didAttemptLoad = true
+
+        let candidates: [URL] = [
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks/libursula_engine.dylib"),
+            repoRoot.appendingPathComponent("crates/ursula-engine/target/release/libursula_engine.dylib")
+        ]
+
+        let fm = FileManager.default
+        for url in candidates {
+            let path = url.path
+            guard fm.fileExists(atPath: path) else { continue }
+            guard let handle = dlopen(path, RTLD_NOW | RTLD_LOCAL) else { continue }
+
+            guard let symVersion = dlsym(handle, "ursula_version"),
+                  let symCreate = dlsym(handle, "ursula_engine_create"),
+                  let symDestroy = dlsym(handle, "ursula_engine_destroy"),
+                  let symSingWav = dlsym(handle, "ursula_engine_sing_wav"),
+                  let symCloneShell = dlsym(handle, "ursula_clone_shell_json"),
+                  let symPrompt = dlsym(handle, "ursula_prompt_to_sliders_json")
+            else {
+                dlclose(handle)
+                continue
+            }
+
+            self.dylibHandle = SendableRawPointer(raw: handle)
+            self.loadedDylibPath = path
+            self.fnVersion = unsafeBitCast(symVersion, to: UrsulaVersionFn.self)
+            self.fnCreate = unsafeBitCast(symCreate, to: UrsulaEngineCreateFn.self)
+            self.fnDestroy = unsafeBitCast(symDestroy, to: UrsulaEngineDestroyFn.self)
+            self.fnSingWav = unsafeBitCast(symSingWav, to: UrsulaEngineSingWavFn.self)
+            self.fnCloneShellJson = unsafeBitCast(symCloneShell, to: UrsulaCloneShellJsonFn.self)
+            self.fnPromptToSlidersJson = unsafeBitCast(symPrompt, to: UrsulaPromptToSlidersJsonFn.self)
+
+            if let symSingWavEx = dlsym(handle, "ursula_engine_sing_wav_ex") {
+                self.fnSingWavEx = unsafeBitCast(symSingWavEx, to: UrsulaEngineSingWavExFn.self)
+            }
+            return true
+        }
+        return false
+    }
+
+    func canSingInProcess(sliders: ExpressionSliders, doubleTrack: Bool) -> Bool {
+        guard !doubleTrack, ensureLoaded() else { return false }
+        if fnSingWavEx != nil {
+            return true
+        }
+        return sliders.hasNeutralExtendedSliders
+    }
+
+    private func ensureEngine(flowPath: String, vocoderPath: String) throws -> (OpaquePointer, Bool) {
+        let key = EngineKey(flowPath: flowPath, vocoderPath: vocoderPath)
+        if cachedKey == key, let existing = cachedEngine?.raw {
+            return (existing, false)
+        }
+
+        if let old = cachedEngine?.raw {
+            fnDestroy?(old)
+            cachedEngine = nil
+            cachedKey = nil
+        }
+
+        guard let create = fnCreate else {
+            throw EngineBridgeError.ffiError("ursula_engine_create symbol unavailable")
+        }
+
+        var errBuf = [CChar](repeating: 0, count: 1024)
+        let handle: OpaquePointer? = flowPath.withCString { flowPtr in
+            vocoderPath.withCString { vocPtr in
+                errBuf.withUnsafeMutableBufferPointer { errPtr in
+                    create(flowPtr, vocPtr, errPtr.baseAddress, errPtr.count)
+                }
+            }
+        }
+
+        guard let validHandle = handle else {
+            let msg = Self.decodeCString(errBuf)
+            throw EngineBridgeError.ffiError(msg.isEmpty ? "failed to create resident engine handle" : msg)
+        }
+
+        cachedEngine = SendableOpaquePointer(raw: validHandle)
+        cachedKey = key
+        return (validHandle, true)
+    }
+
+    func singWav(
+        flowPath: String,
+        vocoderPath: String,
+        singerID: UInt32,
+        lyrics: String,
+        midiCSV: String,
+        tempo: Float,
+        sliders: ExpressionSliders,
+        cleanStudio: Float,
+        shellPath: String?,
+        presetID: String?,
+        prompt: String?,
+        outWavPath: String,
+        doubleTrack: Bool
+    ) throws -> FFISingOutcome? {
+        guard canSingInProcess(sliders: sliders, doubleTrack: doubleTrack) else {
+            return nil
+        }
+
+        let (engine, reloaded) = try ensureEngine(flowPath: flowPath, vocoderPath: vocoderPath)
+        var errBuf = [CChar](repeating: 0, count: 1024)
+
+        let usedEx: Bool
+        let status: Int32
+
+        if let singEx = fnSingWavEx {
+            usedEx = true
+            status = lyrics.withCString { lyricsPtr in
+                midiCSV.withCString { midiPtr in
+                    Self.withOptionalCString(shellPath) { shellPtr in
+                        Self.withOptionalCString(presetID) { presetPtr in
+                            Self.withOptionalCString(prompt) { promptPtr in
+                                outWavPath.withCString { outPtr in
+                                    errBuf.withUnsafeMutableBufferPointer { errPtr in
+                                        singEx(
+                                            engine,
+                                            singerID,
+                                            lyricsPtr,
+                                            midiPtr,
+                                            tempo,
+                                            Float(sliders.breath),
+                                            Float(sliders.tension),
+                                            Float(sliders.chest),
+                                            Float(sliders.air),
+                                            Float(sliders.brightness),
+                                            Float(sliders.fry),
+                                            cleanStudio,
+                                            shellPtr,
+                                            presetPtr,
+                                            promptPtr,
+                                            outPtr,
+                                            errPtr.baseAddress,
+                                            errPtr.count
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let sing = fnSingWav {
+            usedEx = false
+            status = lyrics.withCString { lyricsPtr in
+                midiCSV.withCString { midiPtr in
+                    Self.withOptionalCString(shellPath) { shellPtr in
+                        Self.withOptionalCString(presetID) { presetPtr in
+                            Self.withOptionalCString(prompt) { promptPtr in
+                                outWavPath.withCString { outPtr in
+                                    errBuf.withUnsafeMutableBufferPointer { errPtr in
+                                        sing(
+                                            engine,
+                                            singerID,
+                                            lyricsPtr,
+                                            midiPtr,
+                                            tempo,
+                                            Float(sliders.breath),
+                                            Float(sliders.tension),
+                                            cleanStudio,
+                                            shellPtr,
+                                            presetPtr,
+                                            promptPtr,
+                                            outPtr,
+                                            errPtr.baseAddress,
+                                            errPtr.count
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            return nil
+        }
+
+        guard status == Self.statusOK else {
+            let msg = Self.decodeCString(errBuf)
+            throw EngineBridgeError.ffiError(msg.isEmpty ? "synthesis failed (code \(status))" : msg)
+        }
+        return FFISingOutcome(reloaded: reloaded, usedEx: usedEx)
+    }
+
+    func cloneShellJSON(wavPath: String, name: String?, outShellPath: String) throws -> Data? {
+        guard ensureLoaded(), let cloneFn = fnCloneShellJson else {
+            return nil
+        }
+
+        for capacity in [65_536, 524_288] {
+            var jsonBuf = [CChar](repeating: 0, count: capacity)
+            let status: Int32 = wavPath.withCString { wavPtr in
+                Self.withOptionalCString(name) { namePtr in
+                    outShellPath.withCString { outPtr in
+                        jsonBuf.withUnsafeMutableBufferPointer { bufPtr in
+                            cloneFn(wavPtr, namePtr, outPtr, bufPtr.baseAddress, bufPtr.count)
+                        }
+                    }
+                }
+            }
+            if status == Self.statusBufferTooSmall {
+                continue
+            }
+            let jsonString = Self.decodeCString(jsonBuf)
+            guard status == Self.statusOK else {
+                throw EngineBridgeError.ffiError(
+                    jsonString.isEmpty ? "clone_shell failed (code \(status))" : jsonString
+                )
+            }
+            guard let data = jsonString.data(using: .utf8) else {
+                throw EngineBridgeError.invalidJSON("non-UTF8 clone shell JSON from FFI")
+            }
+            return data
+        }
+
+        throw EngineBridgeError.ffiError("clone_shell JSON exceeded 512 KiB buffer")
+    }
+
+    func promptToSlidersJSON(prompt: String) throws -> Data? {
+        guard ensureLoaded(), let promptFn = fnPromptToSlidersJson else {
+            return nil
+        }
+
+        for capacity in [16_384, 131_072] {
+            var jsonBuf = [CChar](repeating: 0, count: capacity)
+            let status: Int32 = prompt.withCString { promptPtr in
+                jsonBuf.withUnsafeMutableBufferPointer { bufPtr in
+                    promptFn(promptPtr, bufPtr.baseAddress, bufPtr.count)
+                }
+            }
+            if status == Self.statusBufferTooSmall {
+                continue
+            }
+            let jsonString = Self.decodeCString(jsonBuf)
+            guard status == Self.statusOK else {
+                throw EngineBridgeError.ffiError(
+                    jsonString.isEmpty ? "prompt_to_sliders failed (code \(status))" : jsonString
+                )
+            }
+            guard let data = jsonString.data(using: .utf8) else {
+                throw EngineBridgeError.invalidJSON("non-UTF8 prompt JSON from FFI")
+            }
+            return data
+        }
+
+        throw EngineBridgeError.ffiError("prompt_to_sliders JSON exceeded 128 KiB buffer")
+    }
+
+    private static func withOptionalCString<R>(
+        _ string: String?,
+        _ body: (UnsafePointer<CChar>?) throws -> R
+    ) rethrows -> R {
+        if let string, !string.isEmpty {
+            return try string.withCString(body)
+        }
+        return try body(nil)
+    }
+
+    private static func decodeCString(_ buffer: [CChar]) -> String {
+        let utf8Bytes = buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+        return String(decoding: utf8Bytes, as: UTF8.self)
     }
 }
 
@@ -391,6 +788,7 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
     @Published private(set) var duration: TimeInterval = 0.0
 
     private let executor = ProcessExecutor()
+    private let ffi: UrsulaFFIActor
     private var audioPlayer: AVAudioPlayer?
     private var meterTimer: Timer?
     private var smoothedLevel: Double = 0.0
@@ -398,6 +796,7 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
     override init() {
         let root = Self.discoverRepoRoot()
         self.repoRoot = root
+        self.ffi = UrsulaFFIActor(repoRoot: root)
         super.init()
         loadManifests()
     }
@@ -501,11 +900,6 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
         }
 
         let fm = FileManager.default
-        guard fm.isExecutableFile(atPath: binaryURL.path) else {
-            errorBanner = EngineBridgeError.binaryNotFound(binaryURL.path).localizedDescription
-            return nil
-        }
-
         let preset = selectedPreset
         let voiceID = preset?.voiceID ?? 0
         let flowModelName = preset?.modelFile ?? (voiceID >= 22 ? "ursula_flow2_29.bin" : "ursula_flow2_22.bin")
@@ -524,71 +918,112 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
         let outDir = fm.temporaryDirectory.appendingPathComponent("ursula-glass-renders", isDirectory: true)
         try? fm.createDirectory(at: outDir, withIntermediateDirectories: true)
         let outWAV = outDir.appendingPathComponent("ursula_\(Int(Date().timeIntervalSince1970 * 1000)).wav")
-
-        let posix = Locale(identifier: "en_US_POSIX")
-        let fmt3: (Double) -> String = { String(format: "%.3f", locale: posix, $0) }
-
-        var args: [String] = [
-            "sing",
-            flowURL.path,
-            vocoderURL.path,
-            String(voiceID),
-            trimmedLyrics,
-            trimmedMidi,
-            outWAV.path,
-            "--breath", fmt3(sliders.breath),
-            "--tension", fmt3(sliders.tension),
-            "--chest", fmt3(sliders.chest),
-            "--air", fmt3(sliders.air),
-            "--brightness", fmt3(sliders.brightness),
-            "--fry", fmt3(sliders.fry),
-            "--clean-studio", "1.0",
-            "--refine-steps", "0",
-            "--wav-format", "pcm16",
-            "--presets-file", presetsFileURL.path
-        ]
-
-        if activeShell == nil, let preset {
-            args.append(contentsOf: ["--preset", preset.id])
-        }
-
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedPrompt.isEmpty {
-            args.append(contentsOf: ["--prompt", trimmedPrompt])
-        }
+        let activeSliders = sliders
+        let activePresetID = activeShell == nil ? preset?.id : nil
+        let activeShellPath = activeShell?.shellPath
 
-        if let shell = activeShell {
-            args.append(contentsOf: ["--shell", shell.shellPath])
-        }
-
-        if doubleTrack {
-            args.append("--double-track")
+        let willUseFFI = await ffi.canSingInProcess(sliders: activeSliders, doubleTrack: doubleTrack)
+        if !willUseFFI {
+            guard fm.isExecutableFile(atPath: binaryURL.path) else {
+                errorBanner = EngineBridgeError.binaryNotFound(binaryURL.path).localizedDescription
+                return nil
+            }
         }
 
         isSynthesizing = true
         errorBanner = nil
-        statusText = "RENDERING · \(selectedVocoder.shortLabel)…"
+        statusText = willUseFFI
+            ? "RENDERING · \(selectedVocoder.shortLabel) · FFI…"
+            : "RENDERING · \(selectedVocoder.shortLabel)…"
 
         let start = CFAbsoluteTimeGetCurrent()
         do {
-            let output = try await executor.run(
-                executableURL: binaryURL,
-                arguments: args,
-                currentDirectoryURL: repoRoot
-            )
-            let elapsed = CFAbsoluteTimeGetCurrent() - start
+            var usedFFI = false
+            if willUseFFI,
+               let _ = try await ffi.singWav(
+                   flowPath: flowURL.path,
+                   vocoderPath: vocoderURL.path,
+                   singerID: UInt32(max(voiceID, 0)),
+                   lyrics: trimmedLyrics,
+                   midiCSV: trimmedMidi,
+                   tempo: 120.0,
+                   sliders: activeSliders,
+                   cleanStudio: 1.0,
+                   shellPath: activeShellPath,
+                   presetID: activePresetID,
+                   prompt: trimmedPrompt.isEmpty ? nil : trimmedPrompt,
+                   outWavPath: outWAV.path,
+                   doubleTrack: doubleTrack
+               ) {
+                usedFFI = true
+            } else {
+                guard fm.isExecutableFile(atPath: binaryURL.path) else {
+                    throw EngineBridgeError.binaryNotFound(binaryURL.path)
+                }
 
-            guard output.exitCode == 0 else {
-                let errStr = String(data: output.stderr, encoding: .utf8) ?? ""
-                throw EngineBridgeError.nonZeroExit(code: output.exitCode, stderr: errStr)
+                let posix = Locale(identifier: "en_US_POSIX")
+                let fmt3: (Double) -> String = { String(format: "%.3f", locale: posix, $0) }
+
+                var args: [String] = [
+                    "sing",
+                    flowURL.path,
+                    vocoderURL.path,
+                    String(voiceID),
+                    trimmedLyrics,
+                    trimmedMidi,
+                    outWAV.path,
+                    "--breath", fmt3(activeSliders.breath),
+                    "--tension", fmt3(activeSliders.tension),
+                    "--chest", fmt3(activeSliders.chest),
+                    "--air", fmt3(activeSliders.air),
+                    "--brightness", fmt3(activeSliders.brightness),
+                    "--fry", fmt3(activeSliders.fry),
+                    "--clean-studio", "1.0",
+                    "--refine-steps", "0",
+                    "--wav-format", "pcm16",
+                    "--presets-file", presetsFileURL.path
+                ]
+
+                if let activePresetID {
+                    args.append(contentsOf: ["--preset", activePresetID])
+                }
+
+                if !trimmedPrompt.isEmpty {
+                    args.append(contentsOf: ["--prompt", trimmedPrompt])
+                }
+
+                if let activeShellPath {
+                    args.append(contentsOf: ["--shell", activeShellPath])
+                }
+
+                if doubleTrack {
+                    args.append("--double-track")
+                }
+
+                let output = try await executor.run(
+                    executableURL: binaryURL,
+                    arguments: args,
+                    currentDirectoryURL: repoRoot
+                )
+
+                guard output.exitCode == 0 else {
+                    let errStr = String(data: output.stderr, encoding: .utf8) ?? ""
+                    throw EngineBridgeError.nonZeroExit(code: output.exitCode, stderr: errStr)
+                }
             }
 
+            let elapsed = CFAbsoluteTimeGetCurrent() - start
             let audioDuration = try loadAndPlay(url: outWAV)
             let rtf = audioDuration > 0.001 ? elapsed / audioDuration : 0.0
 
             self.lastRenderedWAV = outWAV
             self.lastRTF = rtf
-            self.statusText = String(format: "%.2fx RTF · %@ · %.2fs", rtf, selectedVocoder.shortLabel, audioDuration)
+            if usedFFI {
+                self.statusText = String(format: "%.2fx RTF · %@ · FFI · 0ms reload", rtf, selectedVocoder.shortLabel)
+            } else {
+                self.statusText = String(format: "%.2fx RTF · %@ · %.2fs", rtf, selectedVocoder.shortLabel, audioDuration)
+            }
             self.isSynthesizing = false
 
             return SynthesisResult(
@@ -613,11 +1048,6 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
         guard !isCloning else { return nil }
 
         let fm = FileManager.default
-        guard fm.isExecutableFile(atPath: binaryURL.path) else {
-            errorBanner = EngineBridgeError.binaryNotFound(binaryURL.path).localizedDescription
-            return nil
-        }
-
         let shellDir = fm.temporaryDirectory.appendingPathComponent("ursula-glass-shells", isDirectory: true)
         try? fm.createDirectory(at: shellDir, withIntermediateDirectories: true)
 
@@ -626,39 +1056,68 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
         let safeStem = rawLabel.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
         let outShell = shellDir.appendingPathComponent("\(safeStem)_\(Int(Date().timeIntervalSince1970)).shell")
 
-        let args = [
-            "clone-shell",
-            wavURL.path,
-            "--out", outShell.path,
-            "--name", rawLabel,
-            "--json"
-        ]
-
         isCloning = true
         errorBanner = nil
         statusText = "CLONING URSHELL1…"
 
+        let start = CFAbsoluteTimeGetCurrent()
         do {
-            let output = try await executor.run(
-                executableURL: binaryURL,
-                arguments: args,
-                currentDirectoryURL: repoRoot
-            )
+            let shellBody: CloneShellJSON.ShellBody
+            let resolvedOutPath: String
+            let resolvedSourceWav: String
+            let elapsedMs: Double
+            let usedFFI: Bool
 
-            guard output.exitCode == 0 else {
-                let errStr = String(data: output.stderr, encoding: .utf8) ?? ""
-                throw EngineBridgeError.nonZeroExit(code: output.exitCode, stderr: errStr)
+            if let ffiData = try await ffi.cloneShellJSON(
+                wavPath: wavURL.path,
+                name: rawLabel,
+                outShellPath: outShell.path
+            ) {
+                shellBody = try JSONDecoder().decode(CloneShellJSON.ShellBody.self, from: ffiData)
+                resolvedOutPath = outShell.path
+                resolvedSourceWav = wavURL.path
+                elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+                usedFFI = true
+            } else {
+                guard fm.isExecutableFile(atPath: binaryURL.path) else {
+                    throw EngineBridgeError.binaryNotFound(binaryURL.path)
+                }
+
+                let args = [
+                    "clone-shell",
+                    wavURL.path,
+                    "--out", outShell.path,
+                    "--name", rawLabel,
+                    "--json"
+                ]
+
+                let output = try await executor.run(
+                    executableURL: binaryURL,
+                    arguments: args,
+                    currentDirectoryURL: repoRoot
+                )
+
+                guard output.exitCode == 0 else {
+                    let errStr = String(data: output.stderr, encoding: .utf8) ?? ""
+                    throw EngineBridgeError.nonZeroExit(code: output.exitCode, stderr: errStr)
+                }
+
+                let decoded = try JSONDecoder().decode(CloneShellJSON.self, from: output.stdout)
+                shellBody = decoded.shell
+                resolvedOutPath = decoded.out
+                resolvedSourceWav = decoded.sourceWav
+                elapsedMs = decoded.elapsedMs
+                usedFFI = false
             }
 
-            let decoded = try JSONDecoder().decode(CloneShellJSON.self, from: output.stdout)
-            let fp = decoded.shell.fingerprint
+            let fp = shellBody.fingerprint
             let eIhStatus = fp.eIhStatus ?? Self.classifyEIh(
                 flatness: fp.eIhFlatness,
                 tiltDbPerOct: fp.eIhTiltDbPerOct
             )
 
             let blendDesc: String
-            if let blend = decoded.shell.singerBlend, !blend.isEmpty {
+            if let blend = shellBody.singerBlend, !blend.isEmpty {
                 blendDesc = blend.prefix(2).map {
                     String(format: "%@ %.0f%%", $0.singerSlug, $0.weight * 100.0)
                 }.joined(separator: " + ")
@@ -667,17 +1126,17 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
             }
 
             var calibratedSliders = sliders
-            if let sp = decoded.shell.sliders {
+            if let sp = shellBody.sliders {
                 calibratedSliders.apply(from: sp)
             }
 
             let info = ClonedShellInfo(
-                name: decoded.shell.name,
-                shellPath: decoded.out,
-                sourceWavPath: decoded.sourceWav,
+                name: shellBody.name,
+                shellPath: resolvedOutPath,
+                sourceWavPath: resolvedSourceWav,
                 f0MedianHz: fp.f0MedianHz,
                 eIhStatus: eIhStatus,
-                elapsedMs: decoded.elapsedMs,
+                elapsedMs: elapsedMs,
                 blendSummary: blendDesc,
                 sliders: calibratedSliders
             )
@@ -685,7 +1144,8 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
             self.activeShell = info
             self.sliders = calibratedSliders
             self.isCloning = false
-            self.statusText = String(format: "URSHELL1 '%@' · %.1f ms · F0 %.0f Hz", info.name, info.elapsedMs, info.f0MedianHz)
+            let suffix = usedFFI ? " · FFI" : ""
+            self.statusText = String(format: "URSHELL1 '%@' · %.1f ms · F0 %.0f Hz%@", info.name, info.elapsedMs, info.f0MedianHz, suffix)
             return info
         } catch {
             self.isCloning = false
@@ -714,37 +1174,46 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
         guard !trimmed.isEmpty, !isCompilingPrompt else { return nil }
 
         let fm = FileManager.default
-        guard fm.isExecutableFile(atPath: binaryURL.path) else {
-            errorBanner = EngineBridgeError.binaryNotFound(binaryURL.path).localizedDescription
-            return nil
-        }
-
-        var args = [
-            "prompt-to-sliders",
-            trimmed,
-            "--file", presetsFileURL.path,
-            "--json"
-        ]
-        if let presetID = selectedPreset?.id {
-            args.append(contentsOf: ["--preset", presetID])
-        }
-
         isCompilingPrompt = true
         errorBanner = nil
 
         do {
-            let output = try await executor.run(
-                executableURL: binaryURL,
-                arguments: args,
-                currentDirectoryURL: repoRoot
-            )
+            let decoded: PromptToSlidersJSON
+            let usedFFI: Bool
 
-            guard output.exitCode == 0 else {
-                let errStr = String(data: output.stderr, encoding: .utf8) ?? ""
-                throw EngineBridgeError.nonZeroExit(code: output.exitCode, stderr: errStr)
+            if let ffiData = try await ffi.promptToSlidersJSON(prompt: trimmed) {
+                decoded = try JSONDecoder().decode(PromptToSlidersJSON.self, from: ffiData)
+                usedFFI = true
+            } else {
+                guard fm.isExecutableFile(atPath: binaryURL.path) else {
+                    throw EngineBridgeError.binaryNotFound(binaryURL.path)
+                }
+
+                var args = [
+                    "prompt-to-sliders",
+                    trimmed,
+                    "--file", presetsFileURL.path,
+                    "--json"
+                ]
+                if let presetID = selectedPreset?.id {
+                    args.append(contentsOf: ["--preset", presetID])
+                }
+
+                let output = try await executor.run(
+                    executableURL: binaryURL,
+                    arguments: args,
+                    currentDirectoryURL: repoRoot
+                )
+
+                guard output.exitCode == 0 else {
+                    let errStr = String(data: output.stderr, encoding: .utf8) ?? ""
+                    throw EngineBridgeError.nonZeroExit(code: output.exitCode, stderr: errStr)
+                }
+
+                decoded = try JSONDecoder().decode(PromptToSlidersJSON.self, from: output.stdout)
+                usedFFI = false
             }
 
-            let decoded = try JSONDecoder().decode(PromptToSlidersJSON.self, from: output.stdout)
             var updated = sliders
             updated.apply(from: decoded.sliders)
 
@@ -752,9 +1221,10 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
             self.sliders = updated
             self.lastMatchedRules = rules
             self.isCompilingPrompt = false
+            let prefix = usedFFI ? "FFI · " : ""
             self.statusText = rules.isEmpty
-                ? "PROMPT APPLIED"
-                : "PROMPT → \(rules.prefix(4).joined(separator: ", ").uppercased())"
+                ? "\(prefix)PROMPT APPLIED"
+                : "\(prefix)PROMPT → \(rules.prefix(4).joined(separator: ", ").uppercased())"
 
             return PromptCompileResult(
                 prompt: decoded.prompt,
