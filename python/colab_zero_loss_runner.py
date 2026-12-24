@@ -156,6 +156,7 @@ def _pull_hf_parquet_wavs(repo_id: str, out_dir: Path, max_files: int) -> int:
 
 
 def _pull_gtsinger_en(out_dir: Path, max_files: int = 1600) -> int:
+    from concurrent.futures import ThreadPoolExecutor
     from huggingface_hub import HfApi, hf_hub_download
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -165,20 +166,38 @@ def _pull_gtsinger_en(out_dir: Path, max_files: int = 1600) -> int:
         return len(existing)
 
     api = HfApi()
-    en_zips = [f for f in api.list_repo_files("AaronZ345/GTSinger", repo_type="dataset") if "English" in f and f.endswith(".zip")]
+    all_files = api.list_repo_files("AaronZ345/GTSinger", repo_type="dataset")
+    en_wavs = [f for f in all_files if "english" in f.lower() and f.lower().endswith(".wav")]
     written = len(existing)
-    for zname in en_zips:
-        if written >= max_files:
-            break
-        zpath = hf_hub_download(repo_id="AaronZ345/GTSinger", filename=zname, repo_type="dataset")
-        with zipfile.ZipFile(zpath) as zf:
-            for member in zf.namelist():
-                if written >= max_files:
-                    break
-                if member.lower().endswith(".wav") and "__MACOSX" not in member:
-                    dst = out_dir / f"gts_{written:05d}.wav"
-                    dst.write_bytes(zf.read(member))
-                    written += 1
+
+    if en_wavs:
+        selected = en_wavs[: max(0, max_files - written)]
+        def _dl(idx_f: tuple[int, str]) -> int:
+            idx, fname = idx_f
+            try:
+                p = hf_hub_download(repo_id="AaronZ345/GTSinger", filename=fname, repo_type="dataset")
+                dst = out_dir / f"gts_{idx:05d}.wav"
+                shutil.copy2(p, dst)
+                return 1
+            except Exception:
+                return 0
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            written += sum(ex.map(_dl, enumerate(selected, start=written)))
+    else:
+        en_zips = [f for f in all_files if "english" in f.lower() and f.lower().endswith(".zip")]
+        for zname in en_zips:
+            if written >= max_files:
+                break
+            zpath = hf_hub_download(repo_id="AaronZ345/GTSinger", filename=zname, repo_type="dataset")
+            with zipfile.ZipFile(zpath) as zf:
+                for member in zf.namelist():
+                    if written >= max_files:
+                        break
+                    if member.lower().endswith(".wav") and "__MACOSX" not in member:
+                        dst = out_dir / f"gts_{written:05d}.wav"
+                        dst.write_bytes(zf.read(member))
+                        written += 1
+
     print(f"[DATA:GTSinger] READY {written} WAVs in {out_dir}", flush=True)
     return written
 

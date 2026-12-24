@@ -48,8 +48,8 @@ python3 -u /content/train_vocos_v2_omni_echogram.py \
   --out-dir /content/voxvoc02_omni_super \
   --init-bin /content/init_omni_echo.bin \
   --steps ${STEPS} --warmup-steps 0 \
-  --eval-every 1000 --log-every 250 \
-  --batch-size 24 --disc-frames 64 --n-harmonics 256 \
+  --eval-every 500 --log-every 100 \
+  --batch-size $([ "$GPU" = "T4" ] && echo 12 || echo 24) --disc-frames 64 --n-harmonics 256 \
   --lr-g 5e-5 --lr-d 5e-5 --ema-decay 0.997 \
   --wavlm-weight 2.0 --wavlm-vocal-only \
   --eih-weight 0.40 \
