@@ -11,6 +11,7 @@ pub mod nn;
 pub mod nsf;
 pub mod oscore;
 pub mod osing;
+pub mod presets;
 pub mod synth_dsp;
 pub mod verify;
 pub mod vocos;

@@ -37,6 +37,8 @@ from typing import Any, Dict, List, Optional, Tuple
 STUDIO_DIR = Path(__file__).resolve().parent
 URSULA_ROOT = STUDIO_DIR.parent
 MODELS_DIR = URSULA_ROOT / "models"
+VOICES_JSON_PATH = MODELS_DIR / "voices.json"
+PRESETS_VAULT_PATH = MODELS_DIR / "presets" / "ursula_presets_v1.json"
 RENDERS_DIR = STUDIO_DIR / "renders"
 URSULA_BIN = URSULA_ROOT / "crates" / "ursula-engine" / "target" / "release" / "ursula"
 
@@ -54,7 +56,7 @@ RENDER_TIMEOUT_S = 120
 # and lowers HNR proxy (19.5 -> 15.3-17.8 dB) relative to base_mel (refine_steps=0).
 # Keep 0 as the explicit Studio default until a blind listening gate promotes >0.
 DEFAULT_REFINE_STEPS = 0
-DEFAULT_REFINE_SIGMA = 0.10
+DEFAULT_REFINE_SIGMA = 0.08  # Aligned with Rust CLI Flow2Params::default()
 DEFAULT_WAV_FORMAT = "pcm16"
 ALLOWED_WAV_FORMATS: Tuple[str, ...] = ("pcm16", "pcm24", "f32")
 
@@ -81,7 +83,7 @@ FLOW_MODEL_ALIASES: Dict[str, str] = {
     "suno": "flow2_29",
 }
 
-_WAV_FORMAT_FLAG_CACHE: Optional[Tuple[int, int, bool]] = None
+_CLI_FLAGS_CACHE: Optional[Tuple[int, int, Dict[str, bool]]] = None
 
 VALID_PHONEMES_42 = {
     "sil", "br", "aa", "ae", "ah", "ao", "aw", "ay", "eh", "er", "ey", "ih", "iy", "ow", "oy",
@@ -121,216 +123,95 @@ SWEDISH_WORD_MAP: Dict[str, str] = {
 }
 
 # =============================================================================
-# Canonical 29-Voice Roster (0..7 SynthV 2, 8..21 Real Human, 22..28 Suno)
+# Canonical 29-Voice Roster — Synced Directly from models/voices.json
 # =============================================================================
-VOICE_ROSTER: List[Dict[str, Any]] = [
-    # --- SynthV 2 (0..7) ---
-    {
-        "id": 0, "slug": "natalie_2", "display_name": "Natalie II",
-        "group": "SynthV 2", "group_id": "synthv2",
-        "voice_type": "Warm Pop Soprano", "lang": "en",
-        "midi_lo": 55, "midi_hi": 79, "range_label": "G3–G5", "default_midi": 64,
-        "accent": "#22d3ee", "tagline": "Silky modern pop lead with luminous upper air",
-    },
-    {
-        "id": 1, "slug": "hayden_2", "display_name": "Hayden II",
-        "group": "SynthV 2", "group_id": "synthv2",
-        "voice_type": "Modern Pop Tenor", "lang": "en",
-        "midi_lo": 48, "midi_hi": 72, "range_label": "C3–C5", "default_midi": 57,
-        "accent": "#38bdf8", "tagline": "Focused chest resonance and clean falsetto lift",
-    },
-    {
-        "id": 2, "slug": "ritchy_2", "display_name": "Ritchy II",
-        "group": "SynthV 2", "group_id": "synthv2",
-        "voice_type": "Crisp Rap / Baritone", "lang": "en",
-        "midi_lo": 47, "midi_hi": 69, "range_label": "B2–A4", "default_midi": 55,
-        "accent": "#818cf8", "tagline": "Tight consonant transients and rhythmic punch",
-    },
-    {
-        "id": 3, "slug": "sheena_2", "display_name": "Sheena II",
-        "group": "SynthV 2", "group_id": "synthv2",
-        "voice_type": "Bright Soul Alto", "lang": "en",
-        "midi_lo": 53, "midi_hi": 77, "range_label": "F3–F5", "default_midi": 62,
-        "accent": "#c084fc", "tagline": "Expressive soul midrange with agile phrasing",
-    },
-    {
-        "id": 4, "slug": "mo_xu", "display_name": "Mo Xu",
-        "group": "SynthV 2", "group_id": "synthv2",
-        "voice_type": "Lyric Studio Tenor", "lang": "en",
-        "midi_lo": 48, "midi_hi": 71, "range_label": "C3–B4", "default_midi": 57,
-        "accent": "#2dd4bf", "tagline": "Velvet smooth legato and delicate upper mix",
-    },
-    {
-        "id": 5, "slug": "kevin", "display_name": "Kevin",
-        "group": "SynthV 2", "group_id": "synthv2",
-        "voice_type": "Power Rock Tenor", "lang": "en",
-        "midi_lo": 48, "midi_hi": 72, "range_label": "C3–C5", "default_midi": 59,
-        "accent": "#60a5fa", "tagline": "High-drive stadium belt with rich harmonic core",
-    },
-    {
-        "id": 6, "slug": "nyl_ii", "display_name": "NYL II",
-        "group": "SynthV 2", "group_id": "synthv2",
-        "voice_type": "Electro-Pop Tenor", "lang": "en",
-        "midi_lo": 50, "midi_hi": 72, "range_label": "D3–C5", "default_midi": 60,
-        "accent": "#a855f7", "tagline": "Glassy synth-wave sheen and crisp sibilance",
-    },
-    {
-        "id": 7, "slug": "solaria", "display_name": "Solaria",
-        "group": "SynthV 2", "group_id": "synthv2",
-        "voice_type": "Powerhouse Soprano", "lang": "en",
-        "midi_lo": 55, "midi_hi": 81, "range_label": "G3–A5", "default_midi": 67,
-        "accent": "#34d399", "tagline": "Soaring theatrical belt and crystalline overtones",
-    },
-    # --- Real Human Studio (8..21) ---
-    {
-        "id": 8, "slug": "nus48e_ADIZ", "display_name": "ADIZ",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "Human Studio Soprano", "lang": "en",
-        "midi_lo": 55, "midi_hi": 79, "range_label": "G3–G5", "default_midi": 64,
-        "accent": "#10b981", "tagline": "NUS-48E dry studio soprano · natural breath detail",
-    },
-    {
-        "id": 9, "slug": "nus48e_JLEE", "display_name": "JLEE",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "Human Lyric Soprano", "lang": "en",
-        "midi_lo": 55, "midi_hi": 79, "range_label": "G3–G5", "default_midi": 65,
-        "accent": "#14b8a6", "tagline": "NUS-48E dry studio soprano · pure acoustic timbre",
-    },
-    {
-        "id": 10, "slug": "nus48e_JTAN", "display_name": "JTAN",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "Human Studio Tenor", "lang": "en",
-        "midi_lo": 48, "midi_hi": 69, "range_label": "C3–A4", "default_midi": 57,
-        "accent": "#06b6d4", "tagline": "NUS-48E real human tenor · intimate close-mic",
-    },
-    {
-        "id": 11, "slug": "nus48e_KENN", "display_name": "KENN",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "Human Studio Baritone", "lang": "en",
-        "midi_lo": 45, "midi_hi": 67, "range_label": "A2–G4", "default_midi": 53,
-        "accent": "#0ea5e9", "tagline": "NUS-48E warm human baritone · grounded chest",
-    },
-    {
-        "id": 12, "slug": "nus48e_MCUR", "display_name": "MCUR",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "Human Studio Alto", "lang": "en",
-        "midi_lo": 53, "midi_hi": 76, "range_label": "F3–E5", "default_midi": 62,
-        "accent": "#34d399", "tagline": "NUS-48E human alto · woody acoustic midrange",
-    },
-    {
-        "id": 13, "slug": "nus48e_MPOL", "display_name": "MPOL",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "Human Studio Soprano", "lang": "en",
-        "midi_lo": 55, "midi_hi": 79, "range_label": "G3–G5", "default_midi": 64,
-        "accent": "#22d3ee", "tagline": "NUS-48E human soprano · bright studio clarity",
-    },
-    {
-        "id": 14, "slug": "nus48e_MPUR", "display_name": "MPUR",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "Human Studio Baritone", "lang": "en",
-        "midi_lo": 47, "midi_hi": 69, "range_label": "B2–A4", "default_midi": 55,
-        "accent": "#38bdf8", "tagline": "NUS-48E human baritone · smooth low resonance",
-    },
-    {
-        "id": 15, "slug": "nus48e_NJAT", "display_name": "NJAT",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "Human Studio Alto", "lang": "en",
-        "midi_lo": 53, "midi_hi": 77, "range_label": "F3–F5", "default_midi": 62,
-        "accent": "#2dd4bf", "tagline": "NUS-48E human alto · velvety close condenser",
-    },
-    {
-        "id": 16, "slug": "nus48e_PMAR", "display_name": "PMAR",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "Human Studio Soprano", "lang": "en",
-        "midi_lo": 55, "midi_hi": 79, "range_label": "G3–G5", "default_midi": 64,
-        "accent": "#10b981", "tagline": "NUS-48E human soprano · gentle organic vibrato",
-    },
-    {
-        "id": 17, "slug": "nus48e_SAMF", "display_name": "SAMF",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "Human Studio Tenor", "lang": "en",
-        "midi_lo": 48, "midi_hi": 69, "range_label": "C3–A4", "default_midi": 57,
-        "accent": "#06b6d4", "tagline": "NUS-48E human tenor · clear articulated delivery",
-    },
-    {
-        "id": 18, "slug": "nus48e_VKOW", "display_name": "VKOW",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "Human Studio Baritone", "lang": "en",
-        "midi_lo": 45, "midi_hi": 67, "range_label": "A2–G4", "default_midi": 53,
-        "accent": "#0ea5e9", "tagline": "NUS-48E human baritone · rich acoustic presence",
-    },
-    {
-        "id": 19, "slug": "nus48e_ZHIY", "display_name": "ZHIY",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "Human Studio Alto", "lang": "en",
-        "midi_lo": 53, "midi_hi": 76, "range_label": "F3–E5", "default_midi": 62,
-        "accent": "#34d399", "tagline": "NUS-48E human alto · soft expressive phrasing",
-    },
-    {
-        "id": 20, "slug": "gtsinger_EN-Alto-1", "display_name": "EN-Alto-1",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "GTSinger Pro Alto", "lang": "en",
-        "midi_lo": 53, "midi_hi": 79, "range_label": "F3–G5", "default_midi": 64,
-        "accent": "#10b981", "tagline": "GTSinger multi-technique alto · breathy, vibrato & belt",
-    },
-    {
-        "id": 21, "slug": "gtsinger_EN-Tenor-1", "display_name": "EN-Tenor-1",
-        "group": "Real Human Studio", "group_id": "human",
-        "voice_type": "GTSinger Pro Tenor", "lang": "en",
-        "midi_lo": 48, "midi_hi": 72, "range_label": "C3–C5", "default_midi": 57,
-        "accent": "#14b8a6", "tagline": "GTSinger multi-technique tenor · falsetto, mix & control",
-    },
-    # --- Suno Custom Characters (22..28) ---
-    {
-        "id": 22, "slug": "suno_anyone", "display_name": "Anyone",
-        "group": "Suno Custom Characters", "group_id": "suno",
-        "voice_type": "Indie Confessional Alto", "lang": "en",
-        "midi_lo": 53, "midi_hi": 77, "range_label": "F3–F5", "default_midi": 62,
-        "accent": "#a855f7", "tagline": "Suno Custom · intimate modern indie character",
-    },
-    {
-        "id": 23, "slug": "suno_silence", "display_name": "Silence",
-        "group": "Suno Custom Characters", "group_id": "suno",
-        "voice_type": "Crisp Phonetic Soprano", "lang": "en",
-        "midi_lo": 55, "midi_hi": 79, "range_label": "G3–G5", "default_midi": 64,
-        "accent": "#c084fc", "tagline": "Suno Custom · surgical SH/S/CH articulation clarity",
-    },
-    {
-        "id": 24, "slug": "suno_want", "display_name": "Want",
-        "group": "Suno Custom Characters", "group_id": "suno",
-        "voice_type": "Velvet Pop Mezzo", "lang": "en",
-        "midi_lo": 53, "midi_hi": 79, "range_label": "F3–G5", "default_midi": 64,
-        "accent": "#e879f9", "tagline": "Suno Custom · sultry nocturnal pop lead",
-    },
-    {
-        "id": 25, "slug": "suno_hereboy", "display_name": "Here Boy",
-        "group": "Suno Custom Characters", "group_id": "suno",
-        "voice_type": "Gritty Alt-Rock Tenor", "lang": "en",
-        "midi_lo": 48, "midi_hi": 71, "range_label": "C3–B4", "default_midi": 57,
-        "accent": "#f472b6", "tagline": "Suno Custom · textured alt-rock grit and edge",
-    },
-    {
-        "id": 26, "slug": "suno_mystic", "display_name": "Mystic",
-        "group": "Suno Custom Characters", "group_id": "suno",
-        "voice_type": "Narrative Baritone", "lang": "en",
-        "midi_lo": 47, "midi_hi": 69, "range_label": "B2–A4", "default_midi": 55,
-        "accent": "#8b5cf6", "tagline": "Suno Custom · storytelling resonant baritone",
-    },
-    {
-        "id": 27, "slug": "suno_weekend", "display_name": "Weekend (SV)",
-        "group": "Suno Custom Characters", "group_id": "suno",
-        "voice_type": "Nordic Pop Soprano", "lang": "sv",
-        "midi_lo": 55, "midi_hi": 79, "range_label": "G3–G5", "default_midi": 65,
-        "accent": "#22d3ee", "tagline": "Suno Custom · upbeat Swedish pop vocal character",
-    },
-    {
-        "id": 28, "slug": "suno_snalla", "display_name": "Snälla (SV)",
-        "group": "Suno Custom Characters", "group_id": "suno",
-        "voice_type": "Swedish Dream-Pop Alto", "lang": "sv",
-        "midi_lo": 53, "midi_hi": 77, "range_label": "F3–F5", "default_midi": 64,
-        "accent": "#a855f7", "tagline": "Suno Custom · tender Swedish indie ballad voice",
-    },
-]
+_NOTE_NAMES_SHARP: Tuple[str, ...] = (
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+)
+
+_VOICE_ACCENTS: Dict[int, str] = {
+    0: "#22d3ee", 1: "#38bdf8", 2: "#818cf8", 3: "#c084fc",
+    4: "#2dd4bf", 5: "#60a5fa", 6: "#a855f7", 7: "#34d399",
+    8: "#10b981", 9: "#14b8a6", 10: "#06b6d4", 11: "#0ea5e9",
+    12: "#34d399", 13: "#22d3ee", 14: "#38bdf8", 15: "#2dd4bf",
+    16: "#10b981", 17: "#06b6d4", 18: "#0ea5e9", 19: "#34d399",
+    20: "#10b981", 21: "#14b8a6",
+    22: "#a855f7", 23: "#c084fc", 24: "#e879f9", 25: "#f472b6",
+    26: "#8b5cf6", 27: "#22d3ee", 28: "#a855f7",
+}
+
+_VOICE_DEFAULT_MIDI_HINTS: Dict[int, int] = {
+    0: 64, 1: 57, 2: 55, 3: 62, 4: 57, 5: 59, 6: 60, 7: 67,
+    8: 64, 9: 62, 10: 57, 11: 51, 12: 62, 13: 64, 14: 55, 15: 62,
+    16: 56, 17: 55, 18: 62, 19: 62, 20: 62, 21: 60,
+    22: 52, 23: 66, 24: 59, 25: 64, 26: 58, 27: 64, 28: 66,
+}
+
+_CATEGORY_TO_GROUP: Dict[str, Tuple[str, str]] = {
+    "synthv2": ("SynthV 2", "synthv2"),
+    "nus48e": ("Real Human Studio", "human"),
+    "gtsinger": ("Real Human Studio", "human"),
+    "suno": ("Suno Custom Characters", "suno"),
+}
+
+
+def _midi_to_note_label(midi: int) -> str:
+    note = _NOTE_NAMES_SHARP[midi % 12]
+    octave = (midi // 12) - 1
+    return f"{note}{octave}"
+
+
+def load_synced_voice_roster(voices_json_path: Path = VOICES_JSON_PATH) -> List[Dict[str, Any]]:
+    """Build VOICE_ROSTER directly from models/voices.json so there is zero metadata drift."""
+    with voices_json_path.open("r", encoding="utf-8") as f:
+        manifest = json.load(f)
+    raw_voices = manifest.get("voices")
+    if not isinstance(raw_voices, list) or not raw_voices:
+        raise ValueError(f"Invalid voices manifest: {voices_json_path}")
+
+    roster: List[Dict[str, Any]] = []
+    for entry in sorted(raw_voices, key=lambda v: int(v["id"])):
+        vid = int(entry["id"])
+        category = str(entry.get("category", "synthv2"))
+        group_label, group_id = _CATEGORY_TO_GROUP.get(category, ("Voices", category))
+        midi_range = entry.get("midi_range")
+        if not isinstance(midi_range, list) or len(midi_range) != 2:
+            raise ValueError(f"Invalid midi_range for voice id={vid} in {voices_json_path}")
+        midi_lo = int(midi_range[0])
+        midi_hi = int(midi_range[1])
+        mid = (midi_lo + midi_hi) // 2
+        hint = _VOICE_DEFAULT_MIDI_HINTS.get(vid, mid)
+        default_midi = max(midi_lo, min(midi_hi, hint))
+        lang = str(entry["language"])
+        desc = str(entry["description"])
+
+        item: Dict[str, Any] = {
+            "id": vid,
+            "slug": str(entry["slug"]),
+            "display_name": str(entry["display_name"]),
+            "group": group_label,
+            "group_id": group_id,
+            "category": category,
+            "voice_type": desc,
+            "lang": lang,
+            "language": lang,
+            "midi_lo": midi_lo,
+            "midi_hi": midi_hi,
+            "range_label": f"{_midi_to_note_label(midi_lo)}–{_midi_to_note_label(midi_hi)}",
+            "default_midi": default_midi,
+            "recommended_clean_studio": float(entry.get("recommended_clean_studio", 1.0)),
+            "accent": _VOICE_ACCENTS.get(vid, "#22d3ee"),
+            "description": desc,
+            "tagline": desc,
+        }
+        for extra_key in ("corpus_phrases", "corpus_seconds", "val_metrics"):
+            if extra_key in entry:
+                item[extra_key] = entry[extra_key]
+        roster.append(item)
+    return roster
+
+
+VOICE_ROSTER: List[Dict[str, Any]] = load_synced_voice_roster()
 
 SLUG_TO_ID: Dict[str, int] = {v["slug"].lower(): v["id"] for v in VOICE_ROSTER}
 ALIAS_TO_ID: Dict[str, int] = {
@@ -657,17 +538,530 @@ def inspect_vocoder(path: Path, expected_magic: bytes) -> Dict[str, Any]:
     return info
 
 
-def supports_wav_format_flag() -> bool:
-    """Detect whether the compiled ursula binary advertises --wav-format."""
-    global _WAV_FORMAT_FLAG_CACHE
+# =============================================================================
+# Preset Vault (models/presets/ursula_presets_v1.json) & Prompt-to-Sliders
+# =============================================================================
+_PRESET_VAULT_CACHE: Optional[Tuple[int, int, Dict[str, Any]]] = None
+
+_MODE_PRIORITY: Dict[str, int] = {"bright": 1, "soft": 2, "power": 3, "deadpan": 4}
+_ZERO_OVERRIDE_BASELINES: Dict[str, float] = {"vibrato_rate_hz": 5.3}
+
+_QUALIFIER_SCALES: Dict[str, Optional[float]] = {
+    "touch of": 0.5,
+    "hint of": 0.5,
+    "slightly": 0.5,
+    "subtle": 0.5,
+    "very": 1.5,
+    "super": 1.5,
+    "ultra": 1.5,
+    "heavy": 1.5,
+    "extra": 1.5,
+    "less": -0.6,
+    "reduce": -0.6,
+    "no": None,       # None = hard override to neutral/0.0
+    "zero": None,
+    "without": None,
+}
+_QUALIFIER_STOPWORDS = {"a", "an", "the", "of", "bit", "little", "with", "and", "more"}
+
+# Canonical phrase table mirroring docs/moonshots/ursula-worldclass-vst/PRESETS_AND_VST_SPEC.md §3.2
+_PROMPT_RULES: Dict[str, Dict[str, Any]] = {}
+
+
+def _reg_rule(
+    phrases: Tuple[str, ...],
+    *,
+    deltas: Optional[Dict[str, float]] = None,
+    overrides: Optional[Dict[str, float]] = None,
+    mode: Optional[str] = None,
+    mode_if_unset: Optional[str] = None,
+    voice_id: Optional[int] = None,
+    vocoder: Optional[str] = None,
+) -> None:
+    spec: Dict[str, Any] = {
+        "deltas": dict(deltas or {}),
+        "overrides": dict(overrides or {}),
+        "mode": mode,
+        "mode_if_unset": mode_if_unset,
+        "voice_id": voice_id,
+        "vocoder": vocoder,
+    }
+    for p in phrases:
+        _PROMPT_RULES[p] = spec
+
+
+_reg_rule(("warm", "warmer", "cozy", "rounded", "analog"),
+          deltas={"chest_weight": 0.25, "brightness": -0.20, "tension": -0.05})
+_reg_rule(("smoky", "raspy", "husky", "gritty"),
+          deltas={"fry": 0.15, "brightness": -0.10, "breath": 0.10, "chest_weight": 0.10})
+_reg_rule(("breathy", "airy"),
+          deltas={"breath": 0.30, "air": 0.20, "tension": -0.15}, mode_if_unset="soft")
+_reg_rule(("whisper", "intimate", "close", "close-mic", "close mic", "asmr"),
+          deltas={"breath": 0.45, "tension": -0.35, "air": 0.25, "vibrato_depth": -0.25, "gain_db": 1.5},
+          mode="soft")
+_reg_rule(("bright", "brighter", "crisp", "crispy", "sparkly", "present"),
+          deltas={"brightness": 0.30, "air": 0.25, "chest_weight": -0.10}, mode_if_unset="bright")
+_reg_rule(("dark", "darker", "moody", "noir", "deep"),
+          deltas={"brightness": -0.35, "chest_weight": 0.30, "formant_shift_st": -0.8, "air": -0.15})
+_reg_rule(("glass", "glassy", "crystalline", "shimmer", "ethereal"),
+          deltas={"air": 0.40, "brightness": 0.30, "chest_weight": -0.30, "double_width": 0.15})
+_reg_rule(("velvet", "silky", "lush", "smooth"),
+          deltas={"brightness": -0.10, "chest_weight": 0.15, "breath": 0.12, "tension": -0.10})
+_reg_rule(("powerful", "power", "belt", "belting", "stadium", "arena", "anthem"),
+          deltas={"tension": 0.50, "chest_weight": 0.25, "breath": -0.15, "brightness": 0.20},
+          mode="power")
+_reg_rule(("opera", "operatic", "classical", "ring"),
+          deltas={"tension": 0.45, "vibrato_depth": 0.80, "vibrato_rate_hz": 0.5, "chest_weight": 0.30, "breath": -0.12},
+          mode="power")
+_reg_rule(("soul", "soulful", "r&b", "rnb"),
+          deltas={"chest_weight": 0.25, "scoop": 0.35, "vibrato_depth": 0.25, "brightness": -0.12})
+_reg_rule(("deadpan", "robot", "robotic", "tuned", "rap", "chant", "straight"),
+          overrides={"vibrato_depth": 0.0, "scoop": 0.0, "flip": 0.0}, mode="deadpan")
+_reg_rule(("zero vibrato", "no vibrato", "without vibrato", "flat"),
+          overrides={"vibrato_depth": 0.0})
+_reg_rule(("no scoop", "zero scoop", "without scoop"), overrides={"scoop": 0.0})
+_reg_rule(("no flip", "zero flip", "without flip"), overrides={"flip": 0.0})
+_reg_rule(("no fry", "zero fry", "without fry"), overrides={"fry": 0.0})
+_reg_rule(("no breath", "zero breath", "without breath"), overrides={"breath": 0.0})
+_reg_rule(("no air", "zero air", "without air"), overrides={"air": 0.0})
+_reg_rule(("no double", "zero double", "without double"), overrides={"double_width": 0.0})
+_reg_rule(("wide", "double", "double tracked", "double-tracked", "chorus", "choir", "ensemble"),
+          deltas={"double_width": 0.75})
+_reg_rule(("mono", "dry", "centered"), overrides={"double_width": 0.0})
+_reg_rule(("bigger", "older", "masculine", "heavier", "chest"),
+          deltas={"formant_shift_st": -1.5, "chest_weight": 0.25})
+_reg_rule(("smaller", "younger", "cute", "anime", "j-pop", "jpop", "hyperpop"),
+          deltas={"formant_shift_st": 1.8, "brightness": 0.30, "chest_weight": -0.25, "flip": 0.30})
+_reg_rule(("retro", "vintage", "lofi", "lo-fi", "vocalizer", "nsf"),
+          deltas={"brightness": -0.25, "air": -0.20}, vocoder="retro")
+_reg_rule(("swedish", "nordic", "sv"), voice_id=28)
+_reg_rule(("alto",), voice_id=20)
+_reg_rule(("soprano",), voice_id=0)
+_reg_rule(("tenor",), voice_id=1)
+_reg_rule(("baritone",), voice_id=22)
+_reg_rule(("bass",), voice_id=11)
+
+_PROMPT_RULE_TOKENS: List[Tuple[Tuple[str, ...], str]] = sorted(
+    ((tuple(phrase.split()), phrase) for phrase in _PROMPT_RULES),
+    key=lambda pair: (-len(pair[0]), -len(pair[1])),
+)
+
+
+def load_presets_vault(path: Path = PRESETS_VAULT_PATH) -> Dict[str, Any]:
+    """Load and cache models/presets/ursula_presets_v1.json by (mtime_ns, size)."""
+    global _PRESET_VAULT_CACHE
+    st = path.stat()
+    key = (st.st_mtime_ns, st.st_size)
+    if _PRESET_VAULT_CACHE is not None and _PRESET_VAULT_CACHE[:2] == key:
+        return _PRESET_VAULT_CACHE[2]
+    with path.open("r", encoding="utf-8") as f:
+        vault = json.load(f)
+    if not isinstance(vault, dict) or not isinstance(vault.get("presets"), list):
+        raise ValueError(f"Invalid presets vault: {path}")
+    _PRESET_VAULT_CACHE = (key[0], key[1], vault)
+    return vault
+
+
+def _clamp_slider_map(sliders: Dict[str, Any], registry: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for name, spec in registry.items():
+        if "enum" in spec:
+            allowed = list(spec["enum"])
+            val = sliders.get(name, spec["default"])
+            out[name] = val if val in allowed else spec["default"]
+            continue
+        default_val = DEFAULT_REFINE_SIGMA if name == "refine_sigma" else spec["default"]
+        raw = sliders.get(name, default_val)
+        lo = float(spec["min"])
+        hi = float(spec["max"])
+        if spec.get("taper") == "linear_int":
+            out[name] = clamp_int(round(float(raw)) if isinstance(raw, (int, float)) else raw, int(lo), int(hi), int(default_val))
+        else:
+            out[name] = round(clamp_float(raw, lo, hi, float(default_val)), 4)
+    return out
+
+
+def _baseline_sliders(registry: Dict[str, Any]) -> Dict[str, Any]:
+    base: Dict[str, Any] = {}
+    for name, spec in registry.items():
+        if name == "refine_sigma":
+            base[name] = DEFAULT_REFINE_SIGMA
+        else:
+            base[name] = spec["default"]
+    return _clamp_slider_map(base, registry)
+
+
+def _find_preset_entry(vault: Dict[str, Any], preset_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    if preset_id is None:
+        return None
+    if not isinstance(preset_id, str):
+        raise ValueError(f"Invalid preset_id '{preset_id}'. Expected a string preset identifier.")
+    pid = preset_id.strip()
+    if not pid:
+        return None
+    for entry in vault.get("presets", []):
+        if entry.get("id") == pid:
+            return entry
+    raise ValueError(f"Unknown preset_id '{pid}'.")
+
+
+def compile_prompt_to_sliders(
+    prompt: Any,
+    preset_id: Any = None,
+    lock_voice: bool = False,
+) -> Dict[str, Any]:
+    """Deterministically compile a natural-language prompt into clamped Ursula slider values."""
+    if prompt is None:
+        prompt_text = ""
+    elif isinstance(prompt, str):
+        prompt_text = prompt
+    else:
+        raise ValueError("Field 'prompt' must be a string.")
+
+    vault = load_presets_vault()
+    registry = vault["slider_registry"]
+    preset_entry = _find_preset_entry(vault, preset_id if preset_id is not None else None)
+    resolved_preset_id = preset_entry["id"] if preset_entry is not None else None
+
+    if preset_entry is not None:
+        base_sliders = _clamp_slider_map(dict(preset_entry.get("sliders", {})), registry)
+    else:
+        base_sliders = _baseline_sliders(registry)
+
+    sliders: Dict[str, Any] = dict(base_sliders)
+    deltas_acc: Dict[str, float] = {}
+    overrides: Dict[str, float] = {}
+    matched_rules: List[Dict[str, Any]] = []
+    unmatched_tokens: List[str] = []
+
+    explicit_modes: List[str] = []
+    fallback_modes: List[str] = []
+    voice_id_change: Optional[int] = None
+    vocoder_change: Optional[str] = None
+
+    # Normalize: lowercase, strip punctuation except +/-/&, collapse whitespace
+    norm = re.sub(r"[^a-z0-9+\-&\s]", " ", prompt_text.lower())
+    norm = re.sub(r"\s+", " ", norm).strip()
+    tokens = norm.split() if norm else []
+
+    def _consume_qualifier(idx: int) -> Tuple[Optional[str], float, bool]:
+        """Inspect 1..2 tokens preceding idx for qualifier scale (returns label, scale, hard_zero)."""
+        if idx <= 0:
+            return None, 1.0, False
+        if idx >= 2:
+            two = f"{tokens[idx - 2]} {tokens[idx - 1]}"
+            if two in _QUALIFIER_SCALES:
+                sc = _QUALIFIER_SCALES[two]
+                return two, (0.0 if sc is None else sc), (sc is None)
+        one = tokens[idx - 1]
+        if one in _QUALIFIER_SCALES:
+            sc = _QUALIFIER_SCALES[one]
+            return one, (0.0 if sc is None else sc), (sc is None)
+        return None, 1.0, False
+
+    def _token_used_as_qualifier(idx: int, consumed: set[int]) -> bool:
+        return idx in consumed
+
+    consumed_qual_indices: set[int] = set()
+    i = 0
+    while i < len(tokens):
+        matched_phrase: Optional[str] = None
+        matched_len = 0
+        for pat_toks, phrase in _PROMPT_RULE_TOKENS:
+            plen = len(pat_toks)
+            if i + plen <= len(tokens) and tuple(tokens[i : i + plen]) == pat_toks:
+                matched_phrase = phrase
+                matched_len = plen
+                break
+        if matched_phrase is None:
+            i += 1
+            continue
+
+        rule = _PROMPT_RULES[matched_phrase]
+        qual_label, scale, hard_zero = _consume_qualifier(i)
+        if qual_label is not None:
+            q_len = len(qual_label.split())
+            for qi in range(i - q_len, i):
+                consumed_qual_indices.add(qi)
+
+        applied_deltas: Dict[str, float] = {}
+        applied_overrides: Dict[str, float] = {}
+        if hard_zero:
+            for sname in rule["deltas"]:
+                target = _ZERO_OVERRIDE_BASELINES.get(sname, 0.0)
+                overrides[sname] = target
+                applied_overrides[sname] = target
+            for sname, val in rule["overrides"].items():
+                overrides[sname] = val
+                applied_overrides[sname] = val
+        else:
+            for sname, dval in rule["deltas"].items():
+                scaled = round(dval * scale, 4)
+                deltas_acc[sname] = round(deltas_acc.get(sname, 0.0) + scaled, 4)
+                applied_deltas[sname] = scaled
+            for sname, val in rule["overrides"].items():
+                overrides[sname] = val
+                applied_overrides[sname] = val
+
+        r_mode = rule["mode"]
+        r_mode_fb = rule["mode_if_unset"]
+        if not hard_zero:
+            if r_mode:
+                explicit_modes.append(r_mode)
+            elif r_mode_fb:
+                fallback_modes.append(r_mode_fb)
+
+        r_voice = rule["voice_id"] if (not lock_voice and not hard_zero) else None
+        if r_voice is not None:
+            voice_id_change = r_voice
+        r_voc = rule["vocoder"] if not hard_zero else None
+        if r_voc is not None:
+            vocoder_change = r_voc
+
+        matched_rules.append({
+            "phrase": matched_phrase,
+            "qualifier": qual_label,
+            "scale": 0.0 if hard_zero else scale,
+            "deltas": applied_deltas,
+            "overrides": applied_overrides,
+            "mode": r_mode or r_mode_fb if not hard_zero else None,
+            "voice_id": r_voice,
+            "vocoder": r_voc,
+        })
+        i += matched_len
+
+    # Identify unmatched tokens honestly (skipping matched spans, qualifiers, and stopwords)
+    matched_indices: set[int] = set()
+    j = 0
+    while j < len(tokens):
+        hit_len = 0
+        for pat_toks, _phrase in _PROMPT_RULE_TOKENS:
+            plen = len(pat_toks)
+            if j + plen <= len(tokens) and tuple(tokens[j : j + plen]) == pat_toks:
+                hit_len = plen
+                break
+        if hit_len:
+            matched_indices.update(range(j, j + hit_len))
+            j += hit_len
+        else:
+            j += 1
+    for idx, tok in enumerate(tokens):
+        if idx in matched_indices or _token_used_as_qualifier(idx, consumed_qual_indices):
+            continue
+        if tok in _QUALIFIER_STOPWORDS:
+            continue
+        unmatched_tokens.append(tok)
+
+    # Apply additive deltas then explicit overrides, and clamp strictly to registry bounds
+    for sname, dval in deltas_acc.items():
+        sliders[sname] = float(sliders[sname]) + dval
+    for sname, oval in overrides.items():
+        sliders[sname] = oval
+
+    mode_change: Optional[str] = None
+    if explicit_modes:
+        best_mode = explicit_modes[0]
+        for m in explicit_modes[1:]:
+            if _MODE_PRIORITY.get(m, 0) >= _MODE_PRIORITY.get(best_mode, 0):
+                best_mode = m
+        mode_change = best_mode
+    elif fallback_modes:
+        mode_change = fallback_modes[-1]
+
+    if mode_change is not None:
+        sliders["mode"] = mode_change
+
+    sliders = _clamp_slider_map(sliders, registry)
+    effective_deltas: Dict[str, float] = {}
+    for name, spec in registry.items():
+        if "enum" in spec:
+            continue
+        diff = round(float(sliders[name]) - float(base_sliders[name]), 4)
+        if abs(diff) > 1e-9:
+            effective_deltas[name] = diff
+
+    return {
+        "ok": True,
+        "prompt": prompt_text,
+        "preset_id": resolved_preset_id,
+        "sliders": sliders,
+        "deltas": effective_deltas,
+        "matched_rules": matched_rules,
+        "mode_change": mode_change,
+        "voice_id_change": voice_id_change,
+        "vocoder_change": vocoder_change,
+        "unmatched_tokens": unmatched_tokens,
+    }
+
+
+def resolve_synthesis_controls(
+    payload: Dict[str, Any],
+    default_breath: float,
+) -> Dict[str, Any]:
+    """Resolve optional preset_id + prompt defaults and explicit payload overrides."""
+    raw_pid = payload.get("preset_id")
+    raw_prompt = payload.get("prompt")
+    has_preset = isinstance(raw_pid, str) and bool(raw_pid.strip())
+    if raw_pid is not None and not isinstance(raw_pid, str):
+        raise ValueError(f"Invalid preset_id '{raw_pid}'. Expected a string.")
+    if raw_prompt is not None and not isinstance(raw_prompt, str):
+        raise ValueError("Field 'prompt' must be a string.")
+    has_prompt = isinstance(raw_prompt, str) and bool(raw_prompt.strip())
+    lock_voice = bool(payload.get("lock_voice", False))
+
+    vault = load_presets_vault()
+    registry = vault["slider_registry"]
+    preset_entry = _find_preset_entry(vault, raw_pid if has_preset else None)
+    compiled = compile_prompt_to_sliders(
+        raw_prompt if has_prompt else "",
+        preset_id=preset_entry["id"] if preset_entry is not None else None,
+        lock_voice=lock_voice,
+    )
+    sliders: Dict[str, Any] = dict(compiled["sliders"])
+
+    # Determine voice_id / vocoder defaults from preset then prompt hint
+    default_singer: Any = 0
+    default_vocoder = "studio"
+    if preset_entry is not None:
+        default_singer = preset_entry["voice_id"]
+        default_vocoder = str(preset_entry.get("vocoder", "studio"))
+    if compiled["voice_id_change"] is not None:
+        default_singer = compiled["voice_id_change"]
+    if compiled["vocoder_change"] is not None:
+        default_vocoder = compiled["vocoder_change"]
+
+    raw_singer = payload.get("singer")
+    singer_arg = default_singer if (raw_singer is None or (isinstance(raw_singer, str) and not raw_singer.strip())) else raw_singer
+    raw_voc = payload.get("vocoder")
+    vocoder_arg = default_vocoder if (raw_voc is None or (isinstance(raw_voc, str) and not raw_voc.strip())) else raw_voc
+
+    use_slider_defaults = has_preset or has_prompt
+    breath_src = payload["breath"] if ("breath" in payload and payload["breath"] is not None) else (
+        sliders["breath"] if use_slider_defaults else default_breath
+    )
+    tension_src = payload["tension"] if ("tension" in payload and payload["tension"] is not None) else sliders["tension"]
+    clean_src = payload["clean_studio"] if ("clean_studio" in payload and payload["clean_studio"] is not None) else sliders["clean_studio"]
+    steps_src = payload["refine_steps"] if ("refine_steps" in payload and payload["refine_steps"] is not None) else sliders["refine_steps"]
+    sigma_src = payload["refine_sigma"] if ("refine_sigma" in payload and payload["refine_sigma"] is not None) else (
+        sliders["refine_sigma"] if use_slider_defaults else DEFAULT_REFINE_SIGMA
+    )
+    if "double_track" in payload and payload["double_track"] is not None:
+        double_track = bool(payload["double_track"])
+    elif use_slider_defaults:
+        double_track = float(sliders["double_width"]) > 0.0
+    else:
+        double_track = False
+
+    breath = clamp_float(breath_src, 0.0, 1.0, default_breath)
+    tension = clamp_float(tension_src, -1.0, 1.0, 0.0)
+    clean_studio = clamp_float(clean_src, 0.0, 1.0, 1.0)
+    refine_steps = clamp_int(steps_src, 0, 32, DEFAULT_REFINE_STEPS)
+    refine_sigma = clamp_float(sigma_src, 0.0, 1.0, DEFAULT_REFINE_SIGMA)
+
+    sliders["breath"] = round(breath, 4)
+    sliders["tension"] = round(tension, 4)
+    sliders["clean_studio"] = round(clean_studio, 4)
+    sliders["refine_steps"] = refine_steps
+    sliders["refine_sigma"] = round(refine_sigma, 4)
+    sliders = _clamp_slider_map(sliders, registry)
+
+    return {
+        "preset_id": compiled["preset_id"],
+        "prompt": raw_prompt.strip() if has_prompt else None,
+        "sliders": sliders,
+        "matched_rules": compiled["matched_rules"],
+        "singer_arg": singer_arg,
+        "vocoder_arg": vocoder_arg,
+        "breath": breath,
+        "tension": tension,
+        "clean_studio": clean_studio,
+        "refine_steps": refine_steps,
+        "refine_sigma": refine_sigma,
+        "double_track": double_track,
+    }
+
+
+def build_presets_response() -> Dict[str, Any]:
+    """Serve models/presets/ursula_presets_v1.json enriched with live routing & availability."""
+    vault = load_presets_vault()
+    models = detect_active_models()
+    vocoders = models["vocoders"]
+    cli_flags = get_cli_supported_flags()
+
+    enriched_presets: List[Dict[str, Any]] = []
+    for raw in vault.get("presets", []):
+        item = dict(raw)
+        vid = int(item["voice_id"])
+        voc_mode = str(item.get("vocoder", "studio")).strip().lower()
+        voc_info = vocoders["retro_lofi"] if voc_mode in ("retro", "retro_lofi", "nsf", "lofi") else vocoders["studio_48k"]
+        voc_ok = bool(voc_info.get("available"))
+        try:
+            route = resolve_flow_model(vid, models)
+            flow_ok = True
+            flow_model = route["model_used"]
+            model_key = route["model_key"]
+            preview = bool(route["preview"] or item.get("preview", False))
+            model_note = route["model_note"]
+        except (ValueError, FileNotFoundError) as exc:
+            flow_ok = False
+            flow_model = None
+            model_key = None
+            preview = bool(item.get("preview", False) or vid > BASE_22_MAX_SINGER_ID)
+            model_note = str(exc)
+
+        available = flow_ok and voc_ok
+        item["available"] = available
+        item["flow_model"] = flow_model
+        item["model_key"] = model_key
+        item["model_matches_spec"] = (flow_model == item.get("model_file"))
+        item["preview"] = preview
+        item["model_note"] = model_note
+        item["vocoder_available"] = voc_ok
+        item["routing_status"] = ("preview" if preview else "ready") if available else "unavailable"
+        enriched_presets.append(item)
+
+    routing_policy = dict(vault.get("routing_policy", {}))
+    routing_policy["spec_default_refine_sigma"] = routing_policy.get("default_refine_sigma")
+    routing_policy["default_refine_sigma"] = DEFAULT_REFINE_SIGMA
+    routing_policy["wav_format_cli_supported"] = cli_flags["wav_format"]
+    routing_policy["preset_cli_supported"] = cli_flags["preset"]
+    routing_policy["prompt_cli_supported"] = cli_flags["prompt"]
+
+    return {
+        "ok": True,
+        "schema": vault.get("schema", "ursula/presets/v1"),
+        "version": vault.get("version", "1.0.0"),
+        "generated_from": vault.get("generated_from"),
+        "routing_policy": routing_policy,
+        "routing_status": {
+            "active_flow_model": models["active_flow"]["filename"],
+            "has_flow2_22": models["has_flow2_22"],
+            "has_flow2_29": models["has_flow2_29"],
+            "binary_available": models["binary_available"],
+            "vocoders": vocoders,
+            "wav_format_cli_supported": cli_flags["wav_format"],
+            "preset_cli_supported": cli_flags["preset"],
+            "prompt_cli_supported": cli_flags["prompt"],
+        },
+        "slider_registry": vault.get("slider_registry", {}),
+        "total_presets": len(enriched_presets),
+        "presets": enriched_presets,
+        "phrase_presets": PRESETS,
+    }
+
+
+def get_cli_supported_flags() -> Dict[str, bool]:
+    """Detect optional flags (--wav-format, --preset, --prompt) advertised by the ursula binary."""
+    global _CLI_FLAGS_CACHE
+    empty = {"wav_format": False, "preset": False, "prompt": False}
     try:
         st = URSULA_BIN.stat()
         key = (st.st_mtime_ns, st.st_size)
     except OSError:
-        return False
-    if _WAV_FORMAT_FLAG_CACHE is not None and _WAV_FORMAT_FLAG_CACHE[:2] == key:
-        return _WAV_FORMAT_FLAG_CACHE[2]
-    supported = False
+        return empty
+    if _CLI_FLAGS_CACHE is not None and _CLI_FLAGS_CACHE[:2] == key:
+        return dict(_CLI_FLAGS_CACHE[2])
+    flags = dict(empty)
     try:
         proc = subprocess.run(
             [str(URSULA_BIN), "--help"],
@@ -678,11 +1072,18 @@ def supports_wav_format_flag() -> bool:
             check=False,
         )
         help_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        supported = "--wav-format" in help_text
+        flags["wav_format"] = bool(re.search(r"(?:^|\s)--wav-format(?:\s|$|=)", help_text))
+        flags["preset"] = bool(re.search(r"(?:^|\s)--preset(?:\s|$|=)", help_text))
+        flags["prompt"] = bool(re.search(r"(?:^|\s)--prompt(?:\s|$|=)", help_text))
     except (OSError, subprocess.SubprocessError):
-        supported = False
-    _WAV_FORMAT_FLAG_CACHE = (key[0], key[1], supported)
-    return supported
+        flags = dict(empty)
+    _CLI_FLAGS_CACHE = (key[0], key[1], flags)
+    return dict(flags)
+
+
+def supports_wav_format_flag() -> bool:
+    """Detect whether the compiled ursula binary advertises --wav-format."""
+    return get_cli_supported_flags()["wav_format"]
 
 
 def resolve_wav_format(
@@ -733,6 +1134,7 @@ def detect_active_models() -> Dict[str, Any]:
     n_singers_available = max((m["n_singers"] for m in (m22, m29) if m is not None), default=0)
     voc_studio = inspect_vocoder(VOCOS_48K_PATH, b"VOXVOC01")
     voc_retro = inspect_vocoder(RETRO_NSF_PATH, b"VOXNSF01")
+    cli_flags = get_cli_supported_flags()
     return {
         "active_flow": active,
         "default_flow_key": default_flow_key,
@@ -747,7 +1149,9 @@ def detect_active_models() -> Dict[str, Any]:
             "studio_48k": voc_studio,
             "retro_lofi": voc_retro,
         },
-        "wav_format_cli_supported": supports_wav_format_flag(),
+        "wav_format_cli_supported": cli_flags["wav_format"],
+        "preset_cli_supported": cli_flags["preset"],
+        "prompt_cli_supported": cli_flags["prompt"],
         "binary_available": URSULA_BIN.is_file() and os.access(URSULA_BIN, os.X_OK),
         "ab_room_available": (STUDIO_DIR / "ursula_ab.html").is_file(),
     }
@@ -1042,12 +1446,13 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not models["binary_available"]:
         raise RuntimeError(f"Pure-Rust binary not found at {URSULA_BIN}")
 
-    sid, voice = resolve_singer(payload.get("singer", 0))
+    controls = resolve_synthesis_controls(payload, default_breath=0.20)
+    sid, voice = resolve_singer(controls["singer_arg"])
     model_req = payload.get("model") if "model" in payload else payload.get("flow_model")
     route = resolve_flow_model(sid, models, model_req)
     active_flow = route["flow_info"]
 
-    voc_mode, voc_info = select_vocoder(models, payload.get("vocoder", "studio"))
+    voc_mode, voc_info = select_vocoder(models, controls["vocoder_arg"])
     wav_fmt_info = resolve_wav_format(
         payload.get("wav_format"),
         cli_supported=models["wav_format_cli_supported"],
@@ -1061,42 +1466,44 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("Provide either 'phonemes_score' OR both 'lyrics' and 'midi_csv'.")
 
     tempo = clamp_float(payload.get("tempo", 104.0), 40.0, 220.0, 104.0)
-    breath = clamp_float(payload.get("breath", 0.20), 0.0, 1.0, 0.20)
-    tension = clamp_float(payload.get("tension", 0.0), -1.0, 1.0, 0.0)
-    clean_studio = clamp_float(payload.get("clean_studio", 1.0), 0.0, 1.0, 1.0)
-    refine_steps = clamp_int(
-        payload.get("refine_steps", DEFAULT_REFINE_STEPS), 0, 32, DEFAULT_REFINE_STEPS
-    )
-    refine_sigma = clamp_float(
-        payload.get("refine_sigma", DEFAULT_REFINE_SIGMA), 0.0, 1.0, DEFAULT_REFINE_SIGMA
-    )
+    breath = controls["breath"]
+    tension = controls["tension"]
+    clean_studio = controls["clean_studio"]
+    refine_steps = controls["refine_steps"]
+    refine_sigma = controls["refine_sigma"]
     seed = clamp_int(payload.get("seed", 42), 0, 2**63 - 1, 42)
-    double_track = bool(payload.get("double_track", False))
+    double_track = controls["double_track"]
     nocache = bool(payload.get("nocache", False))
+    preset_id = controls["preset_id"]
+    prompt_text = controls["prompt"]
+    pass_preset_cli = bool(preset_id and models["preset_cli_supported"])
+    pass_prompt_cli = bool(prompt_text and models["prompt_cli_supported"])
 
     RENDERS_DIR.mkdir(parents=True, exist_ok=True)
-    cache_spec = json.dumps(
-        {
-            "op": "sing",
-            "flow": active_flow["filename"],
-            "flow_mtime": active_flow["mtime_ns"],
-            "voc": voc_info["filename"],
-            "wav_format": wav_fmt_info["wav_format"],
-            "sid": sid,
-            "lyrics": lyrics,
-            "midi_csv": midi_csv,
-            "phonemes_score": phonemes_score,
-            "tempo": round(tempo, 2),
-            "breath": round(breath, 3),
-            "tension": round(tension, 3),
-            "clean_studio": round(clean_studio, 3),
-            "refine_steps": refine_steps,
-            "refine_sigma": round(refine_sigma, 3),
-            "seed": seed,
-            "double_track": double_track,
-        },
-        sort_keys=True,
-    )
+    cache_dict: Dict[str, Any] = {
+        "op": "sing",
+        "flow": active_flow["filename"],
+        "flow_mtime": active_flow["mtime_ns"],
+        "voc": voc_info["filename"],
+        "wav_format": wav_fmt_info["wav_format"],
+        "sid": sid,
+        "lyrics": lyrics,
+        "midi_csv": midi_csv,
+        "phonemes_score": phonemes_score,
+        "tempo": round(tempo, 2),
+        "breath": round(breath, 3),
+        "tension": round(tension, 3),
+        "clean_studio": round(clean_studio, 3),
+        "refine_steps": refine_steps,
+        "refine_sigma": round(refine_sigma, 3),
+        "seed": seed,
+        "double_track": double_track,
+    }
+    if pass_preset_cli:
+        cache_dict["preset"] = preset_id
+    if pass_prompt_cli:
+        cache_dict["prompt"] = prompt_text
+    cache_spec = json.dumps(cache_dict, sort_keys=True)
     h = hashlib.sha256(cache_spec.encode("utf-8")).hexdigest()[:16]
     out_wav = RENDERS_DIR / f"sing_{voice['slug']}_{h}.wav"
 
@@ -1116,6 +1523,12 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "model_override": route["override"],
             "preview": route["preview"],
             "model_note": route["model_note"],
+            "preset_id": preset_id,
+            "prompt": prompt_text,
+            "sliders": controls["sliders"],
+            "matched_rules": controls["matched_rules"],
+            "preset_cli_passed": pass_preset_cli,
+            "prompt_cli_passed": pass_prompt_cli,
             "refine_steps": refine_steps,
             "refine_sigma": round(refine_sigma, 3),
             "wav_format": wav_fmt_info["wav_format"],
@@ -1149,6 +1562,10 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     ])
     if wav_fmt_info["cli_flag"]:
         cmd.extend(wav_fmt_info["cli_flag"])
+    if pass_preset_cli:
+        cmd.extend(["--preset", str(preset_id)])
+    if pass_prompt_cli:
+        cmd.extend(["--prompt", str(prompt_text)])
     if double_track:
         cmd.append("--double-track")
 
@@ -1186,6 +1603,12 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         "model_override": route["override"],
         "preview": route["preview"],
         "model_note": route["model_note"],
+        "preset_id": preset_id,
+        "prompt": prompt_text,
+        "sliders": controls["sliders"],
+        "matched_rules": controls["matched_rules"],
+        "preset_cli_passed": pass_preset_cli,
+        "prompt_cli_passed": pass_prompt_cli,
         "refine_steps": refine_steps,
         "refine_sigma": round(refine_sigma, 3),
         "wav_format": wav_fmt_info["wav_format"],
@@ -1209,12 +1632,13 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not models["binary_available"]:
         raise RuntimeError(f"Pure-Rust binary not found at {URSULA_BIN}")
 
-    sid, voice = resolve_singer(payload.get("singer", 0))
+    controls = resolve_synthesis_controls(payload, default_breath=0.18)
+    sid, voice = resolve_singer(controls["singer_arg"])
     model_req = payload.get("model") if "model" in payload else payload.get("flow_model")
     route = resolve_flow_model(sid, models, model_req)
     active_flow = route["flow_info"]
 
-    voc_mode, voc_info = select_vocoder(models, payload.get("vocoder", "studio"))
+    voc_mode, voc_info = select_vocoder(models, controls["vocoder_arg"])
     wav_fmt_info = resolve_wav_format(
         payload.get("wav_format"),
         cli_supported=models["wav_format_cli_supported"],
@@ -1225,17 +1649,18 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     mode = str(payload.get("mode", "phoneme")).strip().lower()
     midi = clamp_int(payload.get("midi", voice["default_midi"]), 36, 96, voice["default_midi"])
     duration_s = clamp_float(payload.get("duration_s", 0.75), 0.15, 5.0, 0.75)
-    breath = clamp_float(payload.get("breath", 0.18), 0.0, 1.0, 0.18)
-    tension = clamp_float(payload.get("tension", 0.0), -1.0, 1.0, 0.0)
-    clean_studio = clamp_float(payload.get("clean_studio", 1.0), 0.0, 1.0, 1.0)
-    refine_steps = clamp_int(
-        payload.get("refine_steps", DEFAULT_REFINE_STEPS), 0, 16, DEFAULT_REFINE_STEPS
-    )
-    refine_sigma = clamp_float(
-        payload.get("refine_sigma", DEFAULT_REFINE_SIGMA), 0.0, 1.0, DEFAULT_REFINE_SIGMA
-    )
+    breath = controls["breath"]
+    tension = controls["tension"]
+    clean_studio = controls["clean_studio"]
+    refine_steps = clamp_int(controls["refine_steps"], 0, 16, DEFAULT_REFINE_STEPS)
+    refine_sigma = controls["refine_sigma"]
     seed = clamp_int(payload.get("seed", 42), 0, 2**63 - 1, 42)
-    double_track = bool(payload.get("double_track", False))
+    double_track = controls["double_track"]
+    preset_id = controls["preset_id"]
+    prompt_text = controls["prompt"]
+    pass_preset_cli = bool(preset_id and models["preset_cli_supported"])
+    pass_prompt_cli = bool(prompt_text and models["prompt_cli_supported"])
+    controls["sliders"]["refine_steps"] = refine_steps
 
     # Decide whether to use `play-note` directly (ARPAbet phonemes) or single-word `sing` (Lyric-Step)
     use_lyric_sing = False
@@ -1260,29 +1685,31 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             resolved_ph = "aa"
 
     RENDERS_DIR.mkdir(parents=True, exist_ok=True)
-    cache_spec = json.dumps(
-        {
-            "op": "play-note",
-            "flow": active_flow["filename"],
-            "flow_mtime": active_flow["mtime_ns"],
-            "voc": voc_info["filename"],
-            "wav_format": wav_fmt_info["wav_format"],
-            "sid": sid,
-            "use_lyric_sing": use_lyric_sing,
-            "phoneme": resolved_ph,
-            "lyric_word": lyric_word,
-            "midi": midi,
-            "duration_s": round(duration_s, 2),
-            "breath": round(breath, 3),
-            "tension": round(tension, 3),
-            "clean_studio": round(clean_studio, 3),
-            "refine_steps": refine_steps,
-            "refine_sigma": round(refine_sigma, 3),
-            "seed": seed,
-            "double_track": double_track,
-        },
-        sort_keys=True,
-    )
+    cache_dict: Dict[str, Any] = {
+        "op": "play-note",
+        "flow": active_flow["filename"],
+        "flow_mtime": active_flow["mtime_ns"],
+        "voc": voc_info["filename"],
+        "wav_format": wav_fmt_info["wav_format"],
+        "sid": sid,
+        "use_lyric_sing": use_lyric_sing,
+        "phoneme": resolved_ph,
+        "lyric_word": lyric_word,
+        "midi": midi,
+        "duration_s": round(duration_s, 2),
+        "breath": round(breath, 3),
+        "tension": round(tension, 3),
+        "clean_studio": round(clean_studio, 3),
+        "refine_steps": refine_steps,
+        "refine_sigma": round(refine_sigma, 3),
+        "seed": seed,
+        "double_track": double_track,
+    }
+    if pass_preset_cli:
+        cache_dict["preset"] = preset_id
+    if pass_prompt_cli:
+        cache_dict["prompt"] = prompt_text
+    cache_spec = json.dumps(cache_dict, sort_keys=True)
     h = hashlib.sha256(cache_spec.encode("utf-8")).hexdigest()[:16]
     out_wav = RENDERS_DIR / f"note_{voice['slug']}_m{midi}_{h}.wav"
 
@@ -1302,6 +1729,12 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "model_override": route["override"],
             "preview": route["preview"],
             "model_note": route["model_note"],
+            "preset_id": preset_id,
+            "prompt": prompt_text,
+            "sliders": controls["sliders"],
+            "matched_rules": controls["matched_rules"],
+            "preset_cli_passed": pass_preset_cli,
+            "prompt_cli_passed": pass_prompt_cli,
             "refine_steps": refine_steps,
             "refine_sigma": round(refine_sigma, 3),
             "wav_format": wav_fmt_info["wav_format"],
@@ -1316,6 +1749,7 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "sample_rate": wav_meta["sample_rate"],
             "channels": wav_meta["channels"],
             "file_bytes": wav_meta["file_bytes"],
+            "double_track": double_track,
             "cached": True,
         }
 
@@ -1348,6 +1782,10 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         ]
     if wav_fmt_info["cli_flag"]:
         cmd.extend(wav_fmt_info["cli_flag"])
+    if pass_preset_cli:
+        cmd.extend(["--preset", str(preset_id)])
+    if pass_prompt_cli:
+        cmd.extend(["--prompt", str(prompt_text)])
     if double_track:
         cmd.append("--double-track")
 
@@ -1385,6 +1823,12 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         "model_override": route["override"],
         "preview": route["preview"],
         "model_note": route["model_note"],
+        "preset_id": preset_id,
+        "prompt": prompt_text,
+        "sliders": controls["sliders"],
+        "matched_rules": controls["matched_rules"],
+        "preset_cli_passed": pass_preset_cli,
+        "prompt_cli_passed": pass_prompt_cli,
         "refine_steps": refine_steps,
         "refine_sigma": round(refine_sigma, 3),
         "wav_format": wav_fmt_info["wav_format"],
@@ -1399,6 +1843,7 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         "sample_rate": wav_meta["sample_rate"],
         "channels": wav_meta["channels"],
         "file_bytes": wav_meta["file_bytes"],
+        "double_track": double_track,
         "cached": False,
     }
 
@@ -1464,6 +1909,8 @@ def build_voices_response() -> Dict[str, Any]:
             "default_wav_format": DEFAULT_WAV_FORMAT,
             "allowed_wav_formats": list(ALLOWED_WAV_FORMATS),
             "wav_format_cli_supported": models["wav_format_cli_supported"],
+            "preset_cli_supported": models["preset_cli_supported"],
+            "prompt_cli_supported": models["prompt_cli_supported"],
         },
         "n_singers": n_singers,
         "total_roster": len(VOICE_ROSTER),
@@ -1592,7 +2039,7 @@ class UrsulaStudioHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(build_voices_response())
                 return
             if path == "/api/presets":
-                self._send_json({"ok": True, "presets": PRESETS})
+                self._send_json(build_presets_response())
                 return
             if path == "/api/health":
                 models = detect_active_models()
@@ -1606,6 +2053,8 @@ class UrsulaStudioHandler(http.server.BaseHTTPRequestHandler):
                     "default_refine_sigma": DEFAULT_REFINE_SIGMA,
                     "default_wav_format": DEFAULT_WAV_FORMAT,
                     "wav_format_cli_supported": models["wav_format_cli_supported"],
+                    "preset_cli_supported": models["preset_cli_supported"],
+                    "prompt_cli_supported": models["prompt_cli_supported"],
                     "binary_available": models["binary_available"],
                     "ab_room_available": models["ab_room_available"],
                 })
@@ -1638,6 +2087,14 @@ class UrsulaStudioHandler(http.server.BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ValueError("Request body must be a JSON object.")
 
+            if path == "/api/prompt-to-sliders":
+                res = compile_prompt_to_sliders(
+                    payload.get("prompt", ""),
+                    preset_id=payload.get("preset_id"),
+                    lock_voice=bool(payload.get("lock_voice", False)),
+                )
+                self._send_json(res, status=200)
+                return
             if path == "/api/sing":
                 res = run_sing_request(payload)
                 self._send_json(res, status=200)
@@ -1747,6 +2204,99 @@ def _self_test() -> None:
         meta = inspect_and_gentle_normalize_wav(p)
         assert meta["wav_format"] == "f32" and meta["sample_rate"] == 48000 and meta["n_samples"] == 4
 
+    # 1. Verify DEFAULT_REFINE_SIGMA matches Rust Flow2Params::default()
+    assert DEFAULT_REFINE_SIGMA == 0.08, DEFAULT_REFINE_SIGMA
+
+    # 2. Verify VOICE_ROSTER matches models/voices.json with ZERO drift across all 29 IDs
+    with VOICES_JSON_PATH.open("r", encoding="utf-8") as vf:
+        voices_manifest = json.load(vf)
+    manifest_voices = sorted(voices_manifest["voices"], key=lambda x: int(x["id"]))
+    assert len(manifest_voices) == 29 and len(VOICE_ROSTER) == 29, (len(manifest_voices), len(VOICE_ROSTER))
+    for r, m in zip(VOICE_ROSTER, manifest_voices):
+        assert r["id"] == int(m["id"]), (r, m)
+        assert r["slug"] == m["slug"], (r, m)
+        assert r["display_name"] == m["display_name"], (r, m)
+        assert r["lang"] == m["language"] and r["language"] == m["language"], (r, m)
+        assert [r["midi_lo"], r["midi_hi"]] == m["midi_range"], (r, m)
+        assert r["midi_lo"] <= r["default_midi"] <= r["midi_hi"], r
+        assert r["tagline"] == m["description"] and r["description"] == m["description"], (r, m)
+        assert r["voice_type"] == m["description"], (r, m)
+        assert r["category"] == m["category"], (r, m)
+        assert SLUG_TO_ID[m["slug"].lower()] == int(m["id"])
+
+    # 3. Verify /api/presets serves all 18 presets with live routing metadata
+    pr = build_presets_response()
+    assert pr["ok"] is True and pr["schema"] == "ursula/presets/v1", pr.get("schema")
+    assert len(pr["presets"]) == 18 and pr["total_presets"] == 18, len(pr["presets"])
+    assert pr["routing_policy"]["default_refine_sigma"] == 0.08, pr["routing_policy"]
+    assert len(pr["phrase_presets"]) == len(PRESETS)
+    seen_pids = set()
+    for p in pr["presets"]:
+        assert p["id"] not in seen_pids
+        seen_pids.add(p["id"])
+        assert isinstance(p["available"], bool)
+        assert p["routing_status"] in ("ready", "preview", "unavailable"), p
+        if p["voice_id"] <= BASE_22_MAX_SINGER_ID:
+            assert p["flow_model"] == "ursula_flow2_22.bin" and p["preview"] is False, p
+        else:
+            assert p["flow_model"] == "ursula_flow2_29.bin" and p["preview"] is True, p
+
+    # 4. Verify prompt-to-sliders determinism, spec worked example, qualifiers, and clamping
+    p1 = compile_prompt_to_sliders("warmer smoky breathy alto")
+    p2 = compile_prompt_to_sliders("warmer smoky breathy alto")
+    assert p1 == p2, "prompt-to-sliders must be deterministic"
+    assert p1["preset_id"] is None
+    assert p1["sliders"]["chest_weight"] == 0.35, p1["sliders"]
+    assert p1["sliders"]["brightness"] == -0.3, p1["sliders"]
+    assert p1["sliders"]["breath"] == 0.6, p1["sliders"]
+    assert p1["sliders"]["air"] == 0.45, p1["sliders"]
+    assert p1["sliders"]["tension"] == -0.2, p1["sliders"]
+    assert p1["sliders"]["fry"] == 0.15, p1["sliders"]
+    assert p1["sliders"]["mode"] == "soft" and p1["mode_change"] == "soft", p1
+    assert p1["voice_id_change"] == 20 and len(p1["matched_rules"]) == 4, p1
+
+    # Lock voice & qualifiers & zero overrides
+    p_lock = compile_prompt_to_sliders("warmer alto xylophone", preset_id="01_pop_lead_silk", lock_voice=True)
+    assert p_lock["preset_id"] == "01_pop_lead_silk"
+    assert p_lock["voice_id_change"] is None
+    assert p_lock["unmatched_tokens"] == ["xylophone"], p_lock["unmatched_tokens"]
+    p_half = compile_prompt_to_sliders("slightly warm")
+    assert p_half["sliders"]["chest_weight"] == 0.125 and p_half["sliders"]["brightness"] == -0.1, p_half
+    p_very = compile_prompt_to_sliders("very bright")
+    assert p_very["sliders"]["brightness"] == 0.45 and p_very["sliders"]["air"] == 0.625, p_very
+    p_less = compile_prompt_to_sliders("less breathy")
+    assert p_less["sliders"]["breath"] == 0.02 and p_less["sliders"]["air"] == 0.13, p_less
+    p_zero = compile_prompt_to_sliders("zero vibrato no fry")
+    assert p_zero["sliders"]["vibrato_depth"] == 0.0 and p_zero["sliders"]["fry"] == 0.0, p_zero
+    _expect_error(ValueError, lambda: compile_prompt_to_sliders("warm", preset_id="missing_preset"), "bad preset_id")
+    _expect_error(ValueError, lambda: compile_prompt_to_sliders(123), "non-string prompt")
+
+    # Clamping stress check across slider_registry min/max
+    registry = load_presets_vault()["slider_registry"]
+    for stress in ("ultra " + "whisper " * 12, "super " + "dark " * 12, "very " + "bright " * 12):
+        ps = compile_prompt_to_sliders(stress)
+        for sname, spec in registry.items():
+            if "enum" in spec:
+                assert ps["sliders"][sname] in spec["enum"]
+            else:
+                assert spec["min"] <= ps["sliders"][sname] <= spec["max"], (stress, sname, ps["sliders"][sname])
+
+    # 5. Verify preset/prompt control resolution precedence for /api/sing & /api/play-note
+    ctrl = resolve_synthesis_controls(
+        {"preset_id": "04_smoky_baritone", "prompt": "slightly breathy", "tension": 0.4},
+        default_breath=0.20,
+    )
+    assert ctrl["preset_id"] == "04_smoky_baritone" and ctrl["singer_arg"] == 22
+    assert ctrl["breath"] == 0.57, ctrl["breath"]
+    assert ctrl["tension"] == 0.4 and ctrl["sliders"]["tension"] == 0.4, ctrl
+    ctrl_dt = resolve_synthesis_controls({"preset_id": "17_double_tracked_radio_lead"}, default_breath=0.20)
+    assert ctrl_dt["double_track"] is True and ctrl_dt["singer_arg"] == 27
+    ctrl_dt_off = resolve_synthesis_controls(
+        {"preset_id": "17_double_tracked_radio_lead", "double_track": False},
+        default_breath=0.20,
+    )
+    assert ctrl_dt_off["double_track"] is False
+
     # Real disk check via build_voices_response
     vr = build_voices_response()
     assert vr["ok"] is True
@@ -1759,9 +2309,12 @@ def _self_test() -> None:
             assert v["flow_model"] == "ursula_flow2_29.bin" and v["preview"] is True, v
     print(
         f"SELF-TEST PASS: 0..21->ursula_flow2_22.bin, 22..28->ursula_flow2_29.bin (preview), "
+        f"voices_json_sync=29/29, presets=18/18, prompt_compiler=ok(deterministic+clamped), "
         f"overrides/allowlist/wav_format/f32-hdr ok, "
         f"DEFAULT_REFINE_STEPS={DEFAULT_REFINE_STEPS}, DEFAULT_REFINE_SIGMA={DEFAULT_REFINE_SIGMA}, "
-        f"cli_wav_format={vr['routing_policy']['wav_format_cli_supported']}",
+        f"cli_flags={{wav_format:{vr['routing_policy']['wav_format_cli_supported']},"
+        f"preset:{vr['routing_policy']['preset_cli_supported']},"
+        f"prompt:{vr['routing_policy']['prompt_cli_supported']}}}",
         flush=True,
     )
 
@@ -1796,7 +2349,8 @@ def main() -> None:
         f"  Flow2 0..21 : {m22_desc}\n"
         f"  Flow2 22..28: {m29_desc}\n"
         f"  Defaults    : refine_steps={DEFAULT_REFINE_STEPS}, refine_sigma={DEFAULT_REFINE_SIGMA}, "
-        f"wav_format={DEFAULT_WAV_FORMAT} (cli_flag={models['wav_format_cli_supported']})\n"
+        f"wav_format={DEFAULT_WAV_FORMAT} (wav_flag={models['wav_format_cli_supported']}, "
+        f"preset_flag={models['preset_cli_supported']}, prompt_flag={models['prompt_cli_supported']})\n"
         f"  Vocoders    : Studio 48k={models['vocoders']['studio_48k']['available']} | "
         f"Retro 1MB={models['vocoders']['retro_lofi']['available']}\n"
         f"  Rust Engine : {URSULA_BIN} (ready={models['binary_available']})",

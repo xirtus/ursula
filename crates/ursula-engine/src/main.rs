@@ -9,9 +9,13 @@
 //!   ursula sing-take <take.npz|take.npy|take.json> --voice <voice.osing> --out <out.wav> [--wav-format pcm16|pcm24|f32] [--json]
 //!   ursula sing <take.npz|take.npy|take.json> --voice <voice.osing> --out <out.wav> [--wav-format pcm16|pcm24|f32] [--json]
 //!
-//! Legacy Ursula subcommands (preserved verbatim):
-//!   ursula sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> ["<lyrics>" <midi_csv>] <out.wav> [--wav-format pcm16|pcm24|f32]
-//!   ursula play-note <vox_flow.bin> <vox_vocoder.bin> <singer> <vowel_ph> <midi> <dur_s> <out.wav> [--wav-format pcm16|pcm24|f32]
+//! Preset Vault & prompt-to-sliders subcommands:
+//!   ursula presets [--file <path>] [--json]
+//!   ursula prompt-to-sliders "<prompt>" [--preset <id>] [--file <path>] [--json]
+//!
+//! Legacy Ursula subcommands (preserved verbatim + optional --preset / --prompt):
+//!   ursula sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> ["<lyrics>" <midi_csv>] <out.wav> [--preset <id>] [--presets-file <path>] [--prompt "<modifiers>"] [--wav-format pcm16|pcm24|f32]
+//!   ursula play-note <vox_flow.bin> <vox_vocoder.bin> <singer> <vowel_ph> <midi> <dur_s> <out.wav> [--preset <id>] [--presets-file <path>] [--prompt "<modifiers>"] [--wav-format pcm16|pcm24|f32]
 //!   ursula verify-flow2 <vox_flow2.bin> <frame_feats_f32.bin> <score_f0_f32.bin> <x0_f32.bin> <n_frames> <out_mel_f32.bin> <out_pros_f32.bin>
 //!   ursula vocode-npy <vox_nsf.bin> <mel_f32.bin> <f0_f32.bin> <n_frames> <out.wav>
 //!   ursula vocode-vocos <vox_vocos.bin> <mel_f32.bin> <f0_f32.bin> <n_frames> <out.wav>
@@ -19,7 +23,7 @@
 use std::env;
 use std::f64::consts::PI;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
@@ -45,6 +49,9 @@ use ursula_engine::oscore::{
 use ursula_engine::osing::{
     self, crc32, inflate_rfc1951, parse_zip, OsingArchive, DEFAULT_MAX_MEMBER_BYTES,
     MANIFEST_NAME, VOICE_CONFIG_NAME, ZIP_METHOD_DEFLATED, ZIP_METHOD_STORED,
+};
+use ursula_engine::presets::{
+    self, apply_slider_dsp, compile_prompt_to_sliders, PresetVault, SliderState,
 };
 use ursula_engine::synth_dsp::{synth_track_dsp, DspDefaults, DspNote, DspProfile, DspTrackParams};
 use ursula_engine::verify::{verify_wav_file, VerifyConfig, VerifyNote};
@@ -275,6 +282,7 @@ fn render_and_write_wav(
     score: &[ScorePhoneme],
     opts: &AcousticSynthOpts,
     double_track: bool,
+    slider_dsp: Option<&SliderState>,
     wav_format: WavFormat,
     out_wav: &str,
     t0: Instant,
@@ -295,8 +303,20 @@ fn render_and_write_wav(
         };
         let flow_r = acoustic.infer_score(score, &opts_r)?;
         let wav_r = vocoder.vocode(&flow_r.mel, &flow_r.f0_hz, seed_r)?;
-        write_wav_stereo_format(out_wav, &wav_l, &wav_r, sr, wav_format)?;
-        let dur_s = (wav_l.len().max(wav_r.len()) as f64) / (sr as f64);
+        let (out_l, out_r, len_max) = if let Some(sliders) = slider_dsp {
+            // Neural dual-retake already provides true stereo width; apply tonal/dynamics DSP cleanly.
+            let mut per_ch = sliders.clone();
+            per_ch.double_width = 0.0;
+            let (pl, _) = apply_slider_dsp(&wav_l, sr, &per_ch);
+            let (pr, _) = apply_slider_dsp(&wav_r, sr, &per_ch);
+            let n = pl.len().max(pr.len());
+            (pl, pr, n)
+        } else {
+            let n = wav_l.len().max(wav_r.len());
+            (wav_l, wav_r, n)
+        };
+        write_wav_stereo_format(out_wav, &out_l, &out_r, sr, wav_format)?;
+        let dur_s = (len_max as f64) / (sr as f64);
         let elapsed = t0.elapsed().as_secs_f64();
         println!(
             "Synthesized stereo double-track [{}+{}] ({}) -> {} ({:.2}s @ {} Hz, {} frames, RTF={:.3}x)",
@@ -309,6 +329,39 @@ fn render_and_write_wav(
             flow_l.n_frames,
             elapsed / dur_s.max(1e-6)
         );
+    } else if let Some(sliders) = slider_dsp {
+        let (proc_l, opt_r) = apply_slider_dsp(&wav_l, sr, sliders);
+        if let Some(proc_r) = opt_r {
+            write_wav_stereo_format(out_wav, &proc_l, &proc_r, sr, wav_format)?;
+            let dur_s = (proc_l.len().max(proc_r.len()) as f64) / (sr as f64);
+            let elapsed = t0.elapsed().as_secs_f64();
+            println!(
+                "Synthesized stereo [{}+{}] ({}) -> {} ({:.2}s @ {} Hz, {} frames, RTF={:.3}x)",
+                acoustic.tag(),
+                vocoder.tag(),
+                wav_format.as_str(),
+                out_wav,
+                dur_s,
+                sr,
+                flow_l.n_frames,
+                elapsed / dur_s.max(1e-6)
+            );
+        } else {
+            write_wav_mono_format(out_wav, &proc_l, sr, wav_format)?;
+            let dur_s = (proc_l.len() as f64) / (sr as f64);
+            let elapsed = t0.elapsed().as_secs_f64();
+            println!(
+                "Synthesized mono [{}+{}] ({}) -> {} ({:.2}s @ {} Hz, {} frames, RTF={:.3}x)",
+                acoustic.tag(),
+                vocoder.tag(),
+                wav_format.as_str(),
+                out_wav,
+                dur_s,
+                sr,
+                flow_l.n_frames,
+                elapsed / dur_s.max(1e-6)
+            );
+        }
     } else {
         write_wav_mono_format(out_wav, &wav_l, sr, wav_format)?;
         let dur_s = (wav_l.len() as f64) / (sr as f64);
@@ -362,6 +415,12 @@ fn print_usage() {
                Render a frame-level take (no preroll) using an ursula-hnm .osing archive.\n\
                --seed N --wav-format pcm16|pcm24|f32 --clean-studio F --refine-steps N --refine-sigma F --json\n\
          \n\
+         PRESET VAULT & PROMPT-TO-SLIDERS:\n\
+           ursula presets [--file <path>] [--json]\n\
+               List all voice presets from ursula_presets_v1.json (defaults to models/presets/ursula_presets_v1.json).\n\
+           ursula prompt-to-sliders \"<prompt>\" [--preset <id>] [--file <path>] [--json]\n\
+               Deterministically compile natural-language trait modifiers into clamped slider values + matched rules.\n\
+         \n\
          LEGACY USAGE:\n\
            ursula sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> \"<lyrics>\" <midi_csv> <out.wav> [OPTIONS]\n\
            ursula sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> <out.wav> --phonemes-score \"<lines>\" [OPTIONS]\n\
@@ -376,12 +435,15 @@ fn print_usage() {
                --clean-studio 0..1       VOXFLOW2 studio cleanliness control (default: 1.0)\n\
                --refine-steps N          VOXFLOW2 RK2 shallow-flow steps (default: 8; 0 = base_mel only)\n\
                --refine-sigma F          VOXFLOW2 shallow-flow init noise sigma (default: 0.08)\n\
+               --preset <id>             Load preset defaults & DSP post-chain (id, name, or voice_slug)\n\
+               --presets-file <path>     Custom preset vault JSON path (default: models/presets/ursula_presets_v1.json)\n\
+               --prompt \"<modifiers>\"    Stack deterministic prompt-to-slider modifiers on active state\n\
                --wav-format FMT          Output WAV format: pcm16|pcm24|f32 (default: pcm16)\n\
                --phonemes-score \"<...>\"  Explicit phoneme score ('ph1 ph2 ... <midi> <dur_s>; ...')\n\
          \n\
            ursula play-note <vox_flow.bin> <vox_vocoder.bin> <singer> <vowel_ph> <midi> <dur_s> <out.wav> [OPTIONS]\n\
                Playable sustained vocal note ('aa', 'iy', 'uw', 'm', 'sh aa', 's iy', etc.).\n\
-               --breath F --tension F --seed N --double-track --clean-studio F --refine-steps N --refine-sigma F --wav-format pcm16|pcm24|f32\n\
+               --breath F --tension F --seed N --double-track --clean-studio F --refine-steps N --refine-sigma F --preset <id> --presets-file <path> --prompt \"<modifiers>\" --wav-format pcm16|pcm24|f32\n\
          \n\
            ursula verify-flow2 <vox_flow2.bin> <frame_feats_f32.bin> <score_f0_f32.bin> <x0_f32.bin> <n_frames> <out_mel_f32.bin> <out_pros_f32.bin> [OPTIONS]\n\
                Deterministic PyTorch-vs-Rust VOXFLOW2 parity harness (frame_feats is [cond_in_dim, n_frames] channel-major).\n\
@@ -2142,19 +2204,473 @@ fn cmd_sing_take(args: &[String]) -> Result<i32, String> {
 }
 
 // ============================================================================
-// Legacy Ursula Subcommands (Preserved Verbatim + Optional --wav-format)
+// Preset Vault & Prompt-to-Sliders Helpers / Subcommands
+// ============================================================================
+
+const DEFAULT_PRESETS_REL_PATH: &str = "models/presets/ursula_presets_v1.json";
+
+fn round4(v: f32) -> f64 {
+    if v.is_finite() {
+        ((v as f64) * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    }
+}
+
+fn resolve_presets_file(explicit: Option<&str>, flag_name: &str) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(PathBuf::from(p));
+    }
+    let cwd_cand = PathBuf::from(DEFAULT_PRESETS_REL_PATH);
+    if cwd_cand.is_file() {
+        return Ok(cwd_cand);
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for anc in exe_dir.ancestors().take(6) {
+                let cand = anc.join(DEFAULT_PRESETS_REL_PATH);
+                if cand.is_file() {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "could not locate default preset vault '{}' relative to cwd or executable (pass {} <path>)",
+        DEFAULT_PRESETS_REL_PATH, flag_name
+    ))
+}
+
+fn slider_state_to_json(s: &SliderState) -> JsonValue {
+    JsonValue::Object(vec![
+        ("breath".to_string(), JsonValue::Number(round4(s.breath))),
+        ("tension".to_string(), JsonValue::Number(round4(s.tension))),
+        (
+            "chest_weight".to_string(),
+            JsonValue::Number(round4(s.chest_weight)),
+        ),
+        ("air".to_string(), JsonValue::Number(round4(s.air))),
+        (
+            "brightness".to_string(),
+            JsonValue::Number(round4(s.brightness)),
+        ),
+        (
+            "formant_shift_st".to_string(),
+            JsonValue::Number(round4(s.formant_shift_st)),
+        ),
+        (
+            "vibrato_rate_hz".to_string(),
+            JsonValue::Number(round4(s.vibrato_rate_hz)),
+        ),
+        (
+            "vibrato_depth".to_string(),
+            JsonValue::Number(round4(s.vibrato_depth)),
+        ),
+        ("scoop".to_string(), JsonValue::Number(round4(s.scoop))),
+        ("flip".to_string(), JsonValue::Number(round4(s.flip))),
+        ("fry".to_string(), JsonValue::Number(round4(s.fry))),
+        (
+            "double_width".to_string(),
+            JsonValue::Number(round4(s.double_width)),
+        ),
+        ("gain_db".to_string(), JsonValue::Number(round4(s.gain_db))),
+        (
+            "refine_steps".to_string(),
+            JsonValue::Number(s.refine_steps as f64),
+        ),
+        (
+            "refine_sigma".to_string(),
+            JsonValue::Number(round4(s.refine_sigma)),
+        ),
+        (
+            "clean_studio".to_string(),
+            JsonValue::Number(round4(s.clean_studio)),
+        ),
+        (
+            "mode".to_string(),
+            JsonValue::String(s.mode.as_str().to_string()),
+        ),
+    ])
+}
+
+fn format_sliders_human(s: &SliderState) -> String {
+    format!(
+        "breath={:.3} tension={:.3} chest_weight={:.3} air={:.3} brightness={:.3} \
+         formant_shift_st={:.2} vibrato_rate_hz={:.2} vibrato_depth={:.3} scoop={:.3} \
+         flip={:.3} fry={:.3} double_width={:.3} gain_db={:.2} refine_steps={} \
+         refine_sigma={:.3} clean_studio={:.3} mode={}",
+        s.breath,
+        s.tension,
+        s.chest_weight,
+        s.air,
+        s.brightness,
+        s.formant_shift_st,
+        s.vibrato_rate_hz,
+        s.vibrato_depth,
+        s.scoop,
+        s.flip,
+        s.fry,
+        s.double_width,
+        s.gain_db,
+        s.refine_steps,
+        s.refine_sigma,
+        s.clean_studio,
+        s.mode.as_str(),
+    )
+}
+
+fn preset_to_json(p: &presets::VoicePreset) -> JsonValue {
+    JsonValue::Object(vec![
+        ("id".to_string(), JsonValue::String(p.id.clone())),
+        ("name".to_string(), JsonValue::String(p.name.clone())),
+        (
+            "category".to_string(),
+            JsonValue::String(p.category.clone()),
+        ),
+        ("voice_id".to_string(), JsonValue::Number(p.voice_id as f64)),
+        (
+            "voice_slug".to_string(),
+            JsonValue::String(p.voice_slug.clone()),
+        ),
+        (
+            "display_name".to_string(),
+            JsonValue::String(p.display_name.clone()),
+        ),
+        (
+            "model_file".to_string(),
+            JsonValue::String(p.model_file.clone()),
+        ),
+        (
+            "vocoder".to_string(),
+            JsonValue::String(p.vocoder.as_str().to_string()),
+        ),
+        (
+            "vocoder_file".to_string(),
+            JsonValue::String(p.vocoder_file.clone()),
+        ),
+        ("preview".to_string(), JsonValue::Bool(p.preview)),
+        (
+            "language".to_string(),
+            JsonValue::String(p.language.clone()),
+        ),
+        (
+            "mode".to_string(),
+            JsonValue::String(p.sliders.mode.as_str().to_string()),
+        ),
+        (
+            "tags".to_string(),
+            JsonValue::Array(p.tags.iter().map(|t| JsonValue::String(t.clone())).collect()),
+        ),
+        (
+            "range".to_string(),
+            JsonValue::Object(vec![
+                (
+                    "midi_min".to_string(),
+                    JsonValue::Number(p.range.midi_min as f64),
+                ),
+                (
+                    "midi_max".to_string(),
+                    JsonValue::Number(p.range.midi_max as f64),
+                ),
+                (
+                    "label".to_string(),
+                    JsonValue::String(p.range.label.clone()),
+                ),
+            ]),
+        ),
+        (
+            "sweet_spot".to_string(),
+            JsonValue::Object(vec![
+                (
+                    "midi_min".to_string(),
+                    JsonValue::Number(p.sweet_spot.midi_min as f64),
+                ),
+                (
+                    "midi_max".to_string(),
+                    JsonValue::Number(p.sweet_spot.midi_max as f64),
+                ),
+                (
+                    "label".to_string(),
+                    JsonValue::String(p.sweet_spot.label.clone()),
+                ),
+                (
+                    "recommended_midi".to_string(),
+                    JsonValue::Number(p.sweet_spot.recommended_midi as f64),
+                ),
+            ]),
+        ),
+        (
+            "prompt_equivalent".to_string(),
+            JsonValue::String(p.prompt_equivalent.clone()),
+        ),
+        (
+            "description".to_string(),
+            JsonValue::String(p.description.clone()),
+        ),
+        ("sliders".to_string(), slider_state_to_json(&p.sliders)),
+    ])
+}
+
+fn cmd_presets(args: &[String]) -> Result<i32, String> {
+    let mut file_opt: Option<&str> = None;
+    let mut want_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" => {
+                i += 1;
+                file_opt = Some(args.get(i).ok_or("--file requires a path")?.as_str());
+            }
+            "--json" => want_json = true,
+            other => {
+                return Err(format!(
+                    "unknown option or argument '{other}' (usage: ursula presets [--file <path>] [--json])"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let path = resolve_presets_file(file_opt, "--file")?;
+    let vault = PresetVault::load_from_file(&path)?;
+
+    if want_json {
+        let items: Vec<JsonValue> = vault.presets.iter().map(preset_to_json).collect();
+        let report = JsonValue::Object(vec![
+            ("ok".to_string(), JsonValue::Bool(true)),
+            ("schema".to_string(), JsonValue::String(vault.schema)),
+            ("version".to_string(), JsonValue::String(vault.version)),
+            (
+                "file".to_string(),
+                JsonValue::String(path.display().to_string()),
+            ),
+            (
+                "preset_count".to_string(),
+                JsonValue::Number(vault.presets.len() as f64),
+            ),
+            ("presets".to_string(), JsonValue::Array(items)),
+        ]);
+        emit_json_ok(&report);
+    } else {
+        println!(
+            "Ursula Preset Vault ({} v{}, {} presets) [{}]",
+            vault.schema,
+            vault.version,
+            vault.presets.len(),
+            path.display()
+        );
+        for p in &vault.presets {
+            let preview_tag = if p.preview { " [preview]" } else { "" };
+            println!(
+                "  {:<28} id={:>2} ({:<18}) {:<6} {:<7} {}{}",
+                p.id,
+                p.voice_id,
+                p.voice_slug,
+                p.vocoder.as_str(),
+                p.sliders.mode.as_str(),
+                p.name,
+                preview_tag,
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_prompt_to_sliders(args: &[String]) -> Result<i32, String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut preset_opt: Option<&str> = None;
+    let mut file_opt: Option<&str> = None;
+    let mut want_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--preset" => {
+                i += 1;
+                preset_opt = Some(args.get(i).ok_or("--preset requires a preset id or name")?.as_str());
+            }
+            "--file" => {
+                i += 1;
+                file_opt = Some(args.get(i).ok_or("--file requires a path")?.as_str());
+            }
+            "--json" => want_json = true,
+            other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
+            pos => positional.push(pos),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 1 {
+        return Err(
+            "usage: ursula prompt-to-sliders \"<prompt>\" [--preset <id>] [--file <path>] [--json]"
+                .to_string(),
+        );
+    }
+    let prompt_text = positional[0];
+
+    let (base_sliders, preset_id_val, preset_name_val, vault_file_val) =
+        if let Some(pid) = preset_opt {
+            let path = resolve_presets_file(file_opt, "--file")?;
+            let vault = PresetVault::load_from_file(&path)?;
+            let preset = vault
+                .find_by_id_or_name(pid)
+                .ok_or_else(|| format!("unknown preset '{pid}' in '{}'", path.display()))?;
+            (
+                preset.sliders.clone(),
+                JsonValue::String(preset.id.clone()),
+                JsonValue::String(preset.name.clone()),
+                JsonValue::String(path.display().to_string()),
+            )
+        } else if let Some(fp) = file_opt {
+            let path = PathBuf::from(fp);
+            let _vault = PresetVault::load_from_file(&path)?;
+            (
+                SliderState::default(),
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::String(path.display().to_string()),
+            )
+        } else {
+            (
+                SliderState::default(),
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::Null,
+            )
+        };
+
+    let (sliders, matched_rules) = compile_prompt_to_sliders(&base_sliders, prompt_text);
+
+    if want_json {
+        let report = JsonValue::Object(vec![
+            ("ok".to_string(), JsonValue::Bool(true)),
+            ("prompt".to_string(), JsonValue::String(prompt_text.to_string())),
+            ("preset_id".to_string(), preset_id_val),
+            ("preset_name".to_string(), preset_name_val),
+            ("file".to_string(), vault_file_val),
+            (
+                "matched_rules".to_string(),
+                JsonValue::Array(matched_rules.into_iter().map(JsonValue::String).collect()),
+            ),
+            ("sliders".to_string(), slider_state_to_json(&sliders)),
+        ]);
+        emit_json_ok(&report);
+    } else {
+        let rules_str = if matched_rules.is_empty() {
+            "(none)".to_string()
+        } else {
+            matched_rules.join(", ")
+        };
+        if let Some(pid) = preset_id_val.as_str() {
+            println!("Preset: {}", pid);
+        }
+        println!("Prompt: {:?}", prompt_text);
+        println!("Matched rules: {}", rules_str);
+        println!("Sliders: {}", format_sliders_human(&sliders));
+    }
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_cli_synth_controls(
+    singer_id: usize,
+    seed: u64,
+    default_breath: f32,
+    breath_arg: Option<f32>,
+    tension_arg: Option<f32>,
+    clean_arg: Option<f32>,
+    refine_steps_arg: Option<usize>,
+    refine_sigma_arg: Option<f32>,
+    preset_opt: Option<&str>,
+    presets_file_opt: Option<&str>,
+    prompt_opt: Option<&str>,
+) -> Result<(AcousticSynthOpts, Option<SliderState>), String> {
+    if preset_opt.is_none() && prompt_opt.is_none() {
+        return Ok((
+            AcousticSynthOpts {
+                singer_id,
+                seed,
+                breath: breath_arg.unwrap_or(default_breath),
+                tension: tension_arg.unwrap_or(0.0),
+                clean_studio: clean_arg.unwrap_or(1.0),
+                refine_steps: refine_steps_arg.unwrap_or(8),
+                refine_sigma: refine_sigma_arg.unwrap_or(0.08),
+                use_duration_net: false,
+            },
+            None,
+        ));
+    }
+
+    let base_sliders = if let Some(pid) = preset_opt {
+        let path = resolve_presets_file(presets_file_opt, "--presets-file")?;
+        let vault = PresetVault::load_from_file(&path)?;
+        let preset = vault
+            .find_by_id_or_name(pid)
+            .ok_or_else(|| format!("unknown preset '{pid}' in '{}'", path.display()))?;
+        preset.sliders.clone()
+    } else {
+        SliderState {
+            breath: default_breath,
+            tension: 0.0,
+            clean_studio: 1.0,
+            refine_steps: 8,
+            refine_sigma: 0.08,
+            ..SliderState::default()
+        }
+    };
+
+    let mut sliders = if let Some(prompt_str) = prompt_opt {
+        compile_prompt_to_sliders(&base_sliders, prompt_str).0
+    } else {
+        base_sliders.clamped()
+    };
+
+    let breath = breath_arg.unwrap_or(sliders.breath).clamp(0.0, 1.0);
+    let tension = tension_arg.unwrap_or(sliders.tension).clamp(-1.0, 1.0);
+    let clean_studio = clean_arg.unwrap_or(sliders.clean_studio).clamp(0.0, 1.0);
+    let refine_steps = refine_steps_arg.unwrap_or(sliders.refine_steps as usize);
+    let refine_sigma = refine_sigma_arg.unwrap_or(sliders.refine_sigma).max(0.0);
+
+    sliders.breath = breath;
+    sliders.tension = tension;
+    sliders.clean_studio = clean_studio;
+    sliders.refine_steps = refine_steps.min(u32::MAX as usize) as u32;
+    sliders.refine_sigma = refine_sigma;
+    let sliders = sliders.clamped();
+
+    Ok((
+        AcousticSynthOpts {
+            singer_id,
+            seed,
+            breath,
+            tension,
+            clean_studio,
+            refine_steps,
+            refine_sigma,
+            use_duration_net: false,
+        },
+        Some(sliders),
+    ))
+}
+
+// ============================================================================
+// Legacy Ursula Subcommands (Preserved Verbatim + Optional --wav-format/--preset/--prompt)
 // ============================================================================
 
 fn cmd_sing(args: &[String]) -> Result<i32, String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut seed: u64 = 42;
     let mut double_track = false;
-    let mut breath: f32 = 0.2;
-    let mut tension: f32 = 0.0;
+    let mut breath_arg: Option<f32> = None;
+    let mut tension_arg: Option<f32> = None;
     let mut tempo_bpm: f32 = 100.0;
-    let mut clean_studio: f32 = 1.0;
-    let mut refine_steps: usize = 8;
-    let mut refine_sigma: f32 = 0.08;
+    let mut clean_arg: Option<f32> = None;
+    let mut refine_steps_arg: Option<usize> = None;
+    let mut refine_sigma_arg: Option<f32> = None;
+    let mut preset_opt: Option<&str> = None;
+    let mut presets_file_opt: Option<&str> = None;
+    let mut prompt_opt: Option<&str> = None;
     let mut wav_format = WavFormat::Pcm16;
     let mut phonemes_score: Option<&str> = None;
 
@@ -2174,18 +2690,20 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
             "--breath" => {
                 i += 1;
                 let v = args.get(i).ok_or("--breath requires a float value")?;
-                breath = v
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid --breath '{}'", v))?
-                    .clamp(0.0, 1.0);
+                breath_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --breath '{}'", v))?
+                        .clamp(0.0, 1.0),
+                );
             }
             "--tension" => {
                 i += 1;
                 let v = args.get(i).ok_or("--tension requires a float value")?;
-                tension = v
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid --tension '{}'", v))?
-                    .clamp(-1.0, 1.0);
+                tension_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --tension '{}'", v))?
+                        .clamp(-1.0, 1.0),
+                );
             }
             "--tempo" => {
                 i += 1;
@@ -2198,27 +2716,51 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
             "--clean-studio" => {
                 i += 1;
                 let v = args.get(i).ok_or("--clean-studio requires a float value")?;
-                clean_studio = v
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid --clean-studio '{}'", v))?
-                    .clamp(0.0, 1.0);
+                clean_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --clean-studio '{}'", v))?
+                        .clamp(0.0, 1.0),
+                );
             }
             "--refine-steps" => {
                 i += 1;
                 let v = args
                     .get(i)
                     .ok_or("--refine-steps requires an integer value")?;
-                refine_steps = v
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --refine-steps '{}'", v))?;
+                refine_steps_arg = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --refine-steps '{}'", v))?,
+                );
             }
             "--refine-sigma" => {
                 i += 1;
                 let v = args.get(i).ok_or("--refine-sigma requires a float value")?;
-                refine_sigma = v
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid --refine-sigma '{}'", v))?
-                    .max(0.0);
+                refine_sigma_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --refine-sigma '{}'", v))?
+                        .max(0.0),
+                );
+            }
+            "--preset" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--preset requires a preset id or name")?;
+                preset_opt = Some(v.as_str());
+            }
+            "--presets-file" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--presets-file requires a JSON path")?;
+                presets_file_opt = Some(v.as_str());
+            }
+            "--prompt" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--prompt requires a modifier string")?;
+                prompt_opt = Some(v.as_str());
             }
             "--wav-format" | "--format" => {
                 i += 1;
@@ -2278,20 +2820,24 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
 
     let t0 = Instant::now();
     let singer_id = resolve_singer_id(singer_arg)?;
+    let (mut opts, slider_dsp) = resolve_cli_synth_controls(
+        singer_id,
+        seed,
+        0.2,
+        breath_arg,
+        tension_arg,
+        clean_arg,
+        refine_steps_arg,
+        refine_sigma_arg,
+        preset_opt,
+        presets_file_opt,
+        prompt_opt,
+    )?;
+    opts.use_duration_net = use_duration_net;
+
     let acoustic = AcousticModel::from_file(flow_path)?;
     let vocoder = Vocoder::from_file(voc_path)?;
     validate_model_pair(&acoustic, &vocoder, singer_id, flow_path)?;
-
-    let opts = AcousticSynthOpts {
-        singer_id,
-        seed,
-        breath,
-        tension,
-        clean_studio,
-        refine_steps,
-        refine_sigma,
-        use_duration_net,
-    };
 
     render_and_write_wav(
         &acoustic,
@@ -2299,6 +2845,7 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
         &score,
         &opts,
         double_track,
+        slider_dsp.as_ref(),
         wav_format,
         out_wav,
         t0,
@@ -2310,11 +2857,14 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut seed: u64 = 42;
     let mut double_track = false;
-    let mut breath: f32 = 0.15;
-    let mut tension: f32 = 0.0;
-    let mut clean_studio: f32 = 1.0;
-    let mut refine_steps: usize = 8;
-    let mut refine_sigma: f32 = 0.08;
+    let mut breath_arg: Option<f32> = None;
+    let mut tension_arg: Option<f32> = None;
+    let mut clean_arg: Option<f32> = None;
+    let mut refine_steps_arg: Option<usize> = None;
+    let mut refine_sigma_arg: Option<f32> = None;
+    let mut preset_opt: Option<&str> = None;
+    let mut presets_file_opt: Option<&str> = None;
+    let mut prompt_opt: Option<&str> = None;
     let mut wav_format = WavFormat::Pcm16;
 
     let mut i = 0usize;
@@ -2333,43 +2883,69 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
             "--breath" => {
                 i += 1;
                 let v = args.get(i).ok_or("--breath requires a float value")?;
-                breath = v
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid --breath '{}'", v))?
-                    .clamp(0.0, 1.0);
+                breath_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --breath '{}'", v))?
+                        .clamp(0.0, 1.0),
+                );
             }
             "--tension" => {
                 i += 1;
                 let v = args.get(i).ok_or("--tension requires a float value")?;
-                tension = v
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid --tension '{}'", v))?
-                    .clamp(-1.0, 1.0);
+                tension_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --tension '{}'", v))?
+                        .clamp(-1.0, 1.0),
+                );
             }
             "--clean-studio" => {
                 i += 1;
                 let v = args.get(i).ok_or("--clean-studio requires a float value")?;
-                clean_studio = v
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid --clean-studio '{}'", v))?
-                    .clamp(0.0, 1.0);
+                clean_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --clean-studio '{}'", v))?
+                        .clamp(0.0, 1.0),
+                );
             }
             "--refine-steps" => {
                 i += 1;
                 let v = args
                     .get(i)
                     .ok_or("--refine-steps requires an integer value")?;
-                refine_steps = v
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --refine-steps '{}'", v))?;
+                refine_steps_arg = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --refine-steps '{}'", v))?,
+                );
             }
             "--refine-sigma" => {
                 i += 1;
                 let v = args.get(i).ok_or("--refine-sigma requires a float value")?;
-                refine_sigma = v
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid --refine-sigma '{}'", v))?
-                    .max(0.0);
+                refine_sigma_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --refine-sigma '{}'", v))?
+                        .max(0.0),
+                );
+            }
+            "--preset" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--preset requires a preset id or name")?;
+                preset_opt = Some(v.as_str());
+            }
+            "--presets-file" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--presets-file requires a JSON path")?;
+                presets_file_opt = Some(v.as_str());
+            }
+            "--prompt" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--prompt requires a modifier string")?;
+                prompt_opt = Some(v.as_str());
             }
             "--wav-format" | "--format" => {
                 i += 1;
@@ -2409,21 +2985,25 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
 
     let t0 = Instant::now();
     let singer_id = resolve_singer_id(singer_arg)?;
+    let (opts, slider_dsp) = resolve_cli_synth_controls(
+        singer_id,
+        seed,
+        0.15,
+        breath_arg,
+        tension_arg,
+        clean_arg,
+        refine_steps_arg,
+        refine_sigma_arg,
+        preset_opt,
+        presets_file_opt,
+        prompt_opt,
+    )?;
+
     let acoustic = AcousticModel::from_file(flow_path)?;
     let vocoder = Vocoder::from_file(voc_path)?;
     validate_model_pair(&acoustic, &vocoder, singer_id, flow_path)?;
 
     let score = build_play_note_score(vowel_ph, midi, dur_s)?;
-    let opts = AcousticSynthOpts {
-        singer_id,
-        seed,
-        breath,
-        tension,
-        clean_studio,
-        refine_steps,
-        refine_sigma,
-        use_duration_net: false,
-    };
 
     render_and_write_wav(
         &acoustic,
@@ -2431,6 +3011,7 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
         &score,
         &opts,
         double_track,
+        slider_dsp.as_ref(),
         wav_format,
         out_wav,
         t0,
@@ -2721,6 +3302,8 @@ fn main() {
         "render" => cmd_render(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
         "sing-take" => cmd_sing_take(&args[2..]),
+        "presets" => cmd_presets(&args[2..]),
+        "prompt-to-sliders" => cmd_prompt_to_sliders(&args[2..]),
         "sing" => {
             if args[2..].iter().any(|a| a == "--voice") {
                 cmd_sing_take(&args[2..])
