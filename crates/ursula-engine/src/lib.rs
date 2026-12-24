@@ -12,6 +12,7 @@ pub mod nsf;
 pub mod oscore;
 pub mod osing;
 pub mod presets;
+pub mod shell;
 pub mod synth_dsp;
 pub mod verify;
 pub mod vocos;
@@ -804,6 +805,7 @@ mod tests {
             .expect("parse_phonemes_score failed");
         let p4 = Flow2Params {
             singer_id: 20,
+            singer_blend: Vec::new(),
             seed: 42,
             breath: 0.15,
             tension: 0.1,

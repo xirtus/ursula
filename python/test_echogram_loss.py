@@ -8,11 +8,20 @@ is not present in the invoking interpreter.
 
 from __future__ import annotations
 
+import ast
+import contextlib
+import hashlib
+import io
 import math
+import os
 import py_compile
+import shutil
+import subprocess
 import sys
+import tempfile
+import threading
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -207,10 +216,104 @@ def run_numpy_fallback(living_ref: np.ndarray, vacuum_void: np.ndarray, white_hi
     )
 
 
+def load_mirror_best_artifacts() -> Callable:
+    """Load real `mirror_best_artifacts` from trainer (direct import or AST-extracted stdlib slice)."""
+    try:
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        from train_vocos_v2_omni_echogram import mirror_best_artifacts
+
+        return mirror_best_artifacts
+    except ImportError:
+        src = TRAINER_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(TRAINER_PATH))
+        wanted = {
+            "_compute_sha256",
+            "_atomic_write_text",
+            "_atomic_copy_file",
+            "_upload_gh_release_asset",
+            "mirror_best_artifacts",
+        }
+        mod_ast = ast.Module(
+            body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted],
+            type_ignores=[],
+        )
+        ns: Dict[str, object] = {
+            "Dict": Dict,
+            "List": List,
+            "Optional": Optional,
+            "Path": Path,
+            "hashlib": hashlib,
+            "os": os,
+            "shutil": shutil,
+            "subprocess": subprocess,
+            "threading": threading,
+        }
+        exec(compile(mod_ast, str(TRAINER_PATH), "exec"), ns)
+        fn = ns.get("mirror_best_artifacts")
+        assert callable(fn), "Failed to extract mirror_best_artifacts from trainer"
+        return fn  # type: ignore[return-value]
+
+
+def run_mirror_tests() -> None:
+    mirror_best_artifacts = load_mirror_best_artifacts()
+
+    with tempfile.TemporaryDirectory(prefix="ursula_mirror_test_") as td:
+        root = Path(td)
+        out_dir = root / "out"
+        out_dir.mkdir()
+        bundle = out_dir / "voxvoc02_omni_best_bundle.zip"
+        metrics = out_dir / "metrics_history.json"
+        payload = b"PK\x03\x04fake-voxvoc02-omni-echo-bundle-bytes-" * 128
+        metrics_text = '[{"step": 1000, "composite_score": 0.42}]\n'
+        bundle.write_bytes(payload)
+        metrics.write_text(metrics_text, encoding="utf-8")
+        expected_sha = hashlib.sha256(payload).hexdigest()
+
+        # 1. Standalone .sha256 written even without mirror_dir
+        res_local = mirror_best_artifacts(bundle_zip=bundle, metrics_path=metrics, mirror_dir=None)
+        sha_file = Path(f"{bundle}.sha256")
+        assert sha_file.is_file(), "Expected standalone .sha256 next to bundle"
+        assert res_local["sha256"] == expected_sha, f"SHA mismatch: {res_local['sha256']} != {expected_sha}"
+        assert sha_file.read_text(encoding="utf-8").strip() == f"{expected_sha}  {bundle.name}"
+
+        # 2. Atomic mirror to temp mirror_dir (zip + metrics_history.json + .sha256, zero .tmp left)
+        mirror_dir = root / "drive_mirror" / "omni_echo"
+        res_ok = mirror_best_artifacts(bundle_zip=bundle, metrics_path=metrics, mirror_dir=mirror_dir)
+        assert res_ok["mirrored"] is True, f"Expected mirrored=True, got {res_ok}"
+        for fname in (bundle.name, metrics.name, sha_file.name):
+            dst = mirror_dir / fname
+            assert dst.is_file(), f"Missing mirrored file: {dst}"
+        assert (mirror_dir / bundle.name).read_bytes() == payload
+        assert (mirror_dir / metrics.name).read_text(encoding="utf-8") == metrics_text
+        assert (mirror_dir / sha_file.name).read_text(encoding="utf-8").strip() == f"{expected_sha}  {bundle.name}"
+        leftover_tmp = [p for p in list(out_dir.rglob("*.tmp")) + list(mirror_dir.rglob("*.tmp"))]
+        assert not leftover_tmp, f"Found leftover .tmp files: {leftover_tmp}"
+
+        # 3. Failing / unwritable mirror path must NOT raise and must log [MIRROR WARN]
+        blocker_file = root / "not_a_directory"
+        blocker_file.write_text("file-blocking-mkdir", encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            res_fail = mirror_best_artifacts(
+                bundle_zip=bundle,
+                metrics_path=metrics,
+                mirror_dir=blocker_file / "nested",
+            )
+        out_log = buf.getvalue()
+        assert res_fail["mirrored"] is False, f"Expected mirrored=False on failing mirror, got {res_fail}"
+        assert "[MIRROR WARN]" in out_log, f"Expected [MIRROR WARN] in output, got: {out_log!r}"
+        assert not list(out_dir.rglob("*.tmp")), "Leftover .tmp in out_dir after failed mirror"
+
+    print(f"[PASS:mirror_best_artifacts] sha256={expected_sha[:12]}... atomic_mirror=OK fail_graceful=OK zero_tmp=OK")
+
+
 def main() -> None:
     # (e) Syntax check via py_compile on trainer
     py_compile.compile(str(TRAINER_PATH), doraise=True)
     print(f"[PASS:py_compile] {TRAINER_PATH.name} compiled cleanly")
+
+    run_mirror_tests()
 
     living_ref, vacuum_void, white_hiss, f0_track = synth_test_signals()
     try:

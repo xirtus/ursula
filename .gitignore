@@ -6,5 +6,7 @@ __pycache__/
 /tmp/
 studio/renders/
 studio/ab_clips/
+studio/shells/
 models/ursula_flow2_22.bin
+models/ursula_vocos_v2_48k.bin
 

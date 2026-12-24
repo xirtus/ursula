@@ -31,7 +31,7 @@ use ursula_engine::expression::{generate_note_f0_curve_seeded, track_seed, Split
 use ursula_engine::f16::{read_f32_vec, write_f32_slice};
 use ursula_engine::flow::{
     align_lyrics_and_midi, resolve_singer_id, FlowOutput, FlowParams, ScorePhoneme, VoxFlowModel,
-    VOXFLOW1_MAGIC,
+    SINGERS, VOXFLOW1_MAGIC,
 };
 use ursula_engine::flow2::{
     build_play_note_score, parse_phonemes_score, transpose_frame_to_channel, Flow2Params,
@@ -53,6 +53,7 @@ use ursula_engine::osing::{
 use ursula_engine::presets::{
     self, apply_slider_dsp, compile_prompt_to_sliders, PresetVault, SliderState,
 };
+use ursula_engine::shell::{clone_shell_from_wav, load_shell};
 use ursula_engine::synth_dsp::{synth_track_dsp, DspDefaults, DspNote, DspProfile, DspTrackParams};
 use ursula_engine::verify::{verify_wav_file, VerifyConfig, VerifyNote};
 use ursula_engine::vocos::{VoxVocosModel, VOXVOC01_MAGIC, VOXVOC02_MAGIC};
@@ -65,8 +66,10 @@ enum AcousticModel {
     Flow2(VoxFlow2Model),
 }
 
+#[derive(Clone)]
 struct AcousticSynthOpts {
     singer_id: usize,
+    singer_blend: Vec<(usize, f32)>,
     seed: u64,
     breath: f32,
     tension: f32,
@@ -155,6 +158,7 @@ impl AcousticModel {
             Self::Flow2(m) => {
                 let p = Flow2Params {
                     singer_id: opts.singer_id,
+                    singer_blend: opts.singer_blend.clone(),
                     seed: opts.seed,
                     breath: opts.breath,
                     tension: opts.tension,
@@ -299,7 +303,7 @@ fn render_and_write_wav(
             .wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let opts_r = AcousticSynthOpts {
             seed: seed_r,
-            ..*opts
+            ..opts.clone()
         };
         let flow_r = acoustic.infer_score(score, &opts_r)?;
         let wav_r = vocoder.vocode(&flow_r.mel, &flow_r.f0_hz, seed_r)?;
@@ -415,11 +419,15 @@ fn print_usage() {
                Render a frame-level take (no preroll) using an ursula-hnm .osing archive.\n\
                --seed N --wav-format pcm16|pcm24|f32 --clean-studio F --refine-steps N --refine-sigma F --json\n\
          \n\
-         PRESET VAULT & PROMPT-TO-SLIDERS:\n\
+         PRESET VAULT, VOICE SHELLS & PROMPT-TO-SLIDERS:\n\
            ursula presets [--file <path>] [--json]\n\
                List all voice presets from ursula_presets_v1.json (defaults to models/presets/ursula_presets_v1.json).\n\
            ursula prompt-to-sliders \"<prompt>\" [--preset <id>] [--file <path>] [--json]\n\
                Deterministically compile natural-language trait modifiers into clamped slider values + matched rules.\n\
+           ursula clone-shell <ref.wav> --out <out.shell> [--name <label>] [--json]\n\
+               Extract a verified URSHELL1 voice/instrument shell (<15 ms pure-Rust) from a reference WAV.\n\
+           ursula inspect-shell <file.shell> [--json]\n\
+               Validate SHA-256 integrity and inspect an URSHELL1 .shell file.\n\
          \n\
          LEGACY USAGE:\n\
            ursula sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> \"<lyrics>\" <midi_csv> <out.wav> [OPTIONS]\n\
@@ -438,12 +446,13 @@ fn print_usage() {
                --preset <id>             Load preset defaults & DSP post-chain (id, name, or voice_slug)\n\
                --presets-file <path>     Custom preset vault JSON path (default: models/presets/ursula_presets_v1.json)\n\
                --prompt \"<modifiers>\"    Stack deterministic prompt-to-slider modifiers on active state\n\
+               --shell <file.shell>      Load verified URSHELL1 voice shell (speaker blend + auto-calibrated sliders)\n\
                --wav-format FMT          Output WAV format: pcm16|pcm24|f32 (default: pcm16)\n\
                --phonemes-score \"<...>\"  Explicit phoneme score ('ph1 ph2 ... <midi> <dur_s>; ...')\n\
          \n\
            ursula play-note <vox_flow.bin> <vox_vocoder.bin> <singer> <vowel_ph> <midi> <dur_s> <out.wav> [OPTIONS]\n\
                Playable sustained vocal note ('aa', 'iy', 'uw', 'm', 'sh aa', 's iy', etc.).\n\
-               --breath F --tension F --seed N --double-track --clean-studio F --refine-steps N --refine-sigma F --preset <id> --presets-file <path> --prompt \"<modifiers>\" --wav-format pcm16|pcm24|f32\n\
+               --breath F --tension F --seed N --double-track --clean-studio F --refine-steps N --refine-sigma F --preset <id> --presets-file <path> --prompt \"<modifiers>\" --shell <file.shell> --wav-format pcm16|pcm24|f32\n\
          \n\
            ursula verify-flow2 <vox_flow2.bin> <frame_feats_f32.bin> <score_f0_f32.bin> <x0_f32.bin> <n_frames> <out_mel_f32.bin> <out_pros_f32.bin> [OPTIONS]\n\
                Deterministic PyTorch-vs-Rust VOXFLOW2 parity harness (frame_feats is [cond_in_dim, n_frames] channel-major).\n\
@@ -1239,6 +1248,7 @@ fn cmd_render(args: &[String]) -> Result<i32, String> {
                 let safe_name = safe_track_filename(&resolved.name)?;
                 let opts = AcousticSynthOpts {
                     singer_id,
+                    singer_blend: Vec::new(),
                     seed: track_seed(seed, idx),
                     breath: (score.defaults.breathiness as f32).clamp(0.0, 1.0),
                     tension: (score.defaults.tension as f32).clamp(-1.0, 1.0),
@@ -2147,6 +2157,7 @@ fn cmd_sing_take(args: &[String]) -> Result<i32, String> {
             }
             let opts = AcousticSynthOpts {
                 singer_id,
+                singer_blend: Vec::new(),
                 seed,
                 breath: 0.2,
                 tension: 0.0,
@@ -2572,6 +2583,152 @@ fn cmd_prompt_to_sliders(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+fn cmd_clone_shell(args: &[String]) -> Result<i32, String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut out_opt: Option<&str> = None;
+    let mut name_opt: Option<&str> = None;
+    let mut want_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" => {
+                i += 1;
+                out_opt = Some(args.get(i).ok_or("--out requires a file path")?.as_str());
+            }
+            "--name" => {
+                i += 1;
+                name_opt = Some(args.get(i).ok_or("--name requires a label")?.as_str());
+            }
+            "--json" => want_json = true,
+            other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
+            pos => positional.push(pos),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 1 || out_opt.is_none() {
+        return Err(
+            "usage: ursula clone-shell <ref.wav> --out <out.shell> [--name <label>] [--json]"
+                .to_string(),
+        );
+    }
+    let wav_path = Path::new(positional[0]);
+    let out_path = Path::new(out_opt.unwrap_or(""));
+
+    let t0 = Instant::now();
+    let shell = clone_shell_from_wav(wav_path, name_opt)?;
+    shell.save_shell(out_path)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if want_json {
+        let report = JsonValue::Object(vec![
+            ("ok".to_string(), JsonValue::Bool(true)),
+            (
+                "source_wav".to_string(),
+                JsonValue::String(wav_path.display().to_string()),
+            ),
+            (
+                "out".to_string(),
+                JsonValue::String(out_path.display().to_string()),
+            ),
+            ("elapsed_ms".to_string(), JsonValue::Number(round3(elapsed_ms))),
+            ("shell".to_string(), shell.to_json()?),
+        ]);
+        emit_json_ok(&report);
+    } else {
+        let blend_desc: Vec<String> = shell
+            .singer_blend
+            .iter()
+            .map(|&(id, w)| {
+                let slug = SINGERS.get(id).copied().unwrap_or("unknown");
+                format!("{slug}({id})={:.1}%", w * 100.0)
+            })
+            .collect();
+        println!(
+            "Cloned URSHELL1 '{}' -> {} ({:.2} ms)",
+            shell.name,
+            out_path.display(),
+            elapsed_ms
+        );
+        println!(
+            "  Source: {} Hz, {:.2}s | F0 median={:.1} Hz ({:.1}..{:.1} Hz) | tilt={:.2} dB/oct",
+            shell.source_sr,
+            shell.source_duration_sec,
+            shell.fingerprint.f0_median_hz,
+            shell.fingerprint.f0_min_hz,
+            shell.fingerprint.f0_max_hz,
+            shell.fingerprint.spectral_tilt_db_per_oct,
+        );
+        println!("  Blend:  {}", blend_desc.join(", "));
+        println!("  Sliders: {}", format_sliders_human(&shell.sliders));
+        println!("  SHA256: {}", shell.integrity_sha256);
+    }
+    Ok(0)
+}
+
+fn cmd_inspect_shell(args: &[String]) -> Result<i32, String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut want_json = false;
+
+    for a in args {
+        match a.as_str() {
+            "--json" => want_json = true,
+            other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
+            pos => positional.push(pos),
+        }
+    }
+    if positional.len() != 1 {
+        return Err("usage: ursula inspect-shell <file.shell> [--json]".to_string());
+    }
+    let shell_path = Path::new(positional[0]);
+    let shell = load_shell(shell_path)?;
+
+    if want_json {
+        let report = JsonValue::Object(vec![
+            ("ok".to_string(), JsonValue::Bool(true)),
+            ("valid".to_string(), JsonValue::Bool(true)),
+            (
+                "file".to_string(),
+                JsonValue::String(shell_path.display().to_string()),
+            ),
+            ("shell".to_string(), shell.to_json()?),
+        ]);
+        emit_json_ok(&report);
+    } else {
+        let blend_desc: Vec<String> = shell
+            .singer_blend
+            .iter()
+            .map(|&(id, w)| {
+                let slug = SINGERS.get(id).copied().unwrap_or("unknown");
+                format!("{slug}({id})={:.1}%", w * 100.0)
+            })
+            .collect();
+        println!(
+            "VALID {} ({} / {}) — '{}'",
+            shell_path.display(),
+            shell.format,
+            shell.schema,
+            shell.name
+        );
+        println!(
+            "  Source: {} Hz, {:.2}s | F0 median={:.1} Hz ({:.1}..{:.1} Hz) | tilt={:.2} dB/oct | ZCR={:.1} Hz",
+            shell.source_sr,
+            shell.source_duration_sec,
+            shell.fingerprint.f0_median_hz,
+            shell.fingerprint.f0_min_hz,
+            shell.fingerprint.f0_max_hz,
+            shell.fingerprint.spectral_tilt_db_per_oct,
+            shell.fingerprint.zcr_hz,
+        );
+        println!("  Blend:  {}", blend_desc.join(", "));
+        println!("  Sliders: {}", format_sliders_human(&shell.sliders));
+        println!("  LoRA blocks: {}", shell.lora_blocks.len());
+        println!("  SHA256: {} (verified)", shell.integrity_sha256);
+    }
+    Ok(0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_cli_synth_controls(
     singer_id: usize,
@@ -2585,11 +2742,13 @@ fn resolve_cli_synth_controls(
     preset_opt: Option<&str>,
     presets_file_opt: Option<&str>,
     prompt_opt: Option<&str>,
+    shell_opt: Option<&str>,
 ) -> Result<(AcousticSynthOpts, Option<SliderState>), String> {
-    if preset_opt.is_none() && prompt_opt.is_none() {
+    if preset_opt.is_none() && prompt_opt.is_none() && shell_opt.is_none() {
         return Ok((
             AcousticSynthOpts {
                 singer_id,
+                singer_blend: Vec::new(),
                 seed,
                 breath: breath_arg.unwrap_or(default_breath),
                 tension: tension_arg.unwrap_or(0.0),
@@ -2602,6 +2761,17 @@ fn resolve_cli_synth_controls(
         ));
     }
 
+    let loaded_shell = if let Some(sp) = shell_opt {
+        Some(load_shell(Path::new(sp))?)
+    } else {
+        None
+    };
+
+    let singer_blend = loaded_shell
+        .as_ref()
+        .map(|sh| sh.singer_blend.clone())
+        .unwrap_or_default();
+
     let base_sliders = if let Some(pid) = preset_opt {
         let path = resolve_presets_file(presets_file_opt, "--presets-file")?;
         let vault = PresetVault::load_from_file(&path)?;
@@ -2609,6 +2779,8 @@ fn resolve_cli_synth_controls(
             .find_by_id_or_name(pid)
             .ok_or_else(|| format!("unknown preset '{pid}' in '{}'", path.display()))?;
         preset.sliders.clone()
+    } else if let Some(sh) = &loaded_shell {
+        sh.sliders.clone()
     } else {
         SliderState {
             breath: default_breath,
@@ -2642,6 +2814,7 @@ fn resolve_cli_synth_controls(
     Ok((
         AcousticSynthOpts {
             singer_id,
+            singer_blend,
             seed,
             breath,
             tension,
@@ -2671,6 +2844,7 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
     let mut preset_opt: Option<&str> = None;
     let mut presets_file_opt: Option<&str> = None;
     let mut prompt_opt: Option<&str> = None;
+    let mut shell_opt: Option<&str> = None;
     let mut wav_format = WavFormat::Pcm16;
     let mut phonemes_score: Option<&str> = None;
 
@@ -2762,6 +2936,13 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
                     .ok_or("--prompt requires a modifier string")?;
                 prompt_opt = Some(v.as_str());
             }
+            "--shell" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--shell requires a .shell file path")?;
+                shell_opt = Some(v.as_str());
+            }
             "--wav-format" | "--format" => {
                 i += 1;
                 let v = args
@@ -2832,6 +3013,7 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
         preset_opt,
         presets_file_opt,
         prompt_opt,
+        shell_opt,
     )?;
     opts.use_duration_net = use_duration_net;
 
@@ -2865,6 +3047,7 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
     let mut preset_opt: Option<&str> = None;
     let mut presets_file_opt: Option<&str> = None;
     let mut prompt_opt: Option<&str> = None;
+    let mut shell_opt: Option<&str> = None;
     let mut wav_format = WavFormat::Pcm16;
 
     let mut i = 0usize;
@@ -2947,6 +3130,13 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
                     .ok_or("--prompt requires a modifier string")?;
                 prompt_opt = Some(v.as_str());
             }
+            "--shell" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--shell requires a .shell file path")?;
+                shell_opt = Some(v.as_str());
+            }
             "--wav-format" | "--format" => {
                 i += 1;
                 let v = args
@@ -2997,6 +3187,7 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
         preset_opt,
         presets_file_opt,
         prompt_opt,
+        shell_opt,
     )?;
 
     let acoustic = AcousticModel::from_file(flow_path)?;
@@ -3304,6 +3495,8 @@ fn main() {
         "sing-take" => cmd_sing_take(&args[2..]),
         "presets" => cmd_presets(&args[2..]),
         "prompt-to-sliders" => cmd_prompt_to_sliders(&args[2..]),
+        "clone-shell" => cmd_clone_shell(&args[2..]),
+        "inspect-shell" => cmd_inspect_shell(&args[2..]),
         "sing" => {
             if args[2..].iter().any(|a| a == "--voice") {
                 cmd_sing_take(&args[2..])

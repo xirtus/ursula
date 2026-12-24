@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import argparse
 import array
+import base64
+import binascii
 import hashlib
 import http.server
 import json
@@ -25,6 +27,7 @@ import socketserver
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import wave
@@ -40,16 +43,21 @@ MODELS_DIR = URSULA_ROOT / "models"
 VOICES_JSON_PATH = MODELS_DIR / "voices.json"
 PRESETS_VAULT_PATH = MODELS_DIR / "presets" / "ursula_presets_v1.json"
 RENDERS_DIR = STUDIO_DIR / "renders"
+SHELLS_DIR = STUDIO_DIR / "shells"
 URSULA_BIN = URSULA_ROOT / "crates" / "ursula-engine" / "target" / "release" / "ursula"
 
 FLOW2_29_PATH = MODELS_DIR / "ursula_flow2_29.bin"
 FLOW2_22_PATH = MODELS_DIR / "ursula_flow2_22.bin"
+VOCOS_V2_PATH = MODELS_DIR / "ursula_vocos_v2_48k.bin"
 VOCOS_48K_PATH = MODELS_DIR / "ursula_vocos_48k.bin"
+VOCOS_PATH = VOCOS_48K_PATH
 RETRO_NSF_PATH = MODELS_DIR / "retro_vocalizer" / "vox_nsf_human.bin"
 RETRO_FLOW_PATH = MODELS_DIR / "retro_vocalizer" / "vox_flow_human.bin"
 
 MAX_CACHED_RENDERS = 240
 RENDER_TIMEOUT_S = 120
+MAX_CLONE_WAV_BYTES = 15 * 1024 * 1024  # 15 MiB decoded WAV cap
+SHELL_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 
 # Explicit synthesis policy defaults (TOP_NOTCH_QUALITY_PLAN.md §2.6, Phase 1 §4).
 # Controlled MIDI 64 note probes showed refine_steps=8 raises spectral centroid
@@ -1026,6 +1034,7 @@ def build_presets_response() -> Dict[str, Any]:
     routing_policy["wav_format_cli_supported"] = cli_flags["wav_format"]
     routing_policy["preset_cli_supported"] = cli_flags["preset"]
     routing_policy["prompt_cli_supported"] = cli_flags["prompt"]
+    routing_policy["shell_cli_supported"] = cli_flags["shell"]
 
     return {
         "ok": True,
@@ -1042,6 +1051,7 @@ def build_presets_response() -> Dict[str, Any]:
             "wav_format_cli_supported": cli_flags["wav_format"],
             "preset_cli_supported": cli_flags["preset"],
             "prompt_cli_supported": cli_flags["prompt"],
+            "shell_cli_supported": cli_flags["shell"],
         },
         "slider_registry": vault.get("slider_registry", {}),
         "total_presets": len(enriched_presets),
@@ -1051,9 +1061,9 @@ def build_presets_response() -> Dict[str, Any]:
 
 
 def get_cli_supported_flags() -> Dict[str, bool]:
-    """Detect optional flags (--wav-format, --preset, --prompt) advertised by the ursula binary."""
+    """Detect optional flags (--wav-format, --preset, --prompt, --shell) advertised by the ursula binary."""
     global _CLI_FLAGS_CACHE
-    empty = {"wav_format": False, "preset": False, "prompt": False}
+    empty = {"wav_format": False, "preset": False, "prompt": False, "shell": False}
     try:
         st = URSULA_BIN.stat()
         key = (st.st_mtime_ns, st.st_size)
@@ -1075,6 +1085,19 @@ def get_cli_supported_flags() -> Dict[str, bool]:
         flags["wav_format"] = bool(re.search(r"(?:^|\s)--wav-format(?:\s|$|=)", help_text))
         flags["preset"] = bool(re.search(r"(?:^|\s)--preset(?:\s|$|=)", help_text))
         flags["prompt"] = bool(re.search(r"(?:^|\s)--prompt(?:\s|$|=)", help_text))
+        has_shell = bool(re.search(r"(?:^|\s)--shell(?:\s|$|=)", help_text))
+        if not has_shell:
+            proc_sing = subprocess.run(
+                [str(URSULA_BIN), "sing", "--help"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            sing_help = (proc_sing.stdout or "") + "\n" + (proc_sing.stderr or "")
+            has_shell = bool(re.search(r"(?:^|\s)--shell(?:\s|$|=)", sing_help))
+        flags["shell"] = has_shell
     except (OSError, subprocess.SubprocessError):
         flags = dict(empty)
     _CLI_FLAGS_CACHE = (key[0], key[1], flags)
@@ -1132,8 +1155,13 @@ def detect_active_models() -> Dict[str, Any]:
         )
     default_flow_key = "flow2_22" if m22 is not None else "flow2_29"
     n_singers_available = max((m["n_singers"] for m in (m22, m29) if m is not None), default=0)
-    voc_studio = inspect_vocoder(VOCOS_48K_PATH, b"VOXVOC01")
+    voc_studio_v2 = inspect_vocoder(VOCOS_V2_PATH, b"VOXVOC02")
+    voc_studio_v2["label"] = "VOXVOC02-P2 48 kHz H=256"
+    voc_studio_v1 = inspect_vocoder(VOCOS_48K_PATH, b"VOXVOC01")
+    voc_studio_v1["label"] = "VOXVOC01 Legacy 48 kHz"
+    voc_studio_default = voc_studio_v2 if voc_studio_v2["available"] else voc_studio_v1
     voc_retro = inspect_vocoder(RETRO_NSF_PATH, b"VOXNSF01")
+    voc_retro["label"] = "VOXNSF01 Retro 1MB"
     cli_flags = get_cli_supported_flags()
     return {
         "active_flow": active,
@@ -1146,12 +1174,16 @@ def detect_active_models() -> Dict[str, Any]:
         "has_flow2_29": m29 is not None,
         "has_flow2_22": m22 is not None,
         "vocoders": {
-            "studio_48k": voc_studio,
+            "studio_v2": voc_studio_v2,
+            "studio_48k": voc_studio_default,
+            "studio_v1": voc_studio_v1,
             "retro_lofi": voc_retro,
         },
+        "default_vocoder": "studio_v2" if voc_studio_v2["available"] else "studio_v1",
         "wav_format_cli_supported": cli_flags["wav_format"],
         "preset_cli_supported": cli_flags["preset"],
         "prompt_cli_supported": cli_flags["prompt"],
+        "shell_cli_supported": cli_flags["shell"],
         "binary_available": URSULA_BIN.is_file() and os.access(URSULA_BIN, os.X_OK),
         "ab_room_available": (STUDIO_DIR / "ursula_ab.html").is_file(),
     }
@@ -1421,16 +1453,200 @@ def prune_renders_dir() -> None:
 
 
 def select_vocoder(models: Dict[str, Any], vocoder_req: str) -> Tuple[str, Dict[str, Any]]:
-    mode = str(vocoder_req or "studio").strip().lower()
-    if mode in ("retro", "retro_lofi", "nsf", "lofi"):
-        v = models["vocoders"]["retro_lofi"]
+    mode = str(vocoder_req or "studio_v2").strip().lower()
+    vocoders = models["vocoders"]
+    if mode in ("retro", "retro_lofi", "nsf", "lofi", "voxnsf01"):
+        v = vocoders["retro_lofi"]
         if not v["available"]:
             raise FileNotFoundError("Retro Vocalizer model (vox_nsf_human.bin) is not available.")
         return "retro", v
-    v = models["vocoders"]["studio_48k"]
-    if not v["available"]:
-        raise FileNotFoundError("Studio 48k HNM-Vocos model (ursula_vocos_48k.bin) is not available.")
-    return "studio", v
+    if mode in ("studio_v1", "voxvoc01", "legacy", "v1"):
+        v = vocoders.get("studio_v1") or vocoders["studio_48k"]
+        if not v["available"]:
+            raise FileNotFoundError("Legacy Studio 48k HNM-Vocos model (ursula_vocos_48k.bin) is not available.")
+        return "studio_v1", v
+    # Default / studio / studio_v2 / voxvoc02: prefer VOXVOC02-P2, fall back cleanly to VOXVOC01
+    v2 = vocoders.get("studio_v2")
+    if v2 and v2.get("available"):
+        return "studio_v2", v2
+    v1 = vocoders.get("studio_v1") or vocoders.get("studio_48k")
+    if v1 and v1.get("available"):
+        return "studio_v1", v1
+    raise FileNotFoundError(
+        "Studio 48k HNM-Vocos model (ursula_vocos_v2_48k.bin or ursula_vocos_48k.bin) is not available."
+    )
+
+
+def validate_shell_id(shell_id_raw: Any) -> Optional[str]:
+    """Validate optional shell_id against [a-z0-9_-]+ to prevent path traversal."""
+    if shell_id_raw is None:
+        return None
+    if not isinstance(shell_id_raw, str):
+        raise ValueError("Invalid shell_id: must be a string matching [a-z0-9_-]+.")
+    sid = shell_id_raw.strip()
+    if not sid:
+        return None
+    if not SHELL_ID_RE.match(sid):
+        raise ValueError(
+            f"Invalid shell_id '{shell_id_raw}': only lowercase [a-z0-9_-] characters are allowed."
+        )
+    return sid
+
+
+def resolve_shell_path(shell_id_raw: Any, must_exist: bool = True) -> Optional[Tuple[str, Path]]:
+    """Resolve a validated shell_id strictly inside STUDIO_DIR/shells/."""
+    sid = validate_shell_id(shell_id_raw)
+    if sid is None:
+        return None
+    SHELLS_DIR.mkdir(parents=True, exist_ok=True)
+    candidate = (SHELLS_DIR / f"{sid}.shell").resolve()
+    try:
+        candidate.relative_to(SHELLS_DIR.resolve())
+    except Exception as exc:
+        raise ValueError(f"Shell path for '{sid}' escaped allowed shells directory.") from exc
+    if must_exist and not candidate.is_file():
+        raise FileNotFoundError(f"Cloned voice shell '{sid}' not found.")
+    return sid, candidate
+
+
+def sanitize_shell_slug(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9_-]+", "_", (name or "").strip().lower()).strip("_-")
+    if not slug:
+        slug = f"voice_{int(time.time())}"
+    return slug[:48]
+
+
+def list_saved_shells() -> Dict[str, Any]:
+    """List saved .shell files in STUDIO_DIR/shells."""
+    SHELLS_DIR.mkdir(parents=True, exist_ok=True)
+    shells: List[Dict[str, Any]] = []
+    for p in sorted(SHELLS_DIR.glob("*.shell"), key=lambda x: x.stat().st_mtime, reverse=True):
+        if not p.is_file():
+            continue
+        stem = p.stem
+        if not SHELL_ID_RE.match(stem):
+            continue
+        st = p.stat()
+        display_name = stem
+        try:
+            if st.st_size <= 1_048_576:
+                raw = p.read_bytes()
+                if raw.lstrip().startswith(b"{"):
+                    meta = json.loads(raw.decode("utf-8", errors="ignore"))
+                    if isinstance(meta, dict) and isinstance(meta.get("name"), str) and meta["name"].strip():
+                        display_name = meta["name"].strip()
+        except Exception:
+            pass
+        shells.append({
+            "shell_id": stem,
+            "name": display_name,
+            "filename": p.name,
+            "file_bytes": st.st_size,
+            "mtime": int(st.st_mtime),
+        })
+    return {
+        "ok": True,
+        "shells": shells,
+        "shell_cli_supported": get_cli_supported_flags()["shell"],
+    }
+
+
+def run_clone_shell_request(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Accept {name, wav_base64}, decode WAV (<= 15 MB), and invoke ursula clone-shell."""
+    models = detect_active_models()
+    if not models["binary_available"]:
+        raise RuntimeError(f"Pure-Rust binary not found at {URSULA_BIN}")
+
+    wav_b64 = payload.get("wav_base64")
+    if not isinstance(wav_b64, str) or not wav_b64.strip():
+        raise ValueError("Field 'wav_base64' must be a non-empty base64 string.")
+    b64_clean = wav_b64.strip()
+    if "," in b64_clean and b64_clean.lower().startswith("data:"):
+        b64_clean = b64_clean.split(",", 1)[1].strip()
+    # Quick upper-bound check before allocating full decoded buffer
+    if len(b64_clean) > int(MAX_CLONE_WAV_BYTES * 1.4) + 1024:
+        raise ValueError("Decoded WAV exceeds 15 MB limit.")
+    try:
+        wav_bytes = base64.b64decode(b64_clean, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"Invalid base64 WAV payload: {exc}") from exc
+
+    if not wav_bytes:
+        raise ValueError("Decoded WAV payload is empty.")
+    if len(wav_bytes) > MAX_CLONE_WAV_BYTES:
+        raise ValueError(
+            f"Decoded WAV size ({len(wav_bytes)} bytes) exceeds 15 MB cap ({MAX_CLONE_WAV_BYTES} bytes)."
+        )
+    if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        raise ValueError("Uploaded file is not a valid RIFF/WAVE (.wav) file.")
+
+    raw_name = str(payload.get("name") or "").strip()
+    slug = sanitize_shell_slug(raw_name)
+    display_name = raw_name or slug
+
+    SHELLS_DIR.mkdir(parents=True, exist_ok=True)
+    out_shell = (SHELLS_DIR / f"{slug}.shell").resolve()
+    try:
+        out_shell.relative_to(SHELLS_DIR.resolve())
+    except Exception as exc:
+        raise ValueError("Resolved shell output path escaped shells directory.") from exc
+
+    with tempfile.TemporaryDirectory(prefix="ursula_clone_") as td:
+        tmp_wav = Path(td) / "source.wav"
+        tmp_wav.write_bytes(wav_bytes)
+        cmd = [
+            str(URSULA_BIN), "clone-shell",
+            str(tmp_wav),
+            "--out", str(out_shell),
+            "--name", display_name,
+            "--json",
+        ]
+        t0 = time.perf_counter()
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=RENDER_TIMEOUT_S,
+            check=False,
+        )
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
+
+    if proc.returncode != 0 or not out_shell.is_file():
+        err_msg = (proc.stderr or proc.stdout or f"ursula clone-shell exited with code {proc.returncode}").strip()
+        raise RuntimeError(f"Voice shell cloning failed: {err_msg}")
+
+    parsed_shell: Dict[str, Any] = {}
+    stdout_str = (proc.stdout or "").strip()
+    if stdout_str:
+        try:
+            obj = json.loads(stdout_str)
+            if isinstance(obj, dict):
+                parsed_shell = obj
+        except json.JSONDecodeError:
+            # Try last JSON line if CLI printed log lines before JSON
+            for line in reversed(stdout_str.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            parsed_shell = obj
+                            break
+                    except json.JSONDecodeError:
+                        pass
+
+    res: Dict[str, Any] = dict(parsed_shell)
+    res.update({
+        "ok": True,
+        "shell_id": slug,
+        "name": display_name,
+        "shell_path": str(out_shell),
+        "file_bytes": out_shell.stat().st_size,
+        "elapsed_ms": elapsed_ms,
+        "shell_cli_supported": models["shell_cli_supported"],
+    })
+    return res
 
 
 def is_valid_phoneme_seq(text: str) -> bool:
@@ -1476,8 +1692,12 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     nocache = bool(payload.get("nocache", False))
     preset_id = controls["preset_id"]
     prompt_text = controls["prompt"]
+    shell_resolved = resolve_shell_path(payload.get("shell_id"), must_exist=True)
+    shell_id = shell_resolved[0] if shell_resolved is not None else None
+    shell_path = shell_resolved[1] if shell_resolved is not None else None
     pass_preset_cli = bool(preset_id and models["preset_cli_supported"])
     pass_prompt_cli = bool(prompt_text and models["prompt_cli_supported"])
+    pass_shell_cli = bool(shell_path is not None and models["shell_cli_supported"])
 
     RENDERS_DIR.mkdir(parents=True, exist_ok=True)
     cache_dict: Dict[str, Any] = {
@@ -1503,6 +1723,9 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         cache_dict["preset"] = preset_id
     if pass_prompt_cli:
         cache_dict["prompt"] = prompt_text
+    if pass_shell_cli and shell_path is not None:
+        cache_dict["shell_id"] = shell_id
+        cache_dict["shell_mtime"] = shell_path.stat().st_mtime_ns
     cache_spec = json.dumps(cache_dict, sort_keys=True)
     h = hashlib.sha256(cache_spec.encode("utf-8")).hexdigest()[:16]
     out_wav = RENDERS_DIR / f"sing_{voice['slug']}_{h}.wav"
@@ -1525,10 +1748,12 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "model_note": route["model_note"],
             "preset_id": preset_id,
             "prompt": prompt_text,
+            "shell_id": shell_id,
             "sliders": controls["sliders"],
             "matched_rules": controls["matched_rules"],
             "preset_cli_passed": pass_preset_cli,
             "prompt_cli_passed": pass_prompt_cli,
+            "shell_cli_passed": pass_shell_cli,
             "refine_steps": refine_steps,
             "refine_sigma": round(refine_sigma, 3),
             "wav_format": wav_fmt_info["wav_format"],
@@ -1566,6 +1791,8 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         cmd.extend(["--preset", str(preset_id)])
     if pass_prompt_cli:
         cmd.extend(["--prompt", str(prompt_text)])
+    if pass_shell_cli and shell_path is not None:
+        cmd.extend(["--shell", str(shell_path)])
     if double_track:
         cmd.append("--double-track")
 
@@ -1605,10 +1832,12 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         "model_note": route["model_note"],
         "preset_id": preset_id,
         "prompt": prompt_text,
+        "shell_id": shell_id,
         "sliders": controls["sliders"],
         "matched_rules": controls["matched_rules"],
         "preset_cli_passed": pass_preset_cli,
         "prompt_cli_passed": pass_prompt_cli,
+        "shell_cli_passed": pass_shell_cli,
         "refine_steps": refine_steps,
         "refine_sigma": round(refine_sigma, 3),
         "wav_format": wav_fmt_info["wav_format"],
@@ -1658,8 +1887,12 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     double_track = controls["double_track"]
     preset_id = controls["preset_id"]
     prompt_text = controls["prompt"]
+    shell_resolved = resolve_shell_path(payload.get("shell_id"), must_exist=True)
+    shell_id = shell_resolved[0] if shell_resolved is not None else None
+    shell_path = shell_resolved[1] if shell_resolved is not None else None
     pass_preset_cli = bool(preset_id and models["preset_cli_supported"])
     pass_prompt_cli = bool(prompt_text and models["prompt_cli_supported"])
+    pass_shell_cli = bool(shell_path is not None and models["shell_cli_supported"])
     controls["sliders"]["refine_steps"] = refine_steps
 
     # Decide whether to use `play-note` directly (ARPAbet phonemes) or single-word `sing` (Lyric-Step)
@@ -1709,6 +1942,9 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         cache_dict["preset"] = preset_id
     if pass_prompt_cli:
         cache_dict["prompt"] = prompt_text
+    if pass_shell_cli and shell_path is not None:
+        cache_dict["shell_id"] = shell_id
+        cache_dict["shell_mtime"] = shell_path.stat().st_mtime_ns
     cache_spec = json.dumps(cache_dict, sort_keys=True)
     h = hashlib.sha256(cache_spec.encode("utf-8")).hexdigest()[:16]
     out_wav = RENDERS_DIR / f"note_{voice['slug']}_m{midi}_{h}.wav"
@@ -1731,10 +1967,12 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "model_note": route["model_note"],
             "preset_id": preset_id,
             "prompt": prompt_text,
+            "shell_id": shell_id,
             "sliders": controls["sliders"],
             "matched_rules": controls["matched_rules"],
             "preset_cli_passed": pass_preset_cli,
             "prompt_cli_passed": pass_prompt_cli,
+            "shell_cli_passed": pass_shell_cli,
             "refine_steps": refine_steps,
             "refine_sigma": round(refine_sigma, 3),
             "wav_format": wav_fmt_info["wav_format"],
@@ -1786,6 +2024,8 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         cmd.extend(["--preset", str(preset_id)])
     if pass_prompt_cli:
         cmd.extend(["--prompt", str(prompt_text)])
+    if pass_shell_cli and shell_path is not None:
+        cmd.extend(["--shell", str(shell_path)])
     if double_track:
         cmd.append("--double-track")
 
@@ -1825,10 +2065,12 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         "model_note": route["model_note"],
         "preset_id": preset_id,
         "prompt": prompt_text,
+        "shell_id": shell_id,
         "sliders": controls["sliders"],
         "matched_rules": controls["matched_rules"],
         "preset_cli_passed": pass_preset_cli,
         "prompt_cli_passed": pass_prompt_cli,
+        "shell_cli_passed": pass_shell_cli,
         "refine_steps": refine_steps,
         "refine_sigma": round(refine_sigma, 3),
         "wav_format": wav_fmt_info["wav_format"],
@@ -1911,11 +2153,14 @@ def build_voices_response() -> Dict[str, Any]:
             "wav_format_cli_supported": models["wav_format_cli_supported"],
             "preset_cli_supported": models["preset_cli_supported"],
             "prompt_cli_supported": models["prompt_cli_supported"],
+            "shell_cli_supported": models["shell_cli_supported"],
+            "default_vocoder": models["default_vocoder"],
         },
         "n_singers": n_singers,
         "total_roster": len(VOICE_ROSTER),
         "suno_unlocked": models["has_flow2_29"],
         "vocoders": models["vocoders"],
+        "default_vocoder": models["default_vocoder"],
         "binary_available": models["binary_available"],
         "ab_room_available": models["ab_room_available"],
         "groups": groups,
@@ -2041,11 +2286,15 @@ class UrsulaStudioHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/presets":
                 self._send_json(build_presets_response())
                 return
+            if path == "/api/shells":
+                self._send_json(list_saved_shells())
+                return
             if path == "/api/health":
                 models = detect_active_models()
                 self._send_json({
                     "ok": True,
                     "active_flow_model": models["active_flow"]["filename"],
+                    "default_vocoder": models["default_vocoder"],
                     "n_singers": models["n_singers_available"],
                     "has_flow2_22": models["has_flow2_22"],
                     "has_flow2_29": models["has_flow2_29"],
@@ -2055,6 +2304,8 @@ class UrsulaStudioHandler(http.server.BaseHTTPRequestHandler):
                     "wav_format_cli_supported": models["wav_format_cli_supported"],
                     "preset_cli_supported": models["preset_cli_supported"],
                     "prompt_cli_supported": models["prompt_cli_supported"],
+                    "shell_cli_supported": models["shell_cli_supported"],
+                    "vocoders": models["vocoders"],
                     "binary_available": models["binary_available"],
                     "ab_room_available": models["ab_room_available"],
                 })
@@ -2079,7 +2330,8 @@ class UrsulaStudioHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             clen = int(self.headers.get("Content-Length", "0"))
-            if clen > 2_000_000:
+            max_body = 24_000_000 if path == "/api/clone-shell" else 2_000_000
+            if clen > max_body:
                 self._send_json({"ok": False, "error": "Payload too large"}, status=413)
                 return
             raw_body = self.rfile.read(clen) if clen > 0 else b"{}"
@@ -2093,6 +2345,10 @@ class UrsulaStudioHandler(http.server.BaseHTTPRequestHandler):
                     preset_id=payload.get("preset_id"),
                     lock_voice=bool(payload.get("lock_voice", False)),
                 )
+                self._send_json(res, status=200)
+                return
+            if path == "/api/clone-shell":
+                res = run_clone_shell_request(payload)
                 self._send_json(res, status=200)
                 return
             if path == "/api/sing":
@@ -2297,24 +2553,82 @@ def _self_test() -> None:
     )
     assert ctrl_dt_off["double_track"] is False
 
-    # Real disk check via build_voices_response
+    # 6. Verify VOXVOC02-P2 / VOXVOC01 / VOXNSF01 vocoder routing & fallback
+    mock_voc_all: Dict[str, Any] = {
+        "vocoders": {
+            "studio_v2": {"filename": "ursula_vocos_v2_48k.bin", "magic": "VOXVOC02", "available": True},
+            "studio_48k": {"filename": "ursula_vocos_v2_48k.bin", "magic": "VOXVOC02", "available": True},
+            "studio_v1": {"filename": "ursula_vocos_48k.bin", "magic": "VOXVOC01", "available": True},
+            "retro_lofi": {"filename": "vox_nsf_human.bin", "magic": "VOXNSF01", "available": True},
+        }
+    }
+    for req in ("", "studio", "studio_v2", "voxvoc02"):
+        mode, info = select_vocoder(mock_voc_all, req)
+        assert mode == "studio_v2" and info["magic"] == "VOXVOC02", (req, mode, info)
+    for req in ("studio_v1", "voxvoc01", "legacy"):
+        mode, info = select_vocoder(mock_voc_all, req)
+        assert mode == "studio_v1" and info["magic"] == "VOXVOC01", (req, mode, info)
+    for req in ("retro", "lofi", "nsf"):
+        mode, info = select_vocoder(mock_voc_all, req)
+        assert mode == "retro" and info["magic"] == "VOXNSF01", (req, mode, info)
+
+    # Clean fallback to VOXVOC01 when studio_v2 is absent
+    mock_voc_v1_only: Dict[str, Any] = {
+        "vocoders": {
+            "studio_v2": {"filename": "ursula_vocos_v2_48k.bin", "magic": "VOXVOC02", "available": False},
+            "studio_48k": {"filename": "ursula_vocos_48k.bin", "magic": "VOXVOC01", "available": True},
+            "studio_v1": {"filename": "ursula_vocos_48k.bin", "magic": "VOXVOC01", "available": True},
+            "retro_lofi": {"filename": "vox_nsf_human.bin", "magic": "VOXNSF01", "available": True},
+        }
+    }
+    mode_fb, info_fb = select_vocoder(mock_voc_v1_only, "studio_v2")
+    assert mode_fb == "studio_v1" and info_fb["magic"] == "VOXVOC01", (mode_fb, info_fb)
+
+    # 7. Verify shell_id validation & path-traversal rejection
+    assert validate_shell_id(None) is None
+    assert validate_shell_id("") is None
+    assert validate_shell_id("my_voice-01") == "my_voice-01"
+    for bad_sid in (
+        "../etc/passwd",
+        "..",
+        ".hidden",
+        "foo/bar",
+        "foo\\bar",
+        "voice.shell",
+        "UpperCase",
+        "has space",
+        "null\x00byte",
+        123,
+    ):
+        _expect_error(ValueError, lambda b=bad_sid: validate_shell_id(b), f"bad shell_id={bad_sid!r}")
+        _expect_error(ValueError, lambda b=bad_sid: resolve_shell_path(b, must_exist=False), f"resolve bad shell_id={bad_sid!r}")
+
+    # Real disk check via build_voices_response & detect_active_models
     vr = build_voices_response()
     assert vr["ok"] is True
     assert vr["active_flow_model"] == "ursula_flow2_22.bin", vr["active_flow_model"]
     assert vr["n_singers"] == 29, vr["n_singers"]
+    assert "studio_v2" in vr["vocoders"] and "studio_v1" in vr["vocoders"], vr["vocoders"]
+    if VOCOS_V2_PATH.is_file():
+        assert vr["vocoders"]["studio_v2"]["available"] is True, vr["vocoders"]["studio_v2"]
+        assert vr["vocoders"]["studio_48k"]["magic"] == "VOXVOC02", vr["vocoders"]["studio_48k"]
     for v in vr["voices"]:
         if v["id"] <= BASE_22_MAX_SINGER_ID:
             assert v["flow_model"] == "ursula_flow2_22.bin" and v["preview"] is False, v
         else:
             assert v["flow_model"] == "ursula_flow2_29.bin" and v["preview"] is True, v
+    shells_resp = list_saved_shells()
+    assert shells_resp["ok"] is True and isinstance(shells_resp["shells"], list)
     print(
         f"SELF-TEST PASS: 0..21->ursula_flow2_22.bin, 22..28->ursula_flow2_29.bin (preview), "
         f"voices_json_sync=29/29, presets=18/18, prompt_compiler=ok(deterministic+clamped), "
+        f"vocoder_routing=ok(default={vr['default_vocoder']}), shell_id_guard=ok, "
         f"overrides/allowlist/wav_format/f32-hdr ok, "
         f"DEFAULT_REFINE_STEPS={DEFAULT_REFINE_STEPS}, DEFAULT_REFINE_SIGMA={DEFAULT_REFINE_SIGMA}, "
         f"cli_flags={{wav_format:{vr['routing_policy']['wav_format_cli_supported']},"
         f"preset:{vr['routing_policy']['preset_cli_supported']},"
-        f"prompt:{vr['routing_policy']['prompt_cli_supported']}}}",
+        f"prompt:{vr['routing_policy']['prompt_cli_supported']},"
+        f"shell:{vr['routing_policy']['shell_cli_supported']}}}",
         flush=True,
     )
 
@@ -2350,8 +2664,10 @@ def main() -> None:
         f"  Flow2 22..28: {m29_desc}\n"
         f"  Defaults    : refine_steps={DEFAULT_REFINE_STEPS}, refine_sigma={DEFAULT_REFINE_SIGMA}, "
         f"wav_format={DEFAULT_WAV_FORMAT} (wav_flag={models['wav_format_cli_supported']}, "
-        f"preset_flag={models['preset_cli_supported']}, prompt_flag={models['prompt_cli_supported']})\n"
-        f"  Vocoders    : Studio 48k={models['vocoders']['studio_48k']['available']} | "
+        f"preset_flag={models['preset_cli_supported']}, prompt_flag={models['prompt_cli_supported']}, "
+        f"shell_flag={models['shell_cli_supported']})\n"
+        f"  Vocoders    : VOXVOC02-P2={models['vocoders']['studio_v2']['available']} | "
+        f"VOXVOC01={models['vocoders']['studio_v1']['available']} | "
         f"Retro 1MB={models['vocoders']['retro_lofi']['available']}\n"
         f"  Rust Engine : {URSULA_BIN} (ready={models['binary_available']})",
         flush=True,

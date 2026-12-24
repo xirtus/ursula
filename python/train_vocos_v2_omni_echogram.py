@@ -25,10 +25,15 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
+import os
 import random
+import shutil
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
@@ -54,6 +59,177 @@ DEFAULT_OMNI_SOURCES = [
     "tinysol:/content/tinysol_48k:0.25",
     "guitarset:/content/guitarset_48k:0.20",
 ]
+
+
+def _compute_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_write_text(dst: Path, text: str) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".{dst.name}.{os.getpid()}.tmp"
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".{dst.name}.{os.getpid()}.tmp"
+    try:
+        with src.open("rb") as f_in, tmp.open("wb") as f_out:
+            shutil.copyfileobj(f_in, f_out, length=1024 * 1024)
+            f_out.flush()
+            try:
+                os.fsync(f_out.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _upload_gh_release_asset(
+    bundle_zip: Path,
+    tag: str,
+    repo: str,
+    timeout_s: float = 90.0,
+) -> bool:
+    try:
+        up = subprocess.run(
+            ["gh", "release", "upload", tag, str(bundle_zip), "--repo", repo, "--clobber"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if up.returncode == 0:
+            print(f"[MIRROR] Uploaded {bundle_zip.name} -> gh release {repo}@{tag}", flush=True)
+            return True
+
+        cr = subprocess.run(
+            [
+                "gh",
+                "release",
+                "create",
+                tag,
+                str(bundle_zip),
+                "--repo",
+                repo,
+                "--prerelease",
+                "--title",
+                tag,
+                "--notes",
+                "Auto-mirrored VOXVOC02-OMNI-ECHO [BEST] bundle",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if cr.returncode == 0:
+            print(f"[MIRROR] Created prerelease & uploaded {bundle_zip.name} -> {repo}@{tag}", flush=True)
+            return True
+        err = (cr.stderr or up.stderr or "").strip()
+        print(f"[MIRROR WARN] gh release upload/create failed for {repo}@{tag}: {err}", flush=True)
+        return False
+    except subprocess.TimeoutExpired:
+        print(f"[MIRROR WARN] gh release upload timed out after {timeout_s:.0f}s for {repo}@{tag}", flush=True)
+        return False
+    except Exception as exc:
+        print(f"[MIRROR WARN] gh release upload error for {repo}@{tag}: {exc}", flush=True)
+        return False
+
+
+def mirror_best_artifacts(
+    bundle_zip: Path,
+    metrics_path: Optional[Path] = None,
+    mirror_dir: Optional[Path] = None,
+    gh_release_tag: Optional[str] = None,
+    gh_repo: str = "xirtus/ursula",
+    gh_timeout_s: float = 90.0,
+    gh_async: bool = True,
+) -> Dict[str, object]:
+    """Write `<bundle>.sha256`, atomically mirror [BEST] artifacts, and optionally upload via `gh`.
+
+    Never raises on transient mirror/network failures; logs `[MIRROR WARN]` so training continues.
+    """
+    bundle_zip = Path(bundle_zip)
+    sha_path = Path(f"{bundle_zip}.sha256")
+    digest: Optional[str] = None
+
+    try:
+        digest = _compute_sha256(bundle_zip)
+        _atomic_write_text(sha_path, f"{digest}  {bundle_zip.name}\n")
+    except Exception as exc:
+        print(f"[MIRROR WARN] Failed to write {sha_path}: {exc}", flush=True)
+
+    mirrored_ok = False
+    mirrored_files: List[Path] = []
+    if mirror_dir is not None:
+        m_dir = Path(mirror_dir)
+        sources = [bundle_zip]
+        if metrics_path is not None and Path(metrics_path).is_file():
+            sources.append(Path(metrics_path))
+        if sha_path.is_file():
+            sources.append(sha_path)
+        try:
+            m_dir.mkdir(parents=True, exist_ok=True)
+            for src in sources:
+                dst = m_dir / src.name
+                _atomic_copy_file(src, dst)
+                mirrored_files.append(dst)
+            mirrored_ok = True
+            print(
+                f"[MIRROR] Atomically mirrored {len(mirrored_files)} files -> {m_dir}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[MIRROR WARN] Mirror to {m_dir} failed (training continues): {exc}", flush=True)
+
+    gh_thread: Optional[threading.Thread] = None
+    if gh_release_tag:
+        if shutil.which("gh") is None:
+            print("[MIRROR WARN] `gh` CLI not found on PATH; skipping GitHub release upload", flush=True)
+        elif gh_async:
+            gh_thread = threading.Thread(
+                target=_upload_gh_release_asset,
+                args=(bundle_zip, gh_release_tag, gh_repo, gh_timeout_s),
+                daemon=True,
+                name="gh-release-mirror",
+            )
+            gh_thread.start()
+        else:
+            _upload_gh_release_asset(bundle_zip, gh_release_tag, gh_repo, gh_timeout_s)
+
+    return {
+        "sha256": digest,
+        "sha256_path": sha_path,
+        "mirrored": mirrored_ok,
+        "mirrored_files": mirrored_files,
+        "gh_thread": gh_thread,
+    }
 
 
 class InterHarmonicVoidLoss(nn.Module):
@@ -466,6 +642,24 @@ def main() -> None:
     )
     ap.add_argument("--cache-dir", type=Path, default=Path("/content/voxvoc02_cache"))
     ap.add_argument("--out-dir", type=Path, default=Path("/content/voxvoc02_omni_echo"))
+    ap.add_argument(
+        "--mirror-dir",
+        type=Path,
+        default=None,
+        help="Optional persistent mirror dir (e.g. Drive) for atomic [BEST] bundle + metrics + .sha256 backup",
+    )
+    ap.add_argument(
+        "--gh-release-tag",
+        type=str,
+        default=None,
+        help="Optional GitHub release tag to upload latest [BEST] bundle via gh CLI (non-blocking, 90s timeout)",
+    )
+    ap.add_argument(
+        "--gh-repo",
+        type=str,
+        default="xirtus/ursula",
+        help="GitHub owner/repo for --gh-release-tag uploads (default: xirtus/ursula)",
+    )
     ap.add_argument("--init-pt", type=Path, default=None, help="Warm-start from best_ema.pt (e.g. VOXVOC02-P3)")
     ap.add_argument("--init-bin", type=Path, default=None, help="Optional warm-start from VOXVOC02 .bin")
     ap.add_argument("--steps", type=int, default=8000)
@@ -569,6 +763,7 @@ def main() -> None:
     history = [m0]
     best_score = m0["composite_score"]
     stale = 0
+    last_gh_thread: Optional[threading.Thread] = None
     print(f"[Eval step 0] {json.dumps(m0)}", flush=True)
     (args.out_dir / "metrics_history.json").write_text(json.dumps(history, indent=2) + "\n")
     t0 = time.time()
@@ -686,6 +881,15 @@ def main() -> None:
                 torch.save({"step": step, "gen": ema_gen.state_dict(), "metrics": m}, args.out_dir / "best_ema.pt")
                 p2.write_bundle(args.out_dir, ab_dir, bundle_zip)
                 print(f"[BEST] Saved OMNI-ECHO bundle @ step {step} score={best_score:.4f}", flush=True)
+                mirror_res = mirror_best_artifacts(
+                    bundle_zip=bundle_zip,
+                    metrics_path=args.out_dir / "metrics_history.json",
+                    mirror_dir=args.mirror_dir,
+                    gh_release_tag=args.gh_release_tag,
+                    gh_repo=args.gh_repo,
+                )
+                if isinstance(mirror_res.get("gh_thread"), threading.Thread):
+                    last_gh_thread = mirror_res["gh_thread"]
             else:
                 stale += 1
                 print(
@@ -697,6 +901,9 @@ def main() -> None:
                     print(f"[STOP] Plateau reached at step {step}!", flush=True)
                     break
 
+    if last_gh_thread is not None and last_gh_thread.is_alive():
+        print("[MIRROR] Waiting for final GitHub release upload to finish...", flush=True)
+        last_gh_thread.join(timeout=95.0)
     print(f"[Done] OMNI-ECHO Best composite_score={best_score:.4f} -> {bundle_zip}", flush=True)
 
 

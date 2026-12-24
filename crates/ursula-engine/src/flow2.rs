@@ -156,6 +156,9 @@ impl VoxFlow2Header {
 #[derive(Clone, Debug)]
 pub struct Flow2Params {
     pub singer_id: usize,
+    /// Optional continuous speaker-simplex blend `(singer_id, weight)` pairs.
+    /// When empty, uses the exact zero-overhead `singer_slice(singer_id)` fast path.
+    pub singer_blend: Vec<(usize, f32)>,
     pub seed: u64,
     pub breath: f32,
     pub tension: f32,
@@ -173,6 +176,7 @@ impl Default for Flow2Params {
     fn default() -> Self {
         Self {
             singer_id: 0,
+            singer_blend: Vec::new(),
             seed: 42,
             breath: 0.2,
             tension: 0.0,
@@ -710,6 +714,50 @@ impl VoxFlow2Model {
         &self.singer_emb[id * d..(id + 1) * d]
     }
 
+    /// Resolve the active singer embedding vector from `fallback_id` and optional `blend`.
+    /// - When `blend` is empty, borrows `self.singer_slice(fallback_id)` directly (zero allocation, bit-exact).
+    /// - Clamps weights `>= 0.0` and skips non-finite weights; falls back to `fallback_id` if total weight `<= 1e-9`.
+    /// - When exactly one finite positive weight is active, borrows that singer's slice directly for bit-exact parity.
+    pub fn resolve_singer_embedding<'a>(
+        &'a self,
+        fallback_id: usize,
+        blend: &[(usize, f32)],
+    ) -> std::borrow::Cow<'a, [f32]> {
+        if blend.is_empty() {
+            return std::borrow::Cow::Borrowed(self.singer_slice(fallback_id));
+        }
+
+        let mut total_w = 0.0f64;
+        let mut active_count = 0usize;
+        let mut last_active_id = fallback_id;
+        for &(id, w) in blend {
+            if w.is_finite() && w > 0.0 {
+                total_w += w as f64;
+                active_count += 1;
+                last_active_id = id;
+            }
+        }
+        if !total_w.is_finite() || total_w <= 1e-9 {
+            return std::borrow::Cow::Borrowed(self.singer_slice(fallback_id));
+        }
+        if active_count == 1 {
+            return std::borrow::Cow::Borrowed(self.singer_slice(last_active_id));
+        }
+
+        let d = self.header.singer_dim;
+        let mut out = vec![0.0f32; d];
+        for &(id, w) in blend {
+            if w.is_finite() && w > 0.0 {
+                let scale = ((w as f64) / total_w) as f32;
+                let s = self.singer_slice(id);
+                for c in 0..d {
+                    out[c] += scale * s[c];
+                }
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
     #[inline]
     fn phoneme_slice(&self, ph_id: usize) -> &[f32] {
         let id = ph_id.min(self.header.n_phonemes.saturating_sub(1));
@@ -1089,7 +1137,8 @@ impl VoxFlow2Model {
         let n_ph = score.len();
         let ph_dim = self.header.ph_dim;
         let singer_dim = self.header.singer_dim;
-        let singer_vec = self.singer_slice(params.singer_id);
+        let singer_cow = self.resolve_singer_embedding(params.singer_id, &params.singer_blend);
+        let singer_vec: &[f32] = &singer_cow;
 
         // 1. Assemble Duration Net features [dur_in_dim, N_ph]
         let dur_in_dim = self.header.dur_in_dim();
@@ -2035,5 +2084,194 @@ mod tests {
     #[test]
     fn test_flow2_params_default_refine_sigma() {
         assert!((Flow2Params::default().refine_sigma - 0.08).abs() < 1e-6);
+        assert!(Flow2Params::default().singer_blend.is_empty());
+    }
+
+    #[test]
+    fn test_singer_blend_parity_and_interpolation() {
+        // Construct a tiny deterministic VoxFlow2Model to verify singer_blend behavior.
+        let mut rng = Rng::new(777);
+        let header = VoxFlow2Header {
+            n_singers: 4,
+            n_phonemes: 44,
+            ph_dim: 4,
+            singer_dim: 4,
+            d_model: 8,
+            n_layers: 1,
+            n_heads: 2,
+            ff_dim: 16,
+            conv_k: 3,
+            n_mels: 8,
+            ref_ch: 8,
+            ref_blocks: 1,
+            sample_rate: 48_000,
+            hop_length: 240,
+        };
+        let mut singer_emb = vec![0.0f32; header.n_singers * header.singer_dim];
+        // Give each singer a distinct orthogonal-ish embedding so blends are unmistakably different.
+        for s in 0..header.n_singers {
+            for c in 0..header.singer_dim {
+                singer_emb[s * header.singer_dim + c] = if c == s { 2.0 } else { -0.25 * (s as f32) };
+            }
+        }
+        let phoneme_emb: Vec<f32> = (0..header.n_phonemes * header.ph_dim)
+            .map(|_| rng.randn() * 0.1)
+            .collect();
+
+        let mk_conv = |rng: &mut Rng, ci: usize, co: usize, k: usize, dil: usize| -> Conv1d {
+            let pad = (k / 2) * dil;
+            Conv1d {
+                c_in: ci,
+                c_out: co,
+                kernel_size: k,
+                stride: 1,
+                padding: pad,
+                dilation: dil,
+                weight: (0..co * ci * k).map(|_| rng.randn() * 0.05).collect(),
+                bias: (0..co).map(|_| rng.randn() * 0.01).collect(),
+            }
+        };
+        let mk_ln = |ch: usize| -> LayerNorm {
+            LayerNorm {
+                channels: ch,
+                eps: FLOW2_LN_EPS,
+                weight: vec![1.0; ch],
+                bias: vec![0.0; ch],
+            }
+        };
+        let mk_lin = |rng: &mut Rng, ci: usize, co: usize| -> Linear {
+            Linear {
+                in_features: ci,
+                out_features: co,
+                weight: (0..co * ci).map(|_| rng.randn() * 0.05).collect(),
+                bias: (0..co).map(|_| rng.randn() * 0.01).collect(),
+            }
+        };
+        let mk_dw = |rng: &mut Rng, ch: usize, k: usize| -> DepthwiseConv1d {
+            DepthwiseConv1d {
+                channels: ch,
+                kernel_size: k,
+                padding: k / 2,
+                weight: (0..ch * k).map(|_| rng.randn() * 0.05).collect(),
+                bias: vec![0.0; ch],
+            }
+        };
+        let mk_res = |rng: &mut Rng, ch: usize, k: usize, dil: usize| -> DilatedResBlock {
+            DilatedResBlock {
+                conv: mk_conv(rng, ch, ch, k, dil),
+                norm: mk_ln(ch),
+            }
+        };
+
+        let dur_in = mk_conv(&mut rng, header.dur_in_dim(), FLOW2_DUR_CH, 3, 1);
+        let dur_blocks = (0..FLOW2_DUR_BLOCKS)
+            .map(|_| mk_res(&mut rng, FLOW2_DUR_CH, 3, 1))
+            .collect();
+        let dur_out = mk_conv(&mut rng, FLOW2_DUR_CH, 1, 1, 1);
+
+        let in_proj = mk_lin(&mut rng, header.cond_in_dim(), header.d_model);
+        let in_norm = mk_ln(header.d_model);
+        let layers = vec![ConformerBlock {
+            attn_norm: mk_ln(header.d_model),
+            qkv_proj: mk_lin(&mut rng, header.d_model, 3 * header.d_model),
+            out_proj: mk_lin(&mut rng, header.d_model, header.d_model),
+            conv_norm: mk_ln(header.d_model),
+            conv_pw1: mk_lin(&mut rng, header.d_model, 2 * header.d_model),
+            conv_dw: mk_dw(&mut rng, header.d_model, header.conv_k),
+            conv_ln: mk_ln(header.d_model),
+            conv_pw2: mk_lin(&mut rng, header.d_model, header.d_model),
+            ffn_norm: mk_ln(header.d_model),
+            ffn_w1: mk_lin(&mut rng, header.d_model, header.ff_dim),
+            ffn_w2: mk_lin(&mut rng, header.ff_dim, header.d_model),
+        }];
+        let enc_norm = mk_ln(header.d_model);
+
+        let pros_head = mk_lin(&mut rng, header.d_model, PROS_DIM);
+        let base_mel_head = mk_lin(&mut rng, header.d_model + PROS_DIM, header.n_mels);
+
+        let ref_in = mk_conv(&mut rng, header.ref_in_dim(), header.ref_ch, 1, 1);
+        let ref_blocks = vec![mk_res(&mut rng, header.ref_ch, 5, 1)];
+        let ref_out = mk_conv(&mut rng, header.ref_ch, header.n_mels, 1, 1);
+
+        let model = VoxFlow2Model {
+            header,
+            mel_mean: vec![-4.0; 8],
+            mel_std: vec![2.0; 8],
+            singer_emb,
+            phoneme_emb,
+            dur_in,
+            dur_blocks,
+            dur_out,
+            in_proj,
+            in_norm,
+            layers,
+            enc_norm,
+            pros_head,
+            base_mel_head,
+            ref_in,
+            ref_blocks,
+            ref_out,
+        };
+
+        let score = build_play_note_score("aa", 64.0, 0.15).expect("play_note score");
+
+        // 1. Empty singer_blend vs single-anchor [(2, 1.0)] -> bit-exact parity.
+        let p_empty = Flow2Params {
+            singer_id: 2,
+            singer_blend: Vec::new(),
+            seed: 42,
+            refine_steps: 0,
+            use_duration_net: false,
+            ..Flow2Params::default()
+        };
+        let p_single = Flow2Params {
+            singer_id: 0, // ignored when single active blend is present
+            singer_blend: vec![(2, 1.0)],
+            ..p_empty.clone()
+        };
+        let out_empty = model.infer_score(&score, &p_empty).expect("empty blend");
+        let out_single = model.infer_score(&score, &p_single).expect("single blend");
+        assert_eq!(out_empty.mel, out_single.mel);
+        assert_eq!(out_empty.prosody, out_single.prosody);
+        assert_eq!(out_empty.f0_hz, out_single.f0_hz);
+
+        // 2. Non-finite / negative / zero weights fall back cleanly to singer_id.
+        let p_bad_weights = Flow2Params {
+            singer_id: 2,
+            singer_blend: vec![(0, f32::NAN), (1, -5.0), (3, f32::INFINITY), (0, 0.0)],
+            ..p_empty.clone()
+        };
+        let out_bad = model.infer_score(&score, &p_bad_weights).expect("fallback blend");
+        assert_eq!(out_empty.mel, out_bad.mel);
+
+        // 3. 50/50 blend between singer 0 and singer 2 differs cleanly from both and stays finite.
+        let p_s0 = Flow2Params {
+            singer_id: 0,
+            singer_blend: Vec::new(),
+            ..p_empty.clone()
+        };
+        let out_s0 = model.infer_score(&score, &p_s0).expect("singer 0");
+        let p_half = Flow2Params {
+            singer_id: 0,
+            singer_blend: vec![(0, 0.5), (2, 0.5)],
+            ..p_empty.clone()
+        };
+        let out_half = model.infer_score(&score, &p_half).expect("50/50 blend");
+        assert!(out_half.mel.iter().all(|v| v.is_finite()));
+        assert!(out_half.prosody.iter().all(|v| v.is_finite()));
+        let diff_vs_s0: f32 = out_half
+            .mel
+            .iter()
+            .zip(out_s0.mel.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        let diff_vs_s2: f32 = out_half
+            .mel
+            .iter()
+            .zip(out_empty.mel.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(diff_vs_s0 > 1e-4, "50/50 blend must differ from singer 0");
+        assert!(diff_vs_s2 > 1e-4, "50/50 blend must differ from singer 2");
     }
 }

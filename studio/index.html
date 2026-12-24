@@ -2435,6 +2435,88 @@
     border-color: rgba(168, 85, 247, 0.34);
     color: var(--violet-bright);
   }
+  .vocoder-ab-cluster {
+    display: inline-flex;
+    align-items: center;
+    background: linear-gradient(180deg, #070c16, #0a111f);
+    border: 1px solid rgba(34, 211, 238, 0.24);
+    box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.55);
+    border-radius: 999px;
+    padding: 3px;
+    gap: 2px;
+  }
+  .voc-ab-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-dim);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    padding: 5px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+  }
+  .voc-ab-btn:hover { color: #fff; }
+  .voc-ab-btn.active {
+    background: linear-gradient(180deg, rgba(34, 211, 238, 0.22), rgba(14, 116, 144, 0.26));
+    border-color: rgba(34, 211, 238, 0.72);
+    color: #e0fbff;
+    box-shadow: 0 0 14px rgba(34, 211, 238, 0.28);
+  }
+  .voc-ab-btn.v1-active {
+    background: linear-gradient(180deg, rgba(168, 85, 247, 0.24), rgba(107, 33, 168, 0.24));
+    border-color: rgba(192, 132, 252, 0.72);
+    color: #f3e8ff;
+    box-shadow: 0 0 14px rgba(168, 85, 247, 0.28);
+  }
+  .voc-ab-btn.retro-active {
+    background: linear-gradient(180deg, rgba(245, 158, 11, 0.24), rgba(168, 85, 247, 0.22));
+    border-color: rgba(251, 191, 36, 0.75);
+    color: #fef08a;
+    box-shadow: 0 0 14px rgba(245, 158, 11, 0.30);
+  }
+  .clone-shell-row {
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-top: 8px;
+    margin-top: 2px;
+    border-top: 1px solid rgba(148, 175, 210, 0.12);
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  .clone-shell-row.drag-over {
+    background: rgba(16, 185, 129, 0.10);
+    border-color: rgba(16, 185, 129, 0.45);
+    border-radius: 7px;
+    padding: 8px;
+  }
+  .clone-file-input {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-dim);
+    max-width: 210px;
+  }
+  .clone-file-input::file-selector-button {
+    border: 1px solid rgba(16, 185, 129, 0.42);
+    background: rgba(16, 185, 129, 0.12);
+    color: #6ee7b7;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 650;
+    padding: 4px 8px;
+    border-radius: 6px;
+    margin-right: 7px;
+    cursor: pointer;
+  }
+  .clone-file-input::file-selector-button:hover {
+    background: rgba(16, 185, 129, 0.24);
+    color: #ecfdf5;
+  }
 </style>
 </head>
 <body>
@@ -2488,7 +2570,7 @@
             <div class="brand-title">URSULA</div>
             <div class="brand-sub">
               <span class="dot"></span>
-              <span id="engineBadgeText">48 kHz HNM-VOCOS · VOXFLOW2</span>
+              <span id="engineBadgeText">VOXVOC02-P2 48 kHz · VOXFLOW2</span>
             </div>
           </div>
         </div>
@@ -2506,13 +2588,18 @@
         </button>
       </div>
 
-      <!-- Center Mastering Mode Pill Cluster (matches mockup 1) -->
+      <!-- Center Mastering Mode Pill Cluster + Vocoder A/B Selector -->
       <nav class="nav-pill-cluster" role="tablist" aria-label="Ursula Studio Modes">
         <button class="nav-pill-btn active" id="tabBtnPhrase" onclick="switchTab('phrase')">Phrase Studio</button>
         <button class="nav-pill-btn" id="tabBtnKeyboard" onclick="switchTab('keyboard')">Live Keys</button>
         <button class="nav-pill-btn" id="tabBtnCapture" onclick="switchTab('capture')">Shell Forge</button>
-        <button class="nav-pill-btn" id="btnVocRetro" onclick="toggleVocoderMode()" title="Toggle between 48 kHz HNM-Vocos Studio and 1 MB Retro Vocalizer">Retro 1MB</button>
       </nav>
+
+      <div class="vocoder-ab-cluster" role="group" aria-label="Vocoder A/B Selector">
+        <button class="voc-ab-btn active" id="btnVocV2" onclick="setVocoderMode('studio_v2')" title="VOXVOC02-P2 48 kHz H=256 (95.01/100 ECHOGRAM CLEAN default)">VOXVOC02-P2 48k</button>
+        <button class="voc-ab-btn" id="btnVocV1" onclick="setVocoderMode('studio_v1')" title="VOXVOC01 Legacy 48 kHz HNM-Vocos for 1-click A/B">VOXVOC01 Legacy</button>
+        <button class="voc-ab-btn" id="btnVocRetro" onclick="setVocoderMode('retro')" title="VOXNSF01 1 MB Retro Vocalizer">VOXNSF01 Retro</button>
+      </div>
 
       <!-- Right Status, Utilities & Live Stereo Vertical LED Peak Meter -->
       <div class="topbar-right">
@@ -2725,6 +2812,19 @@
             <button class="mini-btn" onclick="clearVoicePresetAndPrompt()" title="Clear active preset & prompt DSP post-chain">Reset</button>
           </div>
           <div class="prompt-readout" id="promptReadout" style="display:none;"></div>
+          <div class="clone-shell-row" id="cloneShellDropZone"
+               ondragover="event.preventDefault(); this.classList.add('drag-over');"
+               ondragleave="this.classList.remove('drag-over');"
+               ondrop="handleCloneWavDrop(event)">
+            <span class="preset-prompt-label" style="color:#6ee7b7;">◎ Clone Any Voice (.wav → .shell)</span>
+            <input type="file" class="clone-file-input" id="cloneWavInput" accept=".wav,audio/wav" title="Pick or drop a dry vocal .wav (<= 15 MB)" />
+            <input type="text" class="input" id="cloneShellName" placeholder="Shell name (optional)…" style="width:155px; padding:5px 8px; font-size:11.5px;" />
+            <button class="mini-btn" id="btnCloneVoice" onclick="cloneVoiceFromWav()" style="border-color:rgba(16,185,129,0.55); color:#6ee7b7;">Clone Voice</button>
+            <select class="select" id="clonedShellSelect" style="width:auto; min-width:190px; padding:5px 9px; font-size:11.5px;" onchange="onClonedShellChanged()">
+              <option value="">Active Shell: Stock Voice</option>
+            </select>
+            <span id="cloneShellStatus" style="font-family:var(--font-mono); font-size:10px; color:var(--text-dim);"></span>
+          </div>
         </div>
 
         <!-- Bottom Machined SVG Rotary Knobs Console Strip (01_ursula_phrase_studio.jpg) -->
@@ -3221,11 +3321,14 @@ const state = {
   voicePresets: [],
   activePresetId: null,
   activePrompt: '',
+  clonedShells: [],
+  activeShellId: null,
+  shellCliSupported: false,
   nSingers: 22,
   activeFlowModel: 'ursula_flow2_22.bin',
   selectedVoiceId: 0,
   voiceFilter: 'all',
-  vocoderMode: 'studio', // 'studio' | 'retro'
+  vocoderMode: 'studio_v2', // 'studio_v2' | 'studio_v1' | 'retro'
   activeTab: 'phrase',
   kbMode: 'vowel',       // 'vowel' | 'lyric'
   kbPhoneme: 'aa',
@@ -4366,7 +4469,10 @@ function applySlidersToUI(sliders, opts = {}) {
     }
   }
   if (opts.vocoder) {
-    const mode = String(opts.vocoder).toLowerCase().includes('retro') ? 'retro' : 'studio';
+    const rawVoc = String(opts.vocoder).toLowerCase();
+    const mode = rawVoc.includes('retro') || rawVoc.includes('nsf') || rawVoc.includes('lofi')
+      ? 'retro'
+      : (rawVoc.includes('v1') || rawVoc.includes('legacy') || rawVoc.includes('voxvoc01') ? 'studio_v1' : 'studio_v2');
     setVocoderMode(mode);
   }
   syncControlLabels();
@@ -4648,21 +4754,155 @@ function toggleSidebar() {
 }
 
 function toggleVocoderMode() {
-  setVocoderMode(state.vocoderMode === 'studio' ? 'retro' : 'studio');
+  const order = ['studio_v2', 'studio_v1', 'retro'];
+  const idx = order.indexOf(state.vocoderMode);
+  setVocoderMode(order[(idx + 1) % order.length]);
 }
 
 function setVocoderMode(mode) {
-  state.vocoderMode = mode;
+  const norm = mode === 'studio' ? 'studio_v2' : mode;
+  state.vocoderMode = norm;
+  const v2Btn = document.getElementById('btnVocV2');
+  const v1Btn = document.getElementById('btnVocV1');
   const retroBtn = document.getElementById('btnVocRetro');
-  retroBtn.classList.toggle('retro-active', mode === 'retro');
-  document.getElementById('fftModeTag').textContent = mode === 'studio' ? 'VOXVOC01 48k' : 'VOXNSF01 1MB';
+  if (v2Btn) v2Btn.classList.toggle('active', norm === 'studio_v2');
+  if (v1Btn) v1Btn.classList.toggle('v1-active', norm === 'studio_v1');
+  if (retroBtn) retroBtn.classList.toggle('retro-active', norm === 'retro');
+  const fftTag = document.getElementById('fftModeTag');
+  if (fftTag) {
+    fftTag.textContent = norm === 'retro'
+      ? 'VOXNSF01 1MB'
+      : (norm === 'studio_v1' ? 'VOXVOC01 48k' : 'VOXVOC02-P2 48k');
+  }
   updateEngineBadge();
-  showToast(mode === 'retro' ? 'Switched to Retro Vocalizer 1MB (VOXNSF01)' : 'Switched to Studio 48 kHz HNM-Vocos (VOXVOC01)');
+  const toastMsg = norm === 'retro'
+    ? 'Switched to VOXNSF01 Retro 1MB'
+    : (norm === 'studio_v1'
+      ? 'Switched to VOXVOC01 Legacy 48 kHz (A/B)'
+      : 'Switched to VOXVOC02-P2 48 kHz H=256');
+  showToast(toastMsg);
 }
 
 function updateEngineBadge() {
-  const vocLabel = state.vocoderMode === 'studio' ? '48 kHz HNM-VOCOS' : '1 MB RETRO VOCALIZER';
+  const vocLabel = state.vocoderMode === 'retro'
+    ? 'VOXNSF01 RETRO 1MB'
+    : (state.vocoderMode === 'studio_v1' ? 'VOXVOC01 LEGACY 48k' : 'VOXVOC02-P2 48 kHz');
   document.getElementById('engineBadgeText').textContent = `${vocLabel} · ${state.activeFlowModel}`;
+}
+
+async function loadClonedShells(selectId = null) {
+  try {
+    const res = await fetch('/api/shells');
+    const data = await res.json();
+    if (!res.ok || !data.ok) return;
+    state.clonedShells = data.shells || [];
+    state.shellCliSupported = Boolean(data.shell_cli_supported);
+    const sel = document.getElementById('clonedShellSelect');
+    if (sel) {
+      const prev = selectId !== null ? selectId : (state.activeShellId || '');
+      sel.innerHTML = '<option value="">Active Shell: Stock Voice</option>';
+      for (const sh of state.clonedShells) {
+        const opt = document.createElement('option');
+        opt.value = sh.shell_id;
+        const kb = Math.max(1, Math.round((sh.file_bytes || 0) / 1024));
+        opt.textContent = `◎ ${sh.name || sh.shell_id} (${kb} KB)`;
+        sel.appendChild(opt);
+      }
+      if (prev && state.clonedShells.some(s => s.shell_id === prev)) {
+        sel.value = prev;
+        state.activeShellId = prev;
+      } else {
+        sel.value = '';
+        state.activeShellId = null;
+      }
+    }
+    const statusEl = document.getElementById('cloneShellStatus');
+    if (statusEl) {
+      statusEl.textContent = state.clonedShells.length
+        ? `${state.clonedShells.length} shell${state.clonedShells.length === 1 ? '' : 's'} ready`
+        : (state.shellCliSupported ? 'Drop .wav to clone' : 'Ready (CLI pending)');
+    }
+  } catch (err) {
+    console.warn('loadClonedShells failed:', err);
+  }
+}
+
+function onClonedShellChanged() {
+  const sel = document.getElementById('clonedShellSelect');
+  const val = sel ? sel.value.trim() : '';
+  state.activeShellId = val || null;
+  showToast(state.activeShellId ? `Active cloned shell: ${state.activeShellId}` : 'Cleared cloned shell (stock voice)');
+}
+
+function handleCloneWavDrop(ev) {
+  ev.preventDefault();
+  const dz = document.getElementById('cloneShellDropZone');
+  if (dz) dz.classList.remove('drag-over');
+  const files = ev.dataTransfer && ev.dataTransfer.files;
+  if (!files || !files.length) return;
+  const input = document.getElementById('cloneWavInput');
+  if (input && typeof DataTransfer !== 'undefined') {
+    const dt = new DataTransfer();
+    dt.items.add(files[0]);
+    input.files = dt.files;
+  }
+  const nameIn = document.getElementById('cloneShellName');
+  if (nameIn && !nameIn.value.trim()) {
+    nameIn.value = files[0].name.replace(/\.wav$/i, '');
+  }
+  showToast(`Loaded ${files[0].name} — click Clone Voice`);
+}
+
+function _readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const idx = result.indexOf(',');
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed to read WAV file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function cloneVoiceFromWav() {
+  const fileInput = document.getElementById('cloneWavInput');
+  const file = fileInput && fileInput.files && fileInput.files[0];
+  if (!file) {
+    showToast('Select or drop a .wav file first');
+    return;
+  }
+  if (file.size > 15 * 1024 * 1024) {
+    showToast('WAV file exceeds 15 MB limit');
+    return;
+  }
+  const nameInput = document.getElementById('cloneShellName');
+  const name = (nameInput && nameInput.value.trim()) || file.name.replace(/\.wav$/i, '');
+  const btn = document.getElementById('btnCloneVoice');
+  const statusEl = document.getElementById('cloneShellStatus');
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = 'Cloning voice shell…';
+  try {
+    const wavBase64 = await _readFileAsBase64(file);
+    const res = await fetch('/api/clone-shell', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, wav_base64: wavBase64 }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    await loadClonedShells(data.shell_id);
+    if (statusEl) statusEl.textContent = `✓ Cloned ${data.shell_id} (${data.elapsed_ms || 0} ms)`;
+    showToast(`Cloned voice shell: ${data.name || data.shell_id}`);
+  } catch (err) {
+    if (statusEl) statusEl.textContent = 'Clone error';
+    showToast(`Clone error: ${err.message}`);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function switchTab(tab) {
@@ -5289,7 +5529,10 @@ async function synthesizePhrase() {
   btn.disabled = true;
   document.getElementById('btnSynthLabel').textContent = 'Synthesizing in Rust…';
   statusEl.className = 'synth-status busy';
-  statusEl.innerHTML = `<span>Rendering <strong>${v.display_name}</strong> via pure-Rust ${state.vocoderMode === 'studio' ? 'VOXVOC01 48 kHz' : 'VOXNSF01 1MB'}…</span>`;
+  const vocDisplay = state.vocoderMode === 'retro'
+    ? 'VOXNSF01 1MB'
+    : (state.vocoderMode === 'studio_v1' ? 'VOXVOC01 48 kHz' : 'VOXVOC02-P2 48 kHz');
+  statusEl.innerHTML = `<span>Rendering <strong>${v.display_name}</strong>${state.activeShellId ? ` [shell:${state.activeShellId}]` : ''} via pure-Rust ${vocDisplay}…</span>`;
 
   const payload = {
     singer: v.slug,
@@ -5307,6 +5550,7 @@ async function synthesizePhrase() {
     vocoder: state.vocoderMode,
     ...(state.activePresetId ? { preset_id: state.activePresetId } : {}),
     ...(state.activePrompt ? { prompt: state.activePrompt } : {}),
+    ...(state.activeShellId ? { shell_id: state.activeShellId } : {}),
   };
 
   try {
@@ -5795,6 +6039,7 @@ async function triggerVocalNote(midi, velocity = 100) {
       tension,
       double_track: doubleTrack,
       vocoder: state.vocoderMode,
+      ...(state.activeShellId ? { shell_id: state.activeShellId } : {}),
       refine_steps: 0,
       seed: 42,
     };
@@ -5810,6 +6055,7 @@ async function triggerVocalNote(midi, velocity = 100) {
       tension,
       double_track: doubleTrack,
       vocoder: state.vocoderMode,
+      ...(state.activeShellId ? { shell_id: state.activeShellId } : {}),
       refine_steps: 0,
       seed: 42,
     };
@@ -6238,7 +6484,7 @@ async function initApp() {
   startVisualizerLoop();
   initWebMIDI(false);
 
-  await Promise.all([refreshVoices(false), loadPresets()]);
+  await Promise.all([refreshVoices(false), loadPresets(), loadClonedShells()]);
 
   // Auto-poll every 15s while on 22-singer model so ursula_flow2_29.bin unlocks live
   setInterval(() => {
