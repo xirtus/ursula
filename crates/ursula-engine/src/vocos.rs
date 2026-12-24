@@ -25,8 +25,10 @@
 //!   6. `head`: `Linear(dim -> head_out_dim)` where `head_out_dim = 4 * (n_fft / 2 + 1)`.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::f16::{
     f16_to_f32, f32_to_f16, read_f16_vec, read_f32_vec, read_u32, write_f16_slice, write_f32_slice,
@@ -1531,6 +1533,133 @@ fn coverage_mask(freq_hz: f32, f_cov: f32, fade_hz: f32) -> f32 {
 }
 
 // ============================================================================
+// Thread-Safe Precomputed STFT Plan & DWConv `w_kc` Caches (Zero `unsafe`)
+// ============================================================================
+
+struct CachedStftPlan {
+    n_fft: usize,
+    plan: FftPlan,
+    window: Vec<f32>,
+}
+
+/// Thread-safe bounded cache of immutable `(FftPlan, hann_window_periodic)` keyed by `n_fft`.
+fn get_or_build_stft_plan(n_fft: usize) -> Arc<CachedStftPlan> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<CachedStftPlan>>>> = OnceLock::new();
+    const MAX_ENTRIES: usize = 4;
+
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.iter().find(|entry| entry.n_fft == n_fft) {
+            return Arc::clone(hit);
+        }
+    }
+
+    let built = Arc::new(CachedStftPlan {
+        n_fft,
+        plan: FftPlan::new(n_fft),
+        window: hann_window_periodic(n_fft),
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(hit) = guard.iter().find(|entry| entry.n_fft == n_fft) {
+            return Arc::clone(hit);
+        }
+        if guard.len() >= MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push(Arc::clone(&built));
+    }
+    built
+}
+
+struct CachedDwWkc {
+    dim: usize,
+    dw_kernel: usize,
+    n_blocks: usize,
+    raw_weights: Vec<f32>,
+    w_kc_all: Vec<f32>,
+}
+
+impl CachedDwWkc {
+    fn matches(&self, dim: usize, dw_kernel: usize, blocks: &[ConvNeXtBlock]) -> bool {
+        if self.dim != dim || self.dw_kernel != dw_kernel || self.n_blocks != blocks.len() {
+            return false;
+        }
+        let dw_kc_len = dw_kernel * dim;
+        if self.raw_weights.len() != blocks.len() * dw_kc_len {
+            return false;
+        }
+        for (bi, block) in blocks.iter().enumerate() {
+            let w = &block.dwconv.weight;
+            if w.len() != dw_kc_len {
+                return false;
+            }
+            let cached = &self.raw_weights[bi * dw_kc_len..(bi + 1) * dw_kc_len];
+            if !cached
+                .iter()
+                .zip(w.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn build(dim: usize, dw_kernel: usize, blocks: &[ConvNeXtBlock]) -> Self {
+        let dw_kc_len = dw_kernel * dim;
+        let mut raw_weights = Vec::with_capacity(blocks.len() * dw_kc_len);
+        let mut w_kc_all = vec![0.0f32; blocks.len() * dw_kc_len];
+        for (bi, block) in blocks.iter().enumerate() {
+            raw_weights.extend_from_slice(&block.dwconv.weight);
+            let w_kc = &mut w_kc_all[bi * dw_kc_len..(bi + 1) * dw_kc_len];
+            block.dwconv.transpose_w_kc(w_kc);
+        }
+        Self {
+            dim,
+            dw_kernel,
+            n_blocks: blocks.len(),
+            raw_weights,
+            w_kc_all,
+        }
+    }
+}
+
+/// Thread-safe bounded cache of pre-transposed `dw_w_kc` buffers verified bit-exact.
+/// Avoids transposing DWConv weights on every `vocode_with_noise` call while preserving
+/// struct-literal compatibility for external callers (e.g., `lib.rs` tests).
+/// Note: `apply_urslora1` mutates only `pwconv1`/`pwconv2`, so LoRA-folded clones share
+/// the exact same cached `dw_w_kc` entry.
+fn get_or_build_dw_wkc(dim: usize, dw_kernel: usize, blocks: &[ConvNeXtBlock]) -> Arc<CachedDwWkc> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<CachedDwWkc>>>> = OnceLock::new();
+    const MAX_ENTRIES: usize = 4;
+
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard
+            .iter()
+            .find(|entry| entry.matches(dim, dw_kernel, blocks))
+        {
+            return Arc::clone(hit);
+        }
+    }
+
+    let built = Arc::new(CachedDwWkc::build(dim, dw_kernel, blocks));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(hit) = guard
+            .iter()
+            .find(|entry| entry.matches(dim, dw_kernel, blocks))
+        {
+            return Arc::clone(hit);
+        }
+        if guard.len() >= MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push(Arc::clone(&built));
+    }
+    built
+}
+
+// ============================================================================
 // VoxVocosModel (`VOXVOC01`) Loader, Serializer & HNM-iSTFT Vocoder
 // ============================================================================
 
@@ -1864,19 +1993,15 @@ impl VoxVocosModel {
         }
         layer_norm_frame_major_inplace(&self.embed_norm, &mut x_fm, t_frames);
 
-        // 3. ConvNeXt backbone in frame-major `[T, dim]` with pre-transposed `w_kc` (zero per-block realloc)
+        // 3. ConvNeXt backbone in frame-major `[T, dim]` with cached pre-transposed `w_kc`
         let hidden_dim = self.header.hidden_dim;
         let mut h_buf = vec![0.0f32; t_frames * dim];
         let mut mid_buf = vec![0.0f32; t_frames * hidden_dim];
         let mut out_buf = vec![0.0f32; t_frames * dim];
         let dw_kc_len = self.header.dw_kernel * dim;
-        let mut w_kc_all = vec![0.0f32; self.blocks.len() * dw_kc_len];
+        let dw_cache = get_or_build_dw_wkc(dim, self.header.dw_kernel, &self.blocks);
         for (bi, block) in self.blocks.iter().enumerate() {
-            let w_kc = &mut w_kc_all[bi * dw_kc_len..(bi + 1) * dw_kc_len];
-            block.dwconv.transpose_w_kc(w_kc);
-        }
-        for (bi, block) in self.blocks.iter().enumerate() {
-            let w_kc = &w_kc_all[bi * dw_kc_len..(bi + 1) * dw_kc_len];
+            let w_kc = &dw_cache.w_kc_all[bi * dw_kc_len..(bi + 1) * dw_kc_len];
             block.forward_frame_major_inplace_with_wkc(
                 &mut x_fm,
                 t_frames,
@@ -1894,8 +2019,9 @@ impl VoxVocosModel {
         self.head.forward_frame_major(&x_fm, t_frames, &mut head_out);
 
         // 5. CarrierGen: harmonic carrier + noise carrier -> unit phasors `U_harm`, `U_noise`
-        let window = hann_window_periodic(n_fft);
-        let plan = FftPlan::new(n_fft);
+        let stft_cache = get_or_build_stft_plan(n_fft);
+        let window = &stft_cache.window;
+        let plan = &stft_cache.plan;
 
         let use_coverage_mask = (self.header.flags & FLAG_CARRIER_COVERAGE_MASK) != 0;
         let use_noise_residual = (self.header.flags & FLAG_NOISE_RESIDUAL_WEIGHT) != 0;
@@ -2025,7 +2151,8 @@ impl VoxVocosModel {
             ));
         }
 
-        // Pre-validate every record before mutating any weights.
+        // Pre-validate every record (including duplicate target guard) before staging mutations.
+        let mut seen_targets = HashSet::with_capacity(lora.records.len());
         for (idx, rec) in lora.records.iter().enumerate() {
             if rec.block_idx >= self.blocks.len() {
                 return Err(format!(
@@ -2043,6 +2170,12 @@ impl VoxVocosModel {
                     ));
                 }
             };
+            if !seen_targets.insert((rec.block_idx, rec.layer_id)) {
+                return Err(format!(
+                    "URSLORA1 duplicate adapter target in record[{idx}]: block {} layer {}",
+                    rec.block_idx, rec.layer_id
+                ));
+            }
             if rec.in_features != target.in_features || rec.out_features != target.out_features {
                 return Err(format!(
                     "URSLORA1 record[{idx}] block={} layer={} shape ({} -> {}) != target ({} -> {})",
@@ -2076,10 +2209,12 @@ impl VoxVocosModel {
         let rank = h.rank;
         let scale = h.alpha / (rank as f32);
 
+        // Compute and validate every folded buffer before mutating any block weight.
+        let mut staged: Vec<(usize, u32, Vec<f32>)> = Vec::with_capacity(lora.records.len());
         for rec in &lora.records {
             let target = match rec.layer_id {
-                URSLORA1_LAYER_PWCONV1 => &mut self.blocks[rec.block_idx].pwconv1,
-                URSLORA1_LAYER_PWCONV2 => &mut self.blocks[rec.block_idx].pwconv2,
+                URSLORA1_LAYER_PWCONV1 => &self.blocks[rec.block_idx].pwconv1,
+                URSLORA1_LAYER_PWCONV2 => &self.blocks[rec.block_idx].pwconv2,
                 _ => continue,
             };
             let in_f = rec.in_features;
@@ -2087,10 +2222,11 @@ impl VoxVocosModel {
             let a = &rec.lora_a;
             let b = &rec.lora_b;
 
+            let mut folded = target.weight.clone();
             // Contiguous inner loop over `in_f` auto-vectorizes cleanly; skipping `b_ok == 0.0`
             // guarantees bit-exact identity when `B` is zero-initialized.
             for o in 0..out_f {
-                let w_row = &mut target.weight[o * in_f..(o + 1) * in_f];
+                let w_row = &mut folded[o * in_f..(o + 1) * in_f];
                 let b_row = &b[o * rank..(o + 1) * rank];
                 for k in 0..rank {
                     let b_ok = b_row[k] * scale;
@@ -2103,12 +2239,23 @@ impl VoxVocosModel {
                 }
             }
 
-            if !target.weight.iter().all(|v| v.is_finite()) {
+            if !folded.iter().all(|v| v.is_finite()) {
                 return Err(format!(
                     "URSLORA1 fold produced non-finite weight in block {} layer {}",
                     rec.block_idx, rec.layer_id
                 ));
             }
+            staged.push((rec.block_idx, rec.layer_id, folded));
+        }
+
+        // All adapters verified finite — commit atomically via O(1) Vec swaps.
+        for (block_idx, layer_id, folded) in staged {
+            let target = match layer_id {
+                URSLORA1_LAYER_PWCONV1 => &mut self.blocks[block_idx].pwconv1,
+                URSLORA1_LAYER_PWCONV2 => &mut self.blocks[block_idx].pwconv2,
+                _ => continue,
+            };
+            target.weight = folded;
         }
 
         Ok(())
@@ -3100,5 +3247,160 @@ mod tests {
         let expected = 0.01f32 + 16.0 * (f16_to_f32(f32_to_f16(0.01)) * f16_to_f32(f32_to_f16(0.02)));
         assert!((model.blocks[0].pwconv1.weight[0] - expected).abs() < 1e-5);
         assert!((model.blocks[9].pwconv2.weight[0] - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_urslora1_transactional_rollback_on_nonfinite() {
+        let mut model = make_synthetic_vocos(
+            FLAG_CARRIER_COVERAGE_MASK | FLAG_NOISE_RESIDUAL_WEIGHT,
+            0,
+        );
+        let dim = model.header.dim;
+        let hidden_dim = model.header.hidden_dim;
+        let n_blocks = model.header.n_blocks;
+        let rank = 2usize;
+        let alpha = 2.0f32;
+
+        let before_b0: Vec<u32> = model.blocks[0]
+            .pwconv1
+            .weight
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let before_b1: Vec<u32> = model.blocks[1]
+            .pwconv2
+            .weight
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+
+        // Adapter 0 produces a valid non-zero delta; adapter 1 overflows finite * finite -> Inf.
+        let lora = UrsLora1 {
+            header: UrsLora1Header {
+                version: URSLORA1_VERSION,
+                rank,
+                alpha,
+                dim,
+                hidden_dim,
+                n_blocks,
+                n_adapters: 2,
+                flags: 0,
+            },
+            records: vec![
+                UrsLora1Record {
+                    block_idx: 0,
+                    layer_id: URSLORA1_LAYER_PWCONV1,
+                    in_features: dim,
+                    out_features: hidden_dim,
+                    lora_a: vec![1.0f32; rank * dim],
+                    lora_b: vec![0.5f32; hidden_dim * rank],
+                },
+                UrsLora1Record {
+                    block_idx: 1,
+                    layer_id: URSLORA1_LAYER_PWCONV2,
+                    in_features: hidden_dim,
+                    out_features: dim,
+                    lora_a: vec![1e25f32; rank * hidden_dim],
+                    lora_b: vec![1e25f32; dim * rank],
+                },
+            ],
+            sha256: [0u8; 32],
+        };
+
+        let err = model
+            .apply_urslora1(&lora)
+            .expect_err("overflow in adapter #2 must return Err");
+        assert!(err.contains("non-finite"), "unexpected error: {err}");
+
+        let after_b0: Vec<u32> = model.blocks[0]
+            .pwconv1
+            .weight
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let after_b1: Vec<u32> = model.blocks[1]
+            .pwconv2
+            .weight
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(before_b0, after_b0, "block 0 weights must remain bit-exact untouched");
+        assert_eq!(before_b1, after_b1, "block 1 weights must remain bit-exact untouched");
+    }
+
+    #[test]
+    fn test_urslora1_rejects_duplicate_target() {
+        let mut model = make_synthetic_vocos(
+            FLAG_CARRIER_COVERAGE_MASK | FLAG_NOISE_RESIDUAL_WEIGHT,
+            0,
+        );
+        let dim = model.header.dim;
+        let hidden_dim = model.header.hidden_dim;
+        let n_blocks = model.header.n_blocks;
+        let rank = 2usize;
+
+        let before_b0: Vec<u32> = model.blocks[0]
+            .pwconv1
+            .weight
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+
+        let rec = UrsLora1Record {
+            block_idx: 0,
+            layer_id: URSLORA1_LAYER_PWCONV1,
+            in_features: dim,
+            out_features: hidden_dim,
+            lora_a: vec![0.5f32; rank * dim],
+            lora_b: vec![0.5f32; hidden_dim * rank],
+        };
+        let lora = UrsLora1 {
+            header: UrsLora1Header {
+                version: URSLORA1_VERSION,
+                rank,
+                alpha: 2.0,
+                dim,
+                hidden_dim,
+                n_blocks,
+                n_adapters: 2,
+                flags: 0,
+            },
+            records: vec![rec.clone(), rec],
+            sha256: [0u8; 32],
+        };
+
+        let err = model
+            .apply_urslora1(&lora)
+            .expect_err("duplicate (block_idx, layer_id) must be rejected");
+        assert!(err.contains("duplicate"), "unexpected error: {err}");
+
+        let after_b0: Vec<u32> = model.blocks[0]
+            .pwconv1
+            .weight
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(before_b0, after_b0, "block 0 weights must remain bit-exact untouched");
+    }
+
+    #[test]
+    fn test_vocos_stft_and_dw_wkc_caches_reuse_and_invalidate() {
+        let p1 = get_or_build_stft_plan(64);
+        let p2 = get_or_build_stft_plan(64);
+        assert!(Arc::ptr_eq(&p1, &p2), "STFT plan cache must reuse entry for same n_fft");
+
+        let mut model = make_synthetic_vocos(0, 0);
+        let w1 = get_or_build_dw_wkc(model.header.dim, model.header.dw_kernel, &model.blocks);
+        let w2 = get_or_build_dw_wkc(model.header.dim, model.header.dw_kernel, &model.blocks);
+        assert!(Arc::ptr_eq(&w1, &w2), "dw_w_kc cache must reuse entry for identical weights");
+
+        // Mutating DWConv weight in place invalidates cache cleanly.
+        model.blocks[0].dwconv.weight[0] += 0.125;
+        let w3 = get_or_build_dw_wkc(model.header.dim, model.header.dw_kernel, &model.blocks);
+        assert!(!Arc::ptr_eq(&w1, &w3), "dw_w_kc cache must invalidate on weight mutation");
+        assert_eq!(
+            w3.w_kc_all[0].to_bits(),
+            model.blocks[0].dwconv.weight[0].to_bits()
+        );
     }
 }

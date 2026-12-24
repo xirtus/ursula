@@ -12,16 +12,20 @@
 //! - Every caller-provided output buffer is strictly bounds-checked and always NUL-terminated
 //!   on a valid UTF-8 character boundary when `buf != NULL && cap > 0`.
 
+use std::collections::HashMap;
 use std::env;
 use std::ffi::{c_char, CStr};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::{Arc, Mutex};
 
+use crate::expression::double_track_right_seed;
 use crate::flow::align_lyrics_and_midi;
 use crate::flow2::{Flow2Params, VoxFlow2Model};
 use crate::json::{self, Value as JsonValue};
+use crate::osing::sha256_hex;
 use crate::presets::{self, PresetVault, SliderState};
 use crate::shell::{clone_shell_from_wav, load_shell};
 use crate::vocos::VoxVocosModel;
@@ -47,17 +51,145 @@ pub const URSULA_ERR_BUFFER_TOO_SMALL: i32 = -7;
 pub const URSULA_ERR_PANIC: i32 = -99;
 
 const DEFAULT_PRESETS_REL_PATH: &str = "models/presets/ursula_presets_v1.json";
+const MAX_CACHED_LORA_VOCODERS: usize = 8;
+
+/// Owned interleaved `f32` PCM buffer returned by [`ursula_engine_sing_pcm`].
+/// Always release with [`ursula_engine_free_pcm`].
+#[repr(C)]
+pub struct UrsulaPcmBuffer {
+    /// Interleaved `f32` PCM samples in `[-1.0, 1.0]` (`NULL` when empty or freed).
+    pub samples: *mut f32,
+    /// Total number of `f32` elements (`frames * channels`).
+    pub sample_count: usize,
+    /// Output sample rate in Hz (typically `48000`).
+    pub sample_rate: u32,
+    /// Channel count (`1` = mono, `2` = stereo).
+    pub channels: u32,
+}
+
+impl UrsulaPcmBuffer {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            samples: ptr::null_mut(),
+            sample_count: 0,
+            sample_rate: 0,
+            channels: 0,
+        }
+    }
+}
 
 /// Static NUL-terminated engine version string (never dangling).
 static URSULA_VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 static URSULA_FALLBACK_VERSION_CSTR: &[u8] = b"0.0.0\0";
 
 /// Opaque in-memory handle holding preloaded `VOXFLOW2` acoustic + `VOXVOC01`/`VOXVOC02` vocoder
-/// weights so consecutive renders execute with 0 ms model-reload overhead.
+/// weights plus bounded in-RAM caches for folded `URSLORA1` vocoders and the preset vault so
+/// consecutive renders execute with 0 ms model-reload and 0 ms re-fold overhead.
 pub struct UrsulaEngineHandle {
     flow: VoxFlow2Model,
-    vocoder: VoxVocosModel,
+    vocoder: Arc<VoxVocosModel>,
     model_dir: Option<PathBuf>,
+    lora_vocoder_cache: Mutex<HashMap<String, Arc<VoxVocosModel>>>,
+    preset_vault_cache: Mutex<Option<Arc<PresetVault>>>,
+}
+
+/// Compute a canonical collision-free SHA-256 cache key for a slice of `URSLORA1` entries.
+/// Returns `None` when no non-empty entries exist.
+fn canonical_lora_cache_key(entries: &[String]) -> Option<String> {
+    let mut non_empty = entries
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .peekable();
+    non_empty.peek()?;
+    let mut buf = Vec::new();
+    for entry in non_empty {
+        buf.extend_from_slice(&(entry.len() as u64).to_le_bytes());
+        buf.extend_from_slice(entry.as_bytes());
+    }
+    Some(sha256_hex(&buf))
+}
+
+impl UrsulaEngineHandle {
+    /// Return a vocoder `Arc` with `entries` folded in, hitting the bounded in-RAM cache
+    /// whenever the canonical SHA-256 of `entries` has already been folded.
+    fn resolve_vocoder_for_lora(&self, entries: &[String]) -> Result<Arc<VoxVocosModel>, String> {
+        let Some(key) = canonical_lora_cache_key(entries) else {
+            return Ok(Arc::clone(&self.vocoder));
+        };
+
+        {
+            let cache = self
+                .lora_vocoder_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cache.get(&key) {
+                return Ok(Arc::clone(hit));
+            }
+        }
+
+        // Decode, SHA-256 verify, clone, and fold outside the mutex so parallel calls never block.
+        let folded = Arc::new(self.vocoder.with_urslora1_entries(entries)?);
+
+        let mut cache = self
+            .lora_vocoder_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        if cache.len() >= MAX_CACHED_LORA_VOCODERS {
+            if let Some(evict_key) = cache.keys().next().cloned() {
+                cache.remove(&evict_key);
+            }
+        }
+        cache.insert(key, Arc::clone(&folded));
+        Ok(folded)
+    }
+
+    /// Lazily load and cache `ursula_presets_v1.json` once in RAM.
+    fn get_preset_vault(&self) -> Result<Arc<PresetVault>, String> {
+        let mut guard = self
+            .preset_vault_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(vault) = guard.as_ref() {
+            return Ok(Arc::clone(vault));
+        }
+        let vault_path = resolve_presets_vault_path(self.model_dir.as_deref())?;
+        let vault = Arc::new(PresetVault::load_from_file(&vault_path)?);
+        *guard = Some(Arc::clone(&vault));
+        Ok(vault)
+    }
+}
+
+#[inline]
+fn clamp_pcm_sample(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn interleave_stereo_clamped(left: &[f32], right: &[f32]) -> Vec<f32> {
+    let frames = left.len().max(right.len());
+    let mut out = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        out.push(clamp_pcm_sample(left.get(i).copied().unwrap_or(0.0)));
+        out.push(clamp_pcm_sample(right.get(i).copied().unwrap_or(0.0)));
+    }
+    out
+}
+
+fn zero_pcm_buffer(pcm: *mut UrsulaPcmBuffer) {
+    if !pcm.is_null() {
+        // SAFETY: Caller provides a valid writable `UrsulaPcmBuffer` pointer when non-null.
+        unsafe {
+            *pcm = UrsulaPcmBuffer::empty();
+        }
+    }
 }
 
 /// Safely write `msg` into a C buffer `buf` of capacity `cap`, always NUL-terminating when
@@ -281,8 +413,10 @@ pub extern "C" fn ursula_engine_create(
         let model_dir = Path::new(flow_str).parent().map(Path::to_path_buf);
         let handle = Box::new(UrsulaEngineHandle {
             flow,
-            vocoder,
+            vocoder: Arc::new(vocoder),
             model_dir,
+            lora_vocoder_cache: Mutex::new(HashMap::new()),
+            preset_vault_cache: Mutex::new(None),
         });
         Ok(Box::into_raw(handle))
     }));
@@ -313,8 +447,14 @@ pub extern "C" fn ursula_engine_destroy(handle: *mut UrsulaEngineHandle) {
     }));
 }
 
+struct SynthResult {
+    left: Vec<f32>,
+    right: Option<Vec<f32>>,
+    sample_rate: u32,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn sing_wav_inner(
+fn synthesize_core(
     handle: *const UrsulaEngineHandle,
     singer_id: u32,
     lyrics: *const c_char,
@@ -324,11 +464,14 @@ fn sing_wav_inner(
     tension: f32,
     ext_sliders: Option<(f32, f32, f32, f32)>,
     clean_studio: f32,
+    seed: u64,
+    double_track: bool,
+    default_refine_steps: u32,
+    refine_steps_override: Option<u32>,
     shell_path: *const c_char,
     preset_id: *const c_char,
     prompt: *const c_char,
-    out_wav_path: *const c_char,
-) -> Result<(), (i32, String)> {
+) -> Result<SynthResult, (i32, String)> {
     if handle.is_null() {
         return Err((URSULA_ERR_NULL_PTR, "engine handle is NULL".to_string()));
     }
@@ -337,7 +480,6 @@ fn sing_wav_inner(
 
     let lyrics_str = read_required_cstr(lyrics, "lyrics")?;
     let midi_str = read_required_cstr(midi_csv, "midi_csv")?;
-    let out_wav_str = read_required_cstr(out_wav_path, "out_wav_path")?;
     let shell_opt = read_optional_cstr(shell_path, "shell_path")?;
     let preset_opt = read_optional_cstr(preset_id, "preset_id")?;
     let prompt_opt = read_optional_cstr(prompt, "prompt")?;
@@ -387,14 +529,13 @@ fn sing_wav_inner(
         .unwrap_or_default();
 
     let mut base_sliders = if let Some(pid) = preset_opt {
-        let vault_path = resolve_presets_vault_path(engine.model_dir.as_deref())
-            .map_err(|e| (URSULA_ERR_MODEL_LOAD, e))?;
-        let vault = PresetVault::load_from_file(&vault_path)
+        let vault = engine
+            .get_preset_vault()
             .map_err(|e| (URSULA_ERR_MODEL_LOAD, e))?;
         let preset = vault.find_by_id_or_name(pid).ok_or_else(|| {
             (
                 URSULA_ERR_MODEL_LOAD,
-                format!("unknown preset '{pid}' in '{}'", vault_path.display()),
+                format!("unknown preset '{pid}' in preset vault '{DEFAULT_PRESETS_REL_PATH}'"),
             )
         })?;
         preset.sliders.clone()
@@ -405,7 +546,7 @@ fn sing_wav_inner(
             breath: breath.clamp(0.0, 1.0),
             tension: tension.clamp(-1.0, 1.0),
             clean_studio: clean_studio.clamp(0.0, 1.0),
-            refine_steps: 8,
+            refine_steps: default_refine_steps,
             refine_sigma: 0.08,
             ..SliderState::default()
         }
@@ -423,16 +564,20 @@ fn sing_wav_inner(
         base_sliders = base_sliders.clamped();
     }
 
-    let sliders = if let Some(p_str) = prompt_opt {
+    let mut sliders = if let Some(p_str) = prompt_opt {
         presets::compile_prompt_to_sliders(&base_sliders, p_str).0
     } else {
         base_sliders.clamped()
     };
 
+    if let Some(steps) = refine_steps_override {
+        sliders.refine_steps = steps.min(presets::REFINE_STEPS_MAX);
+    }
+
     let params = Flow2Params {
         singer_id: sid,
         singer_blend,
-        seed: 42,
+        seed,
         breath: sliders.breath,
         tension: sliders.tension,
         clean_studio: sliders.clean_studio,
@@ -441,38 +586,183 @@ fn sing_wav_inner(
         use_duration_net: true,
     };
 
-    // Fold any embedded URSLORA1 adapters into a per-render clone (leaving engine.vocoder untouched).
-    let folded_vocoder;
+    // Retrieve cached folded URSLORA1 vocoder Arc (or base Arc with 0 clone / 0 fold).
     let active_vocoder = if let Some(sh) = &loaded_shell {
-        if !sh.lora_blocks.is_empty() {
-            folded_vocoder = engine
-                .vocoder
-                .with_urslora1_entries(&sh.lora_blocks)
-                .map_err(|e| (URSULA_ERR_MODEL_LOAD, e))?;
-            &folded_vocoder
-        } else {
-            &engine.vocoder
-        }
+        engine
+            .resolve_vocoder_for_lora(&sh.lora_blocks)
+            .map_err(|e| (URSULA_ERR_MODEL_LOAD, e))?
     } else {
-        &engine.vocoder
+        Arc::clone(&engine.vocoder)
     };
 
-    let flow_out = engine
+    let sr = active_vocoder.header.sample_rate as u32;
+    let flow_l = engine
         .flow
         .infer_score(&score, &params)
         .map_err(|e| (URSULA_ERR_SYNTH, e))?;
-    let wav_raw = active_vocoder
-        .vocode(&flow_out.mel, &flow_out.f0_hz, params.seed)
+    let wav_l = active_vocoder
+        .vocode(&flow_l.mel, &flow_l.f0_hz, params.seed)
         .map_err(|e| (URSULA_ERR_SYNTH, e))?;
 
-    let sr = active_vocoder.header.sample_rate as u32;
-    let (proc_l, opt_r) = presets::apply_slider_dsp(&wav_raw, sr, &sliders);
-    if let Some(proc_r) = opt_r {
-        write_wav_stereo_format(out_wav_str, &proc_l, &proc_r, sr, WavFormat::Pcm16)
+    if double_track {
+        let seed_r = double_track_right_seed(seed);
+        let params_r = Flow2Params {
+            seed: seed_r,
+            ..params
+        };
+        let flow_r = engine
+            .flow
+            .infer_score(&score, &params_r)
+            .map_err(|e| (URSULA_ERR_SYNTH, e))?;
+        let wav_r = active_vocoder
+            .vocode(&flow_r.mel, &flow_r.f0_hz, seed_r)
+            .map_err(|e| (URSULA_ERR_SYNTH, e))?;
+
+        let mut per_ch = sliders;
+        per_ch.double_width = 0.0;
+        let (proc_l, _) = presets::apply_slider_dsp(&wav_l, sr, &per_ch);
+        let (proc_r, _) = presets::apply_slider_dsp(&wav_r, sr, &per_ch);
+        Ok(SynthResult {
+            left: proc_l,
+            right: Some(proc_r),
+            sample_rate: sr,
+        })
+    } else {
+        let (proc_l, opt_r) = presets::apply_slider_dsp(&wav_l, sr, &sliders);
+        Ok(SynthResult {
+            left: proc_l,
+            right: opt_r,
+            sample_rate: sr,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sing_wav_inner(
+    handle: *const UrsulaEngineHandle,
+    singer_id: u32,
+    lyrics: *const c_char,
+    midi_csv: *const c_char,
+    tempo: f32,
+    breath: f32,
+    tension: f32,
+    ext_sliders: Option<(f32, f32, f32, f32)>,
+    clean_studio: f32,
+    shell_path: *const c_char,
+    preset_id: *const c_char,
+    prompt: *const c_char,
+    out_wav_path: *const c_char,
+) -> Result<(), (i32, String)> {
+    if handle.is_null() {
+        return Err((URSULA_ERR_NULL_PTR, "engine handle is NULL".to_string()));
+    }
+    let out_wav_str = read_required_cstr(out_wav_path, "out_wav_path")?;
+    let res = synthesize_core(
+        handle,
+        singer_id,
+        lyrics,
+        midi_csv,
+        tempo,
+        breath,
+        tension,
+        ext_sliders,
+        clean_studio,
+        42,
+        false,
+        presets::REFINE_STEPS_DEFAULT,
+        None,
+        shell_path,
+        preset_id,
+        prompt,
+    )?;
+    if let Some(proc_r) = res.right {
+        write_wav_stereo_format(out_wav_str, &res.left, &proc_r, res.sample_rate, WavFormat::Pcm16)
             .map_err(|e| (URSULA_ERR_IO, e))?;
     } else {
-        write_wav_mono_format(out_wav_str, &proc_l, sr, WavFormat::Pcm16)
+        write_wav_mono_format(out_wav_str, &res.left, res.sample_rate, WavFormat::Pcm16)
             .map_err(|e| (URSULA_ERR_IO, e))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sing_pcm_inner(
+    handle: *const UrsulaEngineHandle,
+    singer_id: u32,
+    lyrics: *const c_char,
+    midi_csv: *const c_char,
+    tempo: f32,
+    breath: f32,
+    tension: f32,
+    clean_studio: f32,
+    chest: f32,
+    air: f32,
+    brightness: f32,
+    fry: f32,
+    seed: u64,
+    double_track: i32,
+    refine_steps: i32,
+    shell_path: *const c_char,
+    preset_id: *const c_char,
+    prompt: *const c_char,
+    out_pcm: *mut UrsulaPcmBuffer,
+) -> Result<(), (i32, String)> {
+    if out_pcm.is_null() {
+        return Err((
+            URSULA_ERR_NULL_PTR,
+            "required pointer 'out_pcm' is NULL".to_string(),
+        ));
+    }
+    zero_pcm_buffer(out_pcm);
+
+    let refine_override = if refine_steps < 0 {
+        None
+    } else {
+        Some((refine_steps as u32).min(presets::REFINE_STEPS_MAX))
+    };
+
+    let res = synthesize_core(
+        handle,
+        singer_id,
+        lyrics,
+        midi_csv,
+        tempo,
+        breath,
+        tension,
+        Some((chest, air, brightness, fry)),
+        clean_studio,
+        seed,
+        double_track != 0,
+        presets::REFINE_STEPS_DEFAULT,
+        refine_override,
+        shell_path,
+        preset_id,
+        prompt,
+    )?;
+
+    let (interleaved, channels): (Vec<f32>, u32) = if let Some(proc_r) = res.right {
+        (interleave_stereo_clamped(&res.left, &proc_r), 2)
+    } else {
+        let mono = res.left.into_iter().map(clamp_pcm_sample).collect();
+        (mono, 1)
+    };
+
+    let (samples_ptr, sample_count) = if interleaved.is_empty() {
+        (ptr::null_mut(), 0usize)
+    } else {
+        let boxed: Box<[f32]> = interleaved.into_boxed_slice();
+        let len = boxed.len();
+        (Box::into_raw(boxed) as *mut f32, len)
+    };
+
+    // SAFETY: `out_pcm` was checked non-null above and caller guarantees valid writable storage.
+    unsafe {
+        *out_pcm = UrsulaPcmBuffer {
+            samples: samples_ptr,
+            sample_count,
+            sample_rate: res.sample_rate,
+            channels,
+        };
     }
     Ok(())
 }
@@ -591,6 +881,102 @@ pub extern "C" fn ursula_engine_sing_wav_ex(
             URSULA_ERR_PANIC
         }
     }
+}
+
+/// Zero-disk in-RAM PCM streaming entry point for real-time audio hosts (`AVAudioEngine`,
+/// AUv3, VST3, Moan).
+///
+/// Writes interleaved `f32` PCM in `[-1.0, 1.0]` into `out_pcm` (zeroed on error).
+/// Supports caller `seed`, `double_track` (non-zero = 2-seed stereo double-track), and
+/// explicit `refine_steps` (`< 0` = use slider value or default `0`).
+/// Always release successful buffers with [`ursula_engine_free_pcm`].
+///
+/// Returns `0` (`URSULA_OK`) on success, or a negative error code with details in `err_buf`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn ursula_engine_sing_pcm(
+    handle: *const UrsulaEngineHandle,
+    singer_id: u32,
+    lyrics: *const c_char,
+    midi_csv: *const c_char,
+    tempo: f32,
+    breath: f32,
+    tension: f32,
+    clean_studio: f32,
+    chest: f32,
+    air: f32,
+    brightness: f32,
+    fry: f32,
+    seed: u64,
+    double_track: i32,
+    refine_steps: i32,
+    shell_path: *const c_char,
+    preset_id: *const c_char,
+    prompt: *const c_char,
+    out_pcm: *mut UrsulaPcmBuffer,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        clear_c_string(err_buf, err_cap);
+        sing_pcm_inner(
+            handle,
+            singer_id,
+            lyrics,
+            midi_csv,
+            tempo,
+            breath,
+            tension,
+            clean_studio,
+            chest,
+            air,
+            brightness,
+            fry,
+            seed,
+            double_track,
+            refine_steps,
+            shell_path,
+            preset_id,
+            prompt,
+            out_pcm,
+        )
+    }));
+
+    match result {
+        Ok(Ok(())) => URSULA_OK,
+        Ok(Err((code, msg))) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(err_buf, err_cap, &msg);
+            code
+        }
+        Err(_) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(err_buf, err_cap, "internal panic in ursula_engine_sing_pcm");
+            URSULA_ERR_PANIC
+        }
+    }
+}
+
+/// Frees an [`UrsulaPcmBuffer`] populated by [`ursula_engine_sing_pcm`] and zeroes all fields
+/// so calling it with `NULL` or calling it twice is always a safe no-op.
+#[no_mangle]
+pub extern "C" fn ursula_engine_free_pcm(pcm: *mut UrsulaPcmBuffer) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if pcm.is_null() {
+            return;
+        }
+        // SAFETY: Caller guarantees `pcm` is valid and writable when non-null.
+        let buf = unsafe { &mut *pcm };
+        if !buf.samples.is_null() && buf.sample_count > 0 {
+            let slice_ptr = ptr::slice_from_raw_parts_mut(buf.samples, buf.sample_count);
+            // SAFETY: `samples` and `sample_count` originate from `Box::into_raw(boxed_slice)`
+            // in `sing_pcm_inner`, and are zeroed immediately below to prevent double-free.
+            unsafe {
+                drop(Box::from_raw(slice_ptr));
+            }
+        }
+        *buf = UrsulaPcmBuffer::empty();
+    }));
 }
 
 /// Clones an `URSHELL1` voice/instrument shell from `wav_path`, optionally saves it to
@@ -926,5 +1312,426 @@ mod tests {
         );
         assert_eq!(rc, URSULA_ERR_INVALID_UTF8);
         assert!(buf_to_string(&out).contains("UTF-8"));
+    }
+
+    fn test_base64_encode(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn build_synthetic_engine_handle(model_dir: Option<PathBuf>) -> UrsulaEngineHandle {
+        use crate::flow2::{
+            ConformerBlock, VoxFlow2Header, FLOW2_DUR_BLOCKS, FLOW2_DUR_CH, FLOW2_LN_EPS,
+            FLOW2_REF_DILATIONS,
+        };
+        use crate::nn::{Conv1d, DilatedResBlock, LayerNorm};
+        use crate::vocos::{
+            ConvNeXtBlock, DepthwiseConv1d, Linear, VoxVocosHeader, VOCOS_LN_EPS,
+        };
+
+        let make_ln = |ch: usize, eps: f32| LayerNorm {
+            channels: ch,
+            eps,
+            weight: vec![1.0; ch],
+            bias: vec![0.0; ch],
+        };
+        let make_conv = |c_in: usize, c_out: usize, k: usize, dil: usize| Conv1d {
+            c_in,
+            c_out,
+            kernel_size: k,
+            stride: 1,
+            padding: (k / 2) * dil,
+            dilation: dil,
+            weight: vec![0.01; c_out * c_in * k],
+            bias: vec![0.0; c_out],
+        };
+        let make_res = |ch: usize, k: usize, dil: usize| DilatedResBlock {
+            conv: make_conv(ch, ch, k, dil),
+            norm: make_ln(ch, FLOW2_LN_EPS),
+        };
+        let make_lin = |i: usize, o: usize| Linear {
+            in_features: i,
+            out_features: o,
+            weight: vec![0.01; o * i],
+            bias: vec![0.0; o],
+        };
+
+        let fh = VoxFlow2Header {
+            n_singers: 2,
+            n_phonemes: 42,
+            singer_dim: 4,
+            ph_dim: 4,
+            d_model: 8,
+            n_heads: 2,
+            ff_dim: 16,
+            conv_k: 3,
+            n_layers: 1,
+            ref_ch: 8,
+            ref_blocks: 4,
+            n_mels: 8,
+            sample_rate: 48_000,
+            hop_length: 16,
+        };
+        let flow = VoxFlow2Model {
+            mel_mean: vec![-5.0; fh.n_mels],
+            mel_std: vec![2.0; fh.n_mels],
+            singer_emb: vec![0.02; fh.n_singers * fh.singer_dim],
+            phoneme_emb: vec![0.02; fh.n_phonemes * fh.ph_dim],
+            dur_in: make_conv(fh.dur_in_dim(), FLOW2_DUR_CH, 3, 1),
+            dur_blocks: (0..FLOW2_DUR_BLOCKS).map(|_| make_res(FLOW2_DUR_CH, 3, 1)).collect(),
+            dur_out: make_conv(FLOW2_DUR_CH, 1, 1, 1),
+            in_proj: make_lin(fh.cond_in_dim(), fh.d_model),
+            in_norm: make_ln(fh.d_model, FLOW2_LN_EPS),
+            layers: vec![ConformerBlock {
+                attn_norm: make_ln(fh.d_model, FLOW2_LN_EPS),
+                qkv_proj: make_lin(fh.d_model, 3 * fh.d_model),
+                out_proj: make_lin(fh.d_model, fh.d_model),
+                conv_norm: make_ln(fh.d_model, FLOW2_LN_EPS),
+                conv_pw1: make_lin(fh.d_model, 2 * fh.d_model),
+                conv_dw: DepthwiseConv1d {
+                    channels: fh.d_model,
+                    kernel_size: fh.conv_k,
+                    padding: fh.conv_k / 2,
+                    weight: vec![0.01; fh.d_model * fh.conv_k],
+                    bias: vec![0.0; fh.d_model],
+                },
+                conv_ln: make_ln(fh.d_model, FLOW2_LN_EPS),
+                conv_pw2: make_lin(fh.d_model, fh.d_model),
+                ffn_norm: make_ln(fh.d_model, FLOW2_LN_EPS),
+                ffn_w1: make_lin(fh.d_model, fh.ff_dim),
+                ffn_w2: make_lin(fh.ff_dim, fh.d_model),
+            }],
+            enc_norm: make_ln(fh.d_model, FLOW2_LN_EPS),
+            pros_head: make_lin(fh.d_model, 3),
+            base_mel_head: make_lin(fh.d_model + 3, fh.n_mels),
+            ref_in: make_conv(fh.ref_in_dim(), fh.ref_ch, 1, 1),
+            ref_blocks: FLOW2_REF_DILATIONS.iter().map(|&d| make_res(fh.ref_ch, 5, d)).collect(),
+            ref_out: make_conv(fh.ref_ch, fh.n_mels, 1, 1),
+            header: fh,
+        };
+
+        let n_fft = 64;
+        let n_bins = n_fft / 2 + 1;
+        let vh = VoxVocosHeader {
+            n_mels: 8,
+            dim: 8,
+            hidden_dim: 16,
+            n_blocks: 1,
+            dw_kernel: 7,
+            embed_kernel: 7,
+            n_fft,
+            hop_length: 16,
+            sample_rate: 48_000,
+            n_harmonics: 16,
+            in_channels: 10,
+            head_out_dim: 4 * n_bins,
+            flags: 0,
+            reserved: 0,
+        };
+        let vocoder = Arc::new(VoxVocosModel {
+            mel_mean: vec![-5.0; vh.n_mels],
+            mel_std: vec![2.0; vh.n_mels],
+            embed_conv: make_conv(vh.in_channels, vh.dim, vh.embed_kernel, 1),
+            embed_norm: make_ln(vh.dim, VOCOS_LN_EPS),
+            blocks: vec![ConvNeXtBlock {
+                dwconv: DepthwiseConv1d {
+                    channels: vh.dim,
+                    kernel_size: vh.dw_kernel,
+                    padding: vh.dw_kernel / 2,
+                    weight: vec![0.01; vh.dim * vh.dw_kernel],
+                    bias: vec![0.0; vh.dim],
+                },
+                norm: make_ln(vh.dim, VOCOS_LN_EPS),
+                pwconv1: make_lin(vh.dim, vh.hidden_dim),
+                pwconv2: make_lin(vh.hidden_dim, vh.dim),
+                gamma: vec![0.1; vh.dim],
+            }],
+            final_norm: make_ln(vh.dim, VOCOS_LN_EPS),
+            head: make_lin(vh.dim, vh.head_out_dim),
+            header: vh,
+        });
+
+        UrsulaEngineHandle {
+            flow,
+            vocoder,
+            model_dir,
+            lora_vocoder_cache: Mutex::new(HashMap::new()),
+            preset_vault_cache: Mutex::new(None),
+        }
+    }
+
+    fn make_synthetic_lora_entry(scale: f32) -> String {
+        use crate::vocos::{
+            UrsLora1, UrsLora1Header, UrsLora1Record, URSLORA1_LAYER_PWCONV1, URSLORA1_VERSION,
+        };
+        let lora = UrsLora1 {
+            header: UrsLora1Header {
+                version: URSLORA1_VERSION,
+                rank: 2,
+                alpha: 4.0,
+                dim: 8,
+                hidden_dim: 16,
+                n_blocks: 1,
+                n_adapters: 1,
+                flags: 0,
+            },
+            records: vec![UrsLora1Record {
+                block_idx: 0,
+                layer_id: URSLORA1_LAYER_PWCONV1,
+                in_features: 8,
+                out_features: 16,
+                lora_a: vec![scale; 2 * 8],
+                lora_b: vec![0.05f32; 16 * 2],
+            }],
+            sha256: [0u8; 32],
+        };
+        let raw = lora.to_bytes().expect("pack synthetic URSLORA1");
+        let sha_hex = sha256_hex(&raw[..raw.len() - 32]);
+        let b64 = test_base64_encode(&raw);
+        format!("urslora1:r2:a4:sha256:{}:b64:{b64}", &sha_hex[..16])
+    }
+
+    #[test]
+    fn test_ffi_pcm_null_and_double_free_safety() {
+        let mut err = vec![0 as c_char; 256];
+        let mut pcm = UrsulaPcmBuffer::empty();
+
+        // NULL free is a safe no-op.
+        ursula_engine_free_pcm(ptr::null_mut());
+        // Freeing an already-empty buffer is a safe no-op.
+        ursula_engine_free_pcm(&mut pcm);
+
+        // NULL out_pcm rejected with URSULA_ERR_NULL_PTR.
+        let rc_null_out = ursula_engine_sing_pcm(
+            ptr::null(),
+            0,
+            ptr::null(),
+            ptr::null(),
+            120.0,
+            0.2,
+            0.0,
+            1.0,
+            0.0,
+            0.25,
+            0.0,
+            0.0,
+            42,
+            0,
+            -1,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null_mut(),
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_null_out, URSULA_ERR_NULL_PTR);
+
+        // NULL handle zeroes stale out_pcm fields and returns URSULA_ERR_NULL_PTR.
+        pcm = UrsulaPcmBuffer {
+            samples: ptr::NonNull::dangling().as_ptr(),
+            sample_count: 99,
+            sample_rate: 44_100,
+            channels: 2,
+        };
+        let rc_null_handle = ursula_engine_sing_pcm(
+            ptr::null(),
+            0,
+            ptr::null(),
+            ptr::null(),
+            120.0,
+            0.2,
+            0.0,
+            1.0,
+            0.0,
+            0.25,
+            0.0,
+            0.0,
+            42,
+            0,
+            -1,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            &mut pcm,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_null_handle, URSULA_ERR_NULL_PTR);
+        assert!(pcm.samples.is_null());
+        assert_eq!(pcm.sample_count, 0);
+        assert_eq!(pcm.sample_rate, 0);
+        assert_eq!(pcm.channels, 0);
+
+        // Double-free safety on a real heap-allocated boxed slice buffer.
+        let boxed: Box<[f32]> = vec![0.1f32, -0.2, 0.3, -0.4].into_boxed_slice();
+        let mut owned = UrsulaPcmBuffer {
+            sample_count: boxed.len(),
+            samples: Box::into_raw(boxed) as *mut f32,
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        ursula_engine_free_pcm(&mut owned);
+        assert!(owned.samples.is_null());
+        assert_eq!(owned.sample_count, 0);
+        assert_eq!(owned.sample_rate, 0);
+        assert_eq!(owned.channels, 0);
+        // Second free must be a safe no-op.
+        ursula_engine_free_pcm(&mut owned);
+        assert!(owned.samples.is_null());
+    }
+
+    #[test]
+    fn test_ffi_lora_vocoder_cache_hit_and_bound() {
+        let engine = build_synthetic_engine_handle(None);
+
+        // Empty LoRA list returns base vocoder Arc directly with zero cache insertion.
+        let base = engine.resolve_vocoder_for_lora(&[]).expect("base resolve");
+        assert!(Arc::ptr_eq(&base, &engine.vocoder));
+        assert_eq!(engine.lora_vocoder_cache.lock().unwrap().len(), 0);
+
+        // First call folds & caches; second call (even with surrounding whitespace) is an Arc cache hit.
+        let entry1 = make_synthetic_lora_entry(0.10);
+        let entry1_ws = format!("  {entry1}  ");
+        let v1 = engine
+            .resolve_vocoder_for_lora(&[entry1.clone()])
+            .expect("first fold");
+        assert!(!Arc::ptr_eq(&v1, &engine.vocoder));
+        let v1_hit = engine
+            .resolve_vocoder_for_lora(&[entry1_ws])
+            .expect("cache hit");
+        assert!(Arc::ptr_eq(&v1, &v1_hit));
+        assert_eq!(engine.lora_vocoder_cache.lock().unwrap().len(), 1);
+
+        // Inserting more than MAX_CACHED_LORA_VOCODERS keeps cache strictly bounded.
+        for i in 1..=(MAX_CACHED_LORA_VOCODERS + 2) {
+            let e = make_synthetic_lora_entry(0.01 * (i as f32) + 0.15);
+            let _ = engine.resolve_vocoder_for_lora(&[e]).expect("fold bound");
+        }
+        assert!(
+            engine.lora_vocoder_cache.lock().unwrap().len() <= MAX_CACHED_LORA_VOCODERS,
+            "LoRA vocoder cache must stay bounded to {MAX_CACHED_LORA_VOCODERS}"
+        );
+    }
+
+    #[test]
+    fn test_ffi_preset_vault_cache_hit() {
+        let src_vault = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/presets/ursula_presets_v1.json");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ursula_ffi_vault_cache_{}",
+            std::process::id()
+        ));
+        let presets_dir = tmp_dir.join("presets");
+        fs::create_dir_all(&presets_dir).expect("create temp presets dir");
+        let dst_vault = presets_dir.join("ursula_presets_v1.json");
+        fs::copy(&src_vault, &dst_vault).expect("copy preset vault");
+
+        let engine = build_synthetic_engine_handle(Some(tmp_dir.clone()));
+        let v1 = engine.get_preset_vault().expect("initial vault load");
+        // Delete file to prove the second call serves strictly from RAM cache.
+        fs::remove_file(&dst_vault).expect("remove temp vault file");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let v2 = engine.get_preset_vault().expect("cached vault hit");
+        assert!(Arc::ptr_eq(&v1, &v2));
+        assert!(!v2.presets.is_empty());
+    }
+
+    #[test]
+    fn test_ffi_sing_pcm_mono_and_double_track_streaming() {
+        let engine = build_synthetic_engine_handle(None);
+        let lyrics = CString::new("la la").unwrap();
+        let midi = CString::new("60,62").unwrap();
+        let mut err = vec![0 as c_char; 256];
+
+        // Mono render with refine_steps = -1 (uses default 0)
+        let mut pcm_mono = UrsulaPcmBuffer::empty();
+        let rc_mono = ursula_engine_sing_pcm(
+            &engine,
+            0,
+            lyrics.as_ptr(),
+            midi.as_ptr(),
+            120.0,
+            0.2,
+            0.0,
+            1.0,
+            0.0,
+            0.25,
+            0.0,
+            0.0,
+            42,
+            0,
+            -1,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            &mut pcm_mono,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_mono, URSULA_OK, "err={}", buf_to_string(&err));
+        assert_eq!(pcm_mono.channels, 1);
+        assert_eq!(pcm_mono.sample_rate, 48_000);
+        assert!(pcm_mono.sample_count > 0 && !pcm_mono.samples.is_null());
+        unsafe {
+            let s = std::slice::from_raw_parts(pcm_mono.samples, pcm_mono.sample_count);
+            assert!(s.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+        }
+        ursula_engine_free_pcm(&mut pcm_mono);
+
+        // Stereo double_track render with explicit refine_steps = 1
+        let mut pcm_stereo = UrsulaPcmBuffer::empty();
+        let rc_stereo = ursula_engine_sing_pcm(
+            &engine,
+            0,
+            lyrics.as_ptr(),
+            midi.as_ptr(),
+            120.0,
+            0.2,
+            0.0,
+            1.0,
+            0.0,
+            0.25,
+            0.0,
+            0.0,
+            42,
+            1,
+            1,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            &mut pcm_stereo,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_stereo, URSULA_OK, "err={}", buf_to_string(&err));
+        assert_eq!(pcm_stereo.channels, 2);
+        assert_eq!(pcm_stereo.sample_rate, 48_000);
+        assert!(pcm_stereo.sample_count > 0 && pcm_stereo.sample_count % 2 == 0);
+        assert!(!pcm_stereo.samples.is_null());
+        ursula_engine_free_pcm(&mut pcm_stereo);
+        assert!(pcm_stereo.samples.is_null());
+        assert_eq!(pcm_stereo.sample_count, 0);
     }
 }

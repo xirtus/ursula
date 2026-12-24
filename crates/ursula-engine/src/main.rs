@@ -50,6 +50,7 @@ use ursula_engine::osing::{
     self, crc32, inflate_rfc1951, parse_zip, OsingArchive, DEFAULT_MAX_MEMBER_BYTES,
     MANIFEST_NAME, VOICE_CONFIG_NAME, ZIP_METHOD_DEFLATED, ZIP_METHOD_STORED,
 };
+use ursula_engine::physics::{apply_physics_sculpt_with_stats, PhysicsSculptParams};
 use ursula_engine::presets::{
     self, apply_slider_dsp, compile_prompt_to_sliders, PresetVault, SliderState,
 };
@@ -58,7 +59,8 @@ use ursula_engine::synth_dsp::{synth_track_dsp, DspDefaults, DspNote, DspProfile
 use ursula_engine::verify::{verify_wav_file, VerifyConfig, VerifyNote};
 use ursula_engine::vocos::{VoxVocosModel, VOXVOC01_MAGIC, VOXVOC02_MAGIC};
 use ursula_engine::wav::{
-    write_wav_mono, write_wav_mono_format, write_wav_stereo_format, WavFormat,
+    read_wav_all, write_wav_format, write_wav_mono, write_wav_mono_format, write_wav_stereo_format,
+    WavFormat,
 };
 
 enum AcousticModel {
@@ -297,6 +299,7 @@ fn render_and_write_wav(
     opts: &AcousticSynthOpts,
     double_track: bool,
     slider_dsp: Option<&SliderState>,
+    physics_sculpt: Option<&PhysicsSculptParams>,
     wav_format: WavFormat,
     out_wav: &str,
     t0: Instant,
@@ -317,7 +320,7 @@ fn render_and_write_wav(
         };
         let flow_r = acoustic.infer_score(score, &opts_r)?;
         let wav_r = vocoder.vocode(&flow_r.mel, &flow_r.f0_hz, seed_r)?;
-        let (out_l, out_r, len_max) = if let Some(sliders) = slider_dsp {
+        let (mut out_l, mut out_r, len_max) = if let Some(sliders) = slider_dsp {
             // Neural dual-retake already provides true stereo width; apply tonal/dynamics DSP cleanly.
             let mut per_ch = sliders.clone();
             per_ch.double_width = 0.0;
@@ -329,6 +332,14 @@ fn render_and_write_wav(
             let n = wav_l.len().max(wav_r.len());
             (wav_l, wav_r, n)
         };
+        if let Some(phys) = physics_sculpt {
+            let mut phys_l = phys.clone();
+            phys_l.seed = opts.seed;
+            let mut phys_r = phys.clone();
+            phys_r.seed = seed_r;
+            let _ = apply_physics_sculpt_with_stats(&mut out_l, sr, &phys_l);
+            let _ = apply_physics_sculpt_with_stats(&mut out_r, sr, &phys_r);
+        }
         write_wav_stereo_format(out_wav, &out_l, &out_r, sr, wav_format)?;
         let dur_s = (len_max as f64) / (sr as f64);
         let elapsed = t0.elapsed().as_secs_f64();
@@ -344,8 +355,16 @@ fn render_and_write_wav(
             elapsed / dur_s.max(1e-6)
         );
     } else if let Some(sliders) = slider_dsp {
-        let (proc_l, opt_r) = apply_slider_dsp(&wav_l, sr, sliders);
-        if let Some(proc_r) = opt_r {
+        let (mut proc_l, opt_r) = apply_slider_dsp(&wav_l, sr, sliders);
+        if let Some(mut proc_r) = opt_r {
+            if let Some(phys) = physics_sculpt {
+                let mut phys_l = phys.clone();
+                phys_l.seed = opts.seed;
+                let mut phys_r = phys.clone();
+                phys_r.seed = opts.seed.wrapping_add(1337).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let _ = apply_physics_sculpt_with_stats(&mut proc_l, sr, &phys_l);
+                let _ = apply_physics_sculpt_with_stats(&mut proc_r, sr, &phys_r);
+            }
             write_wav_stereo_format(out_wav, &proc_l, &proc_r, sr, wav_format)?;
             let dur_s = (proc_l.len().max(proc_r.len()) as f64) / (sr as f64);
             let elapsed = t0.elapsed().as_secs_f64();
@@ -361,6 +380,11 @@ fn render_and_write_wav(
                 elapsed / dur_s.max(1e-6)
             );
         } else {
+            if let Some(phys) = physics_sculpt {
+                let mut phys_l = phys.clone();
+                phys_l.seed = opts.seed;
+                let _ = apply_physics_sculpt_with_stats(&mut proc_l, sr, &phys_l);
+            }
             write_wav_mono_format(out_wav, &proc_l, sr, wav_format)?;
             let dur_s = (proc_l.len() as f64) / (sr as f64);
             let elapsed = t0.elapsed().as_secs_f64();
@@ -376,6 +400,25 @@ fn render_and_write_wav(
                 elapsed / dur_s.max(1e-6)
             );
         }
+    } else if let Some(phys) = physics_sculpt {
+        let mut proc_l = wav_l;
+        let mut phys_l = phys.clone();
+        phys_l.seed = opts.seed;
+        let _ = apply_physics_sculpt_with_stats(&mut proc_l, sr, &phys_l);
+        write_wav_mono_format(out_wav, &proc_l, sr, wav_format)?;
+        let dur_s = (proc_l.len() as f64) / (sr as f64);
+        let elapsed = t0.elapsed().as_secs_f64();
+        println!(
+            "Synthesized mono [{}+{}] ({}) -> {} ({:.2}s @ {} Hz, {} frames, RTF={:.3}x)",
+            acoustic.tag(),
+            vocoder.tag(),
+            wav_format.as_str(),
+            out_wav,
+            dur_s,
+            sr,
+            flow_l.n_frames,
+            elapsed / dur_s.max(1e-6)
+        );
     } else {
         write_wav_mono_format(out_wav, &wav_l, sr, wav_format)?;
         let dur_s = (wav_l.len() as f64) / (sr as f64);
@@ -438,6 +481,8 @@ fn print_usage() {
                Extract a verified URSHELL1 voice/instrument shell (<15 ms pure-Rust) from a reference WAV.\n\
            ursula inspect-shell <file.shell> [--json]\n\
                Validate SHA-256 integrity and inspect an URSHELL1 .shell file.\n\
+           ursula physics-sculpt <in.wav> <out.wav> [--preset vocal_silk|operatic_ring|breathy_intimate|neutral] [--piriform-db -6.0] [--piriform-hz 4650] [--lip-air 0.0] [--wav-format pcm16|pcm24|f32] [--json]\n\
+               Apply pure-Rust Dang-Honda piriform notch, Levine-Schwinger lip presence, catch-breath air floor & soft limiter.\n\
          \n\
          LEGACY USAGE:\n\
            ursula sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> \"<lyrics>\" <midi_csv> <out.wav> [OPTIONS]\n\
@@ -457,12 +502,13 @@ fn print_usage() {
                --presets-file <path>     Custom preset vault JSON path (default: models/presets/ursula_presets_v1.json)\n\
                --prompt \"<modifiers>\"    Stack deterministic prompt-to-slider modifiers on active state\n\
                --shell <file.shell>      Load verified URSHELL1 voice shell (speaker blend + auto-calibrated sliders)\n\
+               --physics <preset>        Optional physical acoustics sculpt (vocal_silk|operatic_ring|breathy_intimate|neutral)\n\
                --wav-format FMT          Output WAV format: pcm16|pcm24|f32 (default: pcm16)\n\
                --phonemes-score \"<...>\"  Explicit phoneme score ('ph1 ph2 ... <midi> <dur_s>; ...')\n\
          \n\
            ursula play-note <vox_flow.bin> <vox_vocoder.bin> <singer> <vowel_ph> <midi> <dur_s> <out.wav> [OPTIONS]\n\
                Playable sustained vocal note ('aa', 'iy', 'uw', 'm', 'sh aa', 's iy', etc.).\n\
-               --breath F --tension F --seed N --double-track --clean-studio F --refine-steps N --refine-sigma F --preset <id> --presets-file <path> --prompt \"<modifiers>\" --shell <file.shell> --wav-format pcm16|pcm24|f32\n\
+               --breath F --tension F --seed N --double-track --clean-studio F --refine-steps N --refine-sigma F --preset <id> --presets-file <path> --prompt \"<modifiers>\" --shell <file.shell> --physics <preset> --wav-format pcm16|pcm24|f32\n\
          \n\
            ursula verify-flow2 <vox_flow2.bin> <frame_feats_f32.bin> <score_f0_f32.bin> <x0_f32.bin> <n_frames> <out_mel_f32.bin> <out_pros_f32.bin> [OPTIONS]\n\
                Deterministic PyTorch-vs-Rust VOXFLOW2 parity harness (frame_feats is [cond_in_dim, n_frames] channel-major).\n\
@@ -2739,6 +2785,170 @@ fn cmd_inspect_shell(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+fn cmd_physics_sculpt(args: &[String]) -> Result<i32, String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut preset_opt: Option<&str> = None;
+    let mut piriform_db_opt: Option<f32> = None;
+    let mut piriform_hz_opt: Option<f32> = None;
+    let mut lip_air_opt: Option<f32> = None;
+    let mut wav_format_opt: Option<WavFormat> = None;
+    let mut want_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--preset" => {
+                i += 1;
+                preset_opt = Some(
+                    args.get(i)
+                        .ok_or("--preset requires vocal_silk|operatic_ring|breathy_intimate|neutral")?
+                        .as_str(),
+                );
+            }
+            "--piriform-db" => {
+                i += 1;
+                let v = args.get(i).ok_or("--piriform-db requires a float value")?;
+                piriform_db_opt = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --piriform-db '{v}'"))?,
+                );
+            }
+            "--piriform-hz" => {
+                i += 1;
+                let v = args.get(i).ok_or("--piriform-hz requires a float value")?;
+                piriform_hz_opt = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --piriform-hz '{v}'"))?,
+                );
+            }
+            "--lip-air" => {
+                i += 1;
+                let v = args.get(i).ok_or("--lip-air requires a float value")?;
+                lip_air_opt = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --lip-air '{v}'"))?,
+                );
+            }
+            "--wav-format" | "--format" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--wav-format requires pcm16|pcm24|f32")?;
+                wav_format_opt = Some(WavFormat::from_str_name(v)?);
+            }
+            "--json" => want_json = true,
+            other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
+            pos => positional.push(pos),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 2 {
+        return Err(
+            "usage: ursula physics-sculpt <in.wav> <out.wav> [--preset vocal_silk|operatic_ring|breathy_intimate|neutral] [--piriform-db -6.0] [--piriform-hz 4650] [--lip-air 0.0] [--wav-format pcm16|pcm24|f32] [--json]"
+                .to_string(),
+        );
+    }
+
+    let in_path = positional[0];
+    let out_path = positional[1];
+
+    let mut params = if let Some(preset_name) = preset_opt {
+        PhysicsSculptParams::from_preset(preset_name)?
+    } else {
+        PhysicsSculptParams::vocal_silk()
+    };
+    if let Some(db) = piriform_db_opt {
+        params.piriform_db = db;
+        params.bypass = false;
+    }
+    if let Some(hz) = piriform_hz_opt {
+        params.piriform_hz = hz;
+    }
+    if let Some(air) = lip_air_opt {
+        params.lip_air = air;
+        params.bypass = false;
+    }
+    let params = params.clamped();
+
+    let t0 = Instant::now();
+    let wav = read_wav_all(in_path)?;
+    let ch = wav.channels.max(1) as usize;
+    let frames = wav.samples.len() / ch;
+    let mut out_interleaved = wav.samples.clone();
+    let mut peak_before = 0.0_f32;
+    let mut peak_after = 0.0_f32;
+    let mut sanitized_total = 0usize;
+    let mut rms_before_acc = 0.0_f64;
+    let mut rms_after_acc = 0.0_f64;
+
+    for c in 0..ch {
+        let mut ch_buf = Vec::with_capacity(frames);
+        for f in 0..frames {
+            ch_buf.push(out_interleaved[f * ch + c]);
+        }
+        let mut ch_params = params.clone();
+        ch_params.seed = params
+            .seed
+            .wrapping_add((c as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let st = apply_physics_sculpt_with_stats(&mut ch_buf, wav.sample_rate, &ch_params);
+        peak_before = peak_before.max(st.peak_before);
+        peak_after = peak_after.max(st.peak_after);
+        sanitized_total += st.sanitized_samples;
+        rms_before_acc += (st.rms_before as f64) * (st.rms_before as f64);
+        rms_after_acc += (st.rms_after as f64) * (st.rms_after as f64);
+        for f in 0..frames {
+            out_interleaved[f * ch + c] = ch_buf[f];
+        }
+    }
+    let rms_before = (rms_before_acc / ch as f64).sqrt() as f32;
+    let rms_after = (rms_after_acc / ch as f64).sqrt() as f32;
+    let out_fmt = wav_format_opt.unwrap_or(wav.format);
+    write_wav_format(out_path, &out_interleaved, wav.channels, wav.sample_rate, out_fmt)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if want_json {
+        let report = JsonValue::Object(vec![
+            ("ok".to_string(), JsonValue::Bool(true)),
+            ("in".to_string(), JsonValue::String(in_path.to_string())),
+            ("out".to_string(), JsonValue::String(out_path.to_string())),
+            ("preset".to_string(), JsonValue::String(params.preset_name)),
+            ("bypassed".to_string(), JsonValue::Bool(params.bypass)),
+            ("sample_rate".to_string(), JsonValue::Number(wav.sample_rate as f64)),
+            ("channels".to_string(), JsonValue::Number(wav.channels as f64)),
+            ("frames".to_string(), JsonValue::Number(frames as f64)),
+            ("wav_format".to_string(), JsonValue::String(out_fmt.as_str().to_string())),
+            ("piriform_hz".to_string(), JsonValue::Number(round4(params.piriform_hz))),
+            ("piriform_q".to_string(), JsonValue::Number(round4(params.piriform_q))),
+            ("piriform_db".to_string(), JsonValue::Number(round4(params.piriform_db))),
+            ("lip_air".to_string(), JsonValue::Number(round4(params.lip_air))),
+            ("breath_floor".to_string(), JsonValue::Number(round4(params.breath_floor))),
+            ("peak_before".to_string(), JsonValue::Number(round4(peak_before))),
+            ("peak_after".to_string(), JsonValue::Number(round4(peak_after))),
+            ("rms_before".to_string(), JsonValue::Number(round4(rms_before))),
+            ("rms_after".to_string(), JsonValue::Number(round4(rms_after))),
+            ("sanitized_samples".to_string(), JsonValue::Number(sanitized_total as f64)),
+            ("elapsed_ms".to_string(), JsonValue::Number(round3(elapsed_ms))),
+        ]);
+        emit_json_ok(&report);
+    } else {
+        println!(
+            "Physics-sculpted [{}] -> {} ({} ch, {} Hz, piriform={:.0} Hz {:.1} dB, lip_air={:.2}, peak={:.3}->{:.3}, {:.2} ms)",
+            params.preset_name,
+            out_path,
+            wav.channels,
+            wav.sample_rate,
+            params.piriform_hz,
+            params.piriform_db,
+            params.lip_air,
+            peak_before,
+            peak_after,
+            elapsed_ms
+        );
+    }
+    Ok(0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_cli_synth_controls(
     singer_id: usize,
@@ -2861,6 +3071,7 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
     let mut presets_file_opt: Option<&str> = None;
     let mut prompt_opt: Option<&str> = None;
     let mut shell_opt: Option<&str> = None;
+    let mut physics_opt: Option<&str> = None;
     let mut chest_arg: Option<f32> = None;
     let mut air_arg: Option<f32> = None;
     let mut brightness_arg: Option<f32> = None;
@@ -2962,6 +3173,13 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
                     .get(i)
                     .ok_or("--shell requires a .shell file path")?;
                 shell_opt = Some(v.as_str());
+            }
+            "--physics" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--physics requires a preset name (vocal_silk|operatic_ring|breathy_intimate|neutral)")?;
+                physics_opt = Some(v.as_str());
             }
             "--chest" => {
                 i += 1;
@@ -3096,6 +3314,12 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
         vocoder = vocoder.with_urslora1_blocks(&lora_blocks)?;
     }
 
+    let physics_sculpt = if let Some(preset_name) = physics_opt {
+        Some(PhysicsSculptParams::from_preset(preset_name)?)
+    } else {
+        None
+    };
+
     render_and_write_wav(
         &acoustic,
         &vocoder,
@@ -3103,6 +3327,7 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
         &opts,
         double_track,
         slider_dsp.as_ref(),
+        physics_sculpt.as_ref(),
         wav_format,
         out_wav,
         t0,
@@ -3123,6 +3348,7 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
     let mut presets_file_opt: Option<&str> = None;
     let mut prompt_opt: Option<&str> = None;
     let mut shell_opt: Option<&str> = None;
+    let mut physics_opt: Option<&str> = None;
     let mut chest_arg: Option<f32> = None;
     let mut air_arg: Option<f32> = None;
     let mut brightness_arg: Option<f32> = None;
@@ -3215,6 +3441,13 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
                     .get(i)
                     .ok_or("--shell requires a .shell file path")?;
                 shell_opt = Some(v.as_str());
+            }
+            "--physics" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--physics requires a preset name (vocal_silk|operatic_ring|breathy_intimate|neutral)")?;
+                physics_opt = Some(v.as_str());
             }
             "--chest" => {
                 i += 1;
@@ -3330,6 +3563,12 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
 
     let score = build_play_note_score(vowel_ph, midi, dur_s)?;
 
+    let physics_sculpt = if let Some(preset_name) = physics_opt {
+        Some(PhysicsSculptParams::from_preset(preset_name)?)
+    } else {
+        None
+    };
+
     render_and_write_wav(
         &acoustic,
         &vocoder,
@@ -3337,6 +3576,7 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
         &opts,
         double_track,
         slider_dsp.as_ref(),
+        physics_sculpt.as_ref(),
         wav_format,
         out_wav,
         t0,
@@ -3631,6 +3871,7 @@ fn main() {
         "prompt-to-sliders" => cmd_prompt_to_sliders(&args[2..]),
         "clone-shell" => cmd_clone_shell(&args[2..]),
         "inspect-shell" => cmd_inspect_shell(&args[2..]),
+        "physics-sculpt" => cmd_physics_sculpt(&args[2..]),
         "sing" => {
             if args[2..].iter().any(|a| a == "--voice") {
                 cmd_sing_take(&args[2..])

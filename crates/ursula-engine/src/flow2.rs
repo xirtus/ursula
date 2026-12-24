@@ -26,6 +26,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::f16::{read_f16_vec, read_f32_vec, read_u32, write_f16_slice, write_f32_slice};
 use crate::flow::{
@@ -165,6 +166,11 @@ pub struct Flow2Params {
     /// Studio cleanliness control in `[0, 1]` (default `1.0` for dead-clean dry studio floor).
     pub clean_studio: f32,
     /// Number of RK2 Midpoint shallow-flow refinement steps (`0` = deterministic `base_mel` only).
+    ///
+    /// Default `0`: empirical `models/ursula_flow2_29_report.json` shows 8 RK2 steps regress
+    /// Mel-L1 by `+0.118` all29 (`0.776 -> 0.894`, `+15.2%`) and `+0.134` synthv2
+    /// (`0.509 -> 0.643`, `+26.3%`) while spending 16 refiner evaluations; callers can still
+    /// explicitly pass `--refine-steps 8` (and future `VOXFLOW3` MeanFlow checkpoints will beat base).
     pub refine_steps: usize,
     /// Initial Gaussian noise scale for the shallow flow refiner (default `0.08`).
     pub refine_sigma: f32,
@@ -181,7 +187,7 @@ impl Default for Flow2Params {
             breath: 0.2,
             tension: 0.0,
             clean_studio: 1.0,
-            refine_steps: 8,
+            refine_steps: 0,
             refine_sigma: 0.08,
             use_duration_net: true,
         }
@@ -1095,9 +1101,9 @@ impl VoxFlow2Model {
             } else {
                 (&arena.h_b, &mut arena.h_a)
             };
-            if let Some((start, len)) = arena.packed_offsets.get(idx).copied().flatten() {
+            if let Some((start, len)) = arena.pack.packed_offsets.get(idx).copied().flatten() {
                 dilated_resblock_fm_fused(
-                    &arena.packed_weights[start..start + len],
+                    &arena.pack.packed_weights[start..start + len],
                     blk,
                     src,
                     n_frames,
@@ -1549,28 +1555,57 @@ fn append_syllable_phonemes(
 // M5: Zero-Alloc Frame-Major RK2 Refiner Arena & Fused Register-Accumulated Conv1d
 // ============================================================================
 
-struct RefinerArena {
-    ref_inp_fm: Vec<f32>,
-    r_mid_fm: Vec<f32>,
-    vel_fm: Vec<f32>,
-    h_a: Vec<f32>,
-    h_b: Vec<f32>,
+struct CachedRefinerPack {
+    ref_ch: usize,
+    dims: Vec<(usize, usize, usize, usize, usize)>,
+    raw_weights: Vec<f32>,
     packed_weights: Vec<f32>,
     packed_offsets: Vec<Option<(usize, usize)>>,
 }
 
-impl RefinerArena {
-    fn new(
-        n_frames: usize,
-        ref_in_dim: usize,
-        ref_ch: usize,
-        n_mels: usize,
-        ref_blocks: &[DilatedResBlock],
-    ) -> Self {
+impl CachedRefinerPack {
+    fn matches(&self, ref_ch: usize, ref_blocks: &[DilatedResBlock]) -> bool {
+        if self.ref_ch != ref_ch || self.dims.len() != ref_blocks.len() {
+            return false;
+        }
+        let mut off = 0usize;
+        for (blk, &dim_t) in ref_blocks.iter().zip(self.dims.iter()) {
+            let c = &blk.conv;
+            if (c.c_in, c.c_out, c.kernel_size, c.stride, c.dilation) != dim_t {
+                return false;
+            }
+            let n = c.weight.len();
+            if off + n > self.raw_weights.len() {
+                return false;
+            }
+            let cached = &self.raw_weights[off..off + n];
+            if !cached
+                .iter()
+                .zip(c.weight.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+            {
+                return false;
+            }
+            off += n;
+        }
+        off == self.raw_weights.len()
+    }
+
+    fn build(ref_ch: usize, ref_blocks: &[DilatedResBlock]) -> Self {
         let mut total_packed = 0usize;
+        let mut total_raw = 0usize;
+        let mut dims = Vec::with_capacity(ref_blocks.len());
         let mut packed_offsets = Vec::with_capacity(ref_blocks.len());
         for blk in ref_blocks {
             let conv = &blk.conv;
+            dims.push((
+                conv.c_in,
+                conv.c_out,
+                conv.kernel_size,
+                conv.stride,
+                conv.dilation,
+            ));
+            total_raw += conv.weight.len();
             if conv.c_in == ref_ch
                 && conv.c_out == ref_ch
                 && conv.stride == 1
@@ -1586,12 +1621,73 @@ impl RefinerArena {
             }
         }
 
+        let mut raw_weights = Vec::with_capacity(total_raw);
         let mut packed_weights = vec![0.0f32; total_packed];
         for (blk, slot) in ref_blocks.iter().zip(packed_offsets.iter()) {
+            raw_weights.extend_from_slice(&blk.conv.weight);
             if let Some((start, len)) = *slot {
                 pack_conv1d_mb8(&blk.conv, &mut packed_weights[start..start + len]);
             }
         }
+
+        Self {
+            ref_ch,
+            dims,
+            raw_weights,
+            packed_weights,
+            packed_offsets,
+        }
+    }
+}
+
+/// Thread-safe bounded cache of packed refiner weights keyed by exact bit-level weight equality.
+/// Avoids repacking `pack_conv1d_mb8` on repeated `refine_steps > 0` calls while remaining
+/// non-breaking for external struct literals of `VoxFlow2Model` (e.g., `lib.rs` tests).
+fn get_or_build_refiner_pack(
+    ref_ch: usize,
+    ref_blocks: &[DilatedResBlock],
+) -> Arc<CachedRefinerPack> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<CachedRefinerPack>>>> = OnceLock::new();
+    const MAX_ENTRIES: usize = 4;
+
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.iter().find(|entry| entry.matches(ref_ch, ref_blocks)) {
+            return Arc::clone(hit);
+        }
+    }
+
+    let built = Arc::new(CachedRefinerPack::build(ref_ch, ref_blocks));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(hit) = guard.iter().find(|entry| entry.matches(ref_ch, ref_blocks)) {
+            return Arc::clone(hit);
+        }
+        if guard.len() >= MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push(Arc::clone(&built));
+    }
+    built
+}
+
+struct RefinerArena {
+    ref_inp_fm: Vec<f32>,
+    r_mid_fm: Vec<f32>,
+    vel_fm: Vec<f32>,
+    h_a: Vec<f32>,
+    h_b: Vec<f32>,
+    pack: Arc<CachedRefinerPack>,
+}
+
+impl RefinerArena {
+    fn new(
+        n_frames: usize,
+        ref_in_dim: usize,
+        ref_ch: usize,
+        n_mels: usize,
+        ref_blocks: &[DilatedResBlock],
+    ) -> Self {
+        let pack = get_or_build_refiner_pack(ref_ch, ref_blocks);
 
         Self {
             ref_inp_fm: vec![0.0f32; n_frames * ref_in_dim],
@@ -1599,8 +1695,7 @@ impl RefinerArena {
             vel_fm: vec![0.0f32; n_frames * n_mels],
             h_a: vec![0.0f32; n_frames * ref_ch],
             h_b: vec![0.0f32; n_frames * ref_ch],
-            packed_weights,
-            packed_offsets,
+            pack,
         }
     }
 }
@@ -2083,8 +2178,47 @@ mod tests {
 
     #[test]
     fn test_flow2_params_default_refine_sigma() {
-        assert!((Flow2Params::default().refine_sigma - 0.08).abs() < 1e-6);
-        assert!(Flow2Params::default().singer_blend.is_empty());
+        let d = Flow2Params::default();
+        // Empirical regression fix (models/ursula_flow2_29_report.json):
+        // 8 RK2 steps regress Mel-L1 by +0.118 all29 (+15.2%) and +0.134 synthv2 (+26.3%).
+        assert_eq!(d.refine_steps, 0);
+        assert!((d.refine_sigma - 0.08).abs() < 1e-6);
+        assert!(d.singer_blend.is_empty());
+    }
+
+    #[test]
+    fn test_refiner_pack_cache_reuses_and_invalidates_on_mutation() {
+        let mut rng = Rng::new(313);
+        let c = 16usize;
+        let k = 5usize;
+        let mut blocks = vec![DilatedResBlock {
+            conv: Conv1d {
+                c_in: c,
+                c_out: c,
+                kernel_size: k,
+                stride: 1,
+                padding: 2,
+                dilation: 1,
+                weight: (0..c * c * k).map(|_| rng.randn() * 0.05).collect(),
+                bias: vec![0.0; c],
+            },
+            norm: LayerNorm {
+                channels: c,
+                eps: FLOW2_LN_EPS,
+                weight: vec![1.0; c],
+                bias: vec![0.0; c],
+            },
+        }];
+
+        let p1 = get_or_build_refiner_pack(c, &blocks);
+        let p2 = get_or_build_refiner_pack(c, &blocks);
+        assert!(Arc::ptr_eq(&p1, &p2), "identical refiner weights must hit cache");
+
+        // Mutating a single weight in place must invalidate and rebuild safely.
+        blocks[0].conv.weight[0] += 0.25;
+        let p3 = get_or_build_refiner_pack(c, &blocks);
+        assert!(!Arc::ptr_eq(&p1, &p3), "mutated refiner weights must miss cache");
+        assert_eq!(p3.packed_weights[0].to_bits(), blocks[0].conv.weight[0].to_bits());
     }
 
     #[test]

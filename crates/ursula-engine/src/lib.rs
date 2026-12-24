@@ -12,6 +12,7 @@ pub mod nn;
 pub mod nsf;
 pub mod oscore;
 pub mod osing;
+pub mod physics;
 pub mod presets;
 pub mod shell;
 pub mod synth_dsp;

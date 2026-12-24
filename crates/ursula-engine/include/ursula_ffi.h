@@ -8,8 +8,16 @@
 extern "C" {
 #endif
 
-/** Opaque handle holding preloaded VOXFLOW2 + VOXVOC01/VOXVOC02 weights in RAM. */
+/** Opaque handle holding preloaded VOXFLOW2 + VOXVOC01/VOXVOC02 weights and caches in RAM. */
 typedef struct UrsulaEngineHandle UrsulaEngineHandle;
+
+/** Owned interleaved f32 PCM audio buffer returned by ursula_engine_sing_pcm(). */
+typedef struct {
+    float* samples;       /* interleaved f32 PCM in [-1.0, 1.0] */
+    size_t sample_count;  /* total f32 elements (frames * channels) */
+    uint32_t sample_rate; /* 48000 */
+    uint32_t channels;    /* 1 (mono) or 2 (stereo double_track / double_width) */
+} UrsulaPcmBuffer;
 
 /** Return status codes for Ursula C-ABI functions. */
 enum {
@@ -107,6 +115,49 @@ int32_t ursula_engine_sing_wav_ex(
     char* err_buf,
     size_t err_cap
 );
+
+/**
+ * Zero-disk in-RAM PCM streaming synthesis entry point for real-time audio hosts
+ * (AVAudioEngine, AUv3, VST3, Moan).
+ *
+ * Writes interleaved f32 PCM in [-1.0, 1.0] into out_pcm (zeroed on error).
+ * Supports caller seed, double_track (non-zero = 2-seed stereo double-track), and
+ * explicit refine_steps (< 0 = use slider value or default 0).
+ * Always release successful buffers with ursula_engine_free_pcm().
+ *
+ * Optional C-string parameters (shell_path, preset_id, prompt) may be NULL or "".
+ *
+ * Returns URSULA_OK (0) on success, or a negative error code with details in err_buf.
+ */
+int32_t ursula_engine_sing_pcm(
+    const UrsulaEngineHandle* handle,
+    uint32_t singer_id,
+    const char* lyrics,
+    const char* midi_csv,
+    float tempo,
+    float breath,
+    float tension,
+    float clean_studio,
+    float chest,
+    float air,
+    float brightness,
+    float fry,
+    uint64_t seed,
+    int32_t double_track,
+    int32_t refine_steps,
+    const char* shell_path,
+    const char* preset_id,
+    const char* prompt,
+    UrsulaPcmBuffer* out_pcm,
+    char* err_buf,
+    size_t err_cap
+);
+
+/**
+ * Releases an UrsulaPcmBuffer populated by ursula_engine_sing_pcm() and zeroes all fields.
+ * Passing NULL or calling twice is a safe no-op.
+ */
+void ursula_engine_free_pcm(UrsulaPcmBuffer* pcm);
 
 /**
  * Extracts a verified URSHELL1 voice/instrument shell from wav_path, optionally saves
