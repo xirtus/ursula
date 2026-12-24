@@ -339,6 +339,7 @@ class InterHarmonicVoidLoss(nn.Module):
         mag_weight: float = 1.0,
         flat_weight: float = 2.0,
         tilt_weight: float = 0.15,
+        piriform_weight: float = 0.08,
         eps: float = 1e-10,
     ) -> None:
         super().__init__()
@@ -352,17 +353,22 @@ class InterHarmonicVoidLoss(nn.Module):
         self.mag_weight = float(mag_weight)
         self.flat_weight = float(flat_weight)
         self.tilt_weight = float(tilt_weight)
+        self.piriform_weight = float(piriform_weight)
         self.eps = float(eps)
 
         freqs = torch.linspace(0.0, 0.5 * sample_rate, n_fft // 2 + 1, dtype=torch.float32)
         band_mask = ((freqs >= f_lo) & (freqs <= f_hi)).to(torch.float32)
         tilt_band_mask = ((freqs >= tilt_f_lo) & (freqs <= tilt_f_hi)).to(torch.float32)
+        piri_dip_mask = ((freqs >= 4300.0) & (freqs <= 5200.0)).to(torch.float32)
+        piri_flank_mask = (((freqs >= 3000.0) & (freqs < 4300.0)) | ((freqs > 5200.0) & (freqs <= 6800.0))).to(torch.float32)
         log2_freqs = torch.log2(freqs.clamp(min=1.0))
 
         self.register_buffer("window", torch.hann_window(n_fft, dtype=torch.float32), persistent=False)
         self.register_buffer("freqs", freqs.view(1, -1, 1), persistent=False)
         self.register_buffer("band_mask", band_mask.view(1, -1, 1), persistent=False)
         self.register_buffer("tilt_band_mask", tilt_band_mask.view(1, -1, 1), persistent=False)
+        self.register_buffer("piri_dip_mask", piri_dip_mask.view(1, -1, 1), persistent=False)
+        self.register_buffer("piri_flank_mask", piri_flank_mask.view(1, -1, 1), persistent=False)
         self.register_buffer("log2_freqs", log2_freqs.view(1, -1, 1), persistent=False)
 
     def _align_f0(self, f0_hz: torch.Tensor, target_frames: int) -> torch.Tensor:
@@ -495,13 +501,21 @@ class InterHarmonicVoidLoss(nn.Module):
             tilt_ref, _ = self._spectral_tilt_db_per_oct(p_ref, mask_tilt)
             l_tilt = ((tilt_hat - tilt_ref).abs() * valid_t).sum() / valid_t.sum().clamp(min=1.0)
 
-            total = self.mag_weight * l_mag + self.flat_weight * l_flat + self.tilt_weight * l_tilt
+            # (d) Differentiable E_cp Piriform Cavity Shadow (4.3-5.2 kHz dip vs 3.0-4.3 & 5.2-6.8 kHz flanks)
+            dip_hat = 10.0 * torch.log10((p_hat * self.piri_dip_mask).sum(dim=1) / self.piri_dip_mask.sum().clamp(min=1.0) + self.eps)
+            flk_hat = 10.0 * torch.log10((p_hat * self.piri_flank_mask).sum(dim=1) / self.piri_flank_mask.sum().clamp(min=1.0) + self.eps)
+            dip_ref = 10.0 * torch.log10((p_ref * self.piri_dip_mask).sum(dim=1) / self.piri_dip_mask.sum().clamp(min=1.0) + self.eps)
+            flk_ref = 10.0 * torch.log10((p_ref * self.piri_flank_mask).sum(dim=1) / self.piri_flank_mask.sum().clamp(min=1.0) + self.eps)
+            l_piri = (((dip_hat - flk_hat) - (dip_ref - flk_ref)).abs() * valid_f).sum() / valid_f.sum().clamp(min=1.0)
+
+            total = self.mag_weight * l_mag + self.flat_weight * l_flat + self.tilt_weight * l_tilt + self.piriform_weight * l_piri
 
         if return_components:
             return total, {
                 "e_ih_mag": float(l_mag.detach().item()),
                 "e_ih_flat": float(l_flat.detach().item()),
                 "e_ih_tilt": float(l_tilt.detach().item()),
+                "e_cp_piriform": float(l_piri.detach().item()),
                 "e_ih_total": float(total.detach().item()),
             }
         return total
