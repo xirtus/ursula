@@ -112,12 +112,95 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
         raise
 
 
+def _upload_gh_release_rest_api(
+    bundle_zip: Path,
+    tag: str,
+    repo: str,
+    token: str,
+    timeout_s: float = 90.0,
+) -> bool:
+    """Pure-stdlib GitHub Releases REST API uploader (works on stock Colab VMs without `gh` CLI)."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    api_base = f"https://api.github.com/repos/{repo}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "ursula-colab-mirror/1.0",
+    }
+
+    def _req(url: str, method: str = "GET", data: Optional[bytes] = None, extra_headers: Optional[Dict[str, str]] = None) -> Dict[str, object]:
+        h = dict(headers)
+        if extra_headers:
+            h.update(extra_headers)
+        req = urllib.request.Request(url, data=data, headers=h, method=method)
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read()
+            return json.loads(raw.decode("utf-8")) if raw else {}
+
+    try:
+        try:
+            rel = _req(f"{api_base}/releases/tags/{urllib.parse.quote(tag, safe='')}")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            payload = json.dumps({
+                "tag_name": tag,
+                "name": tag,
+                "body": "Auto-mirrored VOXVOC02-OMNI-ECHO [BEST] bundle (zero-loss Colab mirror)",
+                "prerelease": True,
+                "draft": False,
+            }).encode("utf-8")
+            rel = _req(f"{api_base}/releases", method="POST", data=payload, extra_headers={"Content-Type": "application/json"})
+
+        upload_url_tpl = str(rel.get("upload_url", ""))
+        upload_base = upload_url_tpl.split("{", 1)[0]
+        if not upload_base:
+            raise RuntimeError("GitHub release response missing upload_url")
+
+        existing_assets = {str(a.get("name")): int(a.get("id")) for a in (rel.get("assets") or []) if isinstance(a, dict)}
+        files_to_upload = [bundle_zip]
+        sha_path = Path(f"{bundle_zip}.sha256")
+        if sha_path.is_file():
+            files_to_upload.append(sha_path)
+
+        for fp in files_to_upload:
+            if fp.name in existing_assets:
+                aid = existing_assets[fp.name]
+                _req(f"{api_base}/releases/assets/{aid}", method="DELETE")
+            up_url = f"{upload_base}?name={urllib.parse.quote(fp.name)}"
+            ctype = "application/zip" if fp.suffix == ".zip" else "text/plain; charset=utf-8"
+            raw_bytes = fp.read_bytes()
+            _req(
+                up_url,
+                method="POST",
+                data=raw_bytes,
+                extra_headers={"Content-Type": ctype, "Content-Length": str(len(raw_bytes))},
+            )
+        print(f"[MIRROR] REST-API uploaded {[f.name for f in files_to_upload]} -> {repo}@{tag}", flush=True)
+        return True
+    except Exception as exc:
+        print(f"[MIRROR WARN] GitHub REST API upload failed for {repo}@{tag}: {exc}", flush=True)
+        return False
+
+
 def _upload_gh_release_asset(
     bundle_zip: Path,
     tag: str,
     repo: str,
     timeout_s: float = 90.0,
 ) -> bool:
+    token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if token:
+        if _upload_gh_release_rest_api(bundle_zip, tag, repo, token, timeout_s=timeout_s):
+            return True
+    if shutil.which("gh") is None:
+        if not token:
+            print("[MIRROR WARN] Neither GH_TOKEN/GITHUB_TOKEN nor `gh` CLI available; skipping GitHub upload", flush=True)
+        return False
     try:
         up = subprocess.run(
             ["gh", "release", "upload", tag, str(bundle_zip), "--repo", repo, "--clobber"],
@@ -210,8 +293,9 @@ def mirror_best_artifacts(
 
     gh_thread: Optional[threading.Thread] = None
     if gh_release_tag:
-        if shutil.which("gh") is None:
-            print("[MIRROR WARN] `gh` CLI not found on PATH; skipping GitHub release upload", flush=True)
+        has_token = bool((os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip())
+        if not has_token and shutil.which("gh") is None:
+            print("[MIRROR WARN] Neither GH_TOKEN/GITHUB_TOKEN nor `gh` CLI available; skipping GitHub release upload", flush=True)
         elif gh_async:
             gh_thread = threading.Thread(
                 target=_upload_gh_release_asset,
@@ -687,7 +771,40 @@ def main() -> None:
     ap.add_argument("--patience-evals", type=int, default=3)
     ap.add_argument("--min-delta", type=float, default=0.002)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument(
+        "--require-mirror",
+        action="store_true",
+        help="Fail fast before training unless at least one durable mirror (--mirror-dir writable or --gh-release-tag with token/gh) is configured",
+    )
     args = ap.parse_args()
+
+    if args.require_mirror:
+        has_drive_mirror = False
+        if args.mirror_dir is not None:
+            try:
+                args.mirror_dir.mkdir(parents=True, exist_ok=True)
+                probe = args.mirror_dir / ".ursula_mirror_probe"
+                probe.write_text("ok\n", encoding="utf-8")
+                probe.unlink()
+                has_drive_mirror = True
+            except Exception as exc:
+                print(f"[MIRROR WARN] --mirror-dir {args.mirror_dir} not writable: {exc}", flush=True)
+        has_gh_mirror = bool(
+            args.gh_release_tag
+            and (
+                (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+                or shutil.which("gh") is not None
+            )
+        )
+        if not (has_drive_mirror or has_gh_mirror):
+            raise RuntimeError(
+                "--require-mirror set but no durable mirror is active! "
+                "Pass a writable --mirror-dir (e.g. Google Drive) or --gh-release-tag with GH_TOKEN."
+            )
+        print(
+            f"[MIRROR] Pre-flight verified: drive_mirror={has_drive_mirror} ({args.mirror_dir}) | gh_mirror={has_gh_mirror} ({args.gh_release_tag})",
+            flush=True,
+        )
 
     random.seed(args.seed)
     np.random.seed(args.seed)
