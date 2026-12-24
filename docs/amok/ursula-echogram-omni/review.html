@@ -1,0 +1,1091 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Ursula AMOK Review — VOXVOC02 ECHOGRAM &amp; OMNI Wave 3</title>
+<style>
+  :root {
+    --bg-0: #060911;
+    --bg-1: #0b1120;
+    --glass: rgba(16, 24, 43, 0.62);
+    --glass-strong: rgba(20, 30, 54, 0.78);
+    --glass-border: rgba(148, 184, 255, 0.16);
+    --glass-border-hi: rgba(125, 211, 252, 0.34);
+    --text-0: #f1f5f9;
+    --text-1: #cbd5e1;
+    --text-2: #8da2c0;
+    --cyan: #38bdf8;
+    --emerald: #34d399;
+    --violet: #a78bfa;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", Roboto, sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html {
+    background: var(--bg-0);
+    color: var(--text-0);
+    font-family: var(--sans);
+    line-height: 1.55;
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    min-height: 100vh;
+    background:
+      radial-gradient(900px 520px at 12% -6%, rgba(56, 189, 248, 0.16), transparent 62%),
+      radial-gradient(820px 520px at 88% 4%, rgba(167, 139, 250, 0.14), transparent 60%),
+      radial-gradient(760px 520px at 52% 96%, rgba(52, 211, 153, 0.10), transparent 62%),
+      linear-gradient(180deg, var(--bg-0) 0%, var(--bg-1) 52%, #070b14 100%);
+    padding: 36px 24px 80px;
+  }
+
+  .wrap {
+    max-width: 1240px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+  }
+
+  /* Glass surface */
+  .glass {
+    background: var(--glass);
+    border: 1px solid var(--glass-border);
+    border-radius: 20px;
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    box-shadow:
+      0 20px 50px rgba(0, 0, 0, 0.42),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    padding: 26px 28px;
+  }
+
+  .glass-hero {
+    background: linear-gradient(135deg, rgba(19, 31, 56, 0.80) 0%, rgba(12, 19, 36, 0.72) 100%);
+    border: 1px solid var(--glass-border-hi);
+    position: relative;
+    overflow: hidden;
+  }
+
+  .glass-hero::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(520px 220px at 86% 18%, rgba(56, 189, 248, 0.14), transparent 70%);
+    pointer-events: none;
+  }
+
+  /* Header & Pills */
+  .top-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .brand-orb {
+    width: 38px;
+    height: 38px;
+    border-radius: 12px;
+    background: linear-gradient(135deg, var(--cyan), var(--violet));
+    display: grid;
+    place-items: center;
+    box-shadow: 0 0 24px rgba(56, 189, 248, 0.4);
+    font-weight: 800;
+    color: #04101f;
+    font-size: 18px;
+  }
+
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--cyan);
+  }
+
+  h1 {
+    font-size: clamp(1.7rem, 2.8vw, 2.35rem);
+    font-weight: 760;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
+    margin-bottom: 10px;
+    background: linear-gradient(180deg, #ffffff 0%, #cbd5e1 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  .subtitle {
+    color: var(--text-1);
+    max-width: 860px;
+    font-size: 0.98rem;
+  }
+
+  .pill-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    border: 1px solid var(--glass-border);
+    background: rgba(15, 23, 42, 0.65);
+    color: var(--text-1);
+  }
+
+  .pill-emerald { border-color: rgba(52, 211, 153, 0.45); color: var(--emerald); background: rgba(16, 185, 129, 0.12); }
+  .pill-cyan    { border-color: rgba(56, 189, 248, 0.45); color: var(--cyan);    background: rgba(56, 189, 248, 0.12); }
+  .pill-violet  { border-color: rgba(167, 139, 250, 0.45); color: var(--violet); background: rgba(167, 139, 250, 0.12); }
+  .pill-amber   { border-color: rgba(251, 191, 36, 0.45); color: var(--amber);   background: rgba(251, 191, 36, 0.12); }
+
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    box-shadow: 0 0 8px currentColor;
+  }
+
+  /* Quick nav */
+  .nav-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid rgba(148, 184, 255, 0.12);
+  }
+
+  .nav-bar a {
+    color: var(--text-1);
+    text-decoration: none;
+    font-size: 12.5px;
+    font-family: var(--mono);
+    padding: 5px 11px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(148, 184, 255, 0.12);
+    transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+  }
+
+  .nav-bar a:hover {
+    color: #fff;
+    border-color: var(--cyan);
+    background: rgba(56, 189, 248, 0.12);
+  }
+
+  /* KPI Grid */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+    gap: 14px;
+    margin-top: 20px;
+  }
+
+  .kpi {
+    background: rgba(9, 14, 27, 0.62);
+    border: 1px solid rgba(148, 184, 255, 0.14);
+    border-radius: 14px;
+    padding: 15px 16px;
+  }
+
+  .kpi-label {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-2);
+    margin-bottom: 6px;
+  }
+
+  .kpi-value {
+    font-family: var(--mono);
+    font-size: 1.55rem;
+    font-weight: 760;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
+    color: #fff;
+  }
+
+  .kpi-sub {
+    font-size: 12px;
+    color: var(--text-2);
+    margin-top: 4px;
+  }
+
+  .c-emerald { color: var(--emerald); }
+  .c-cyan    { color: var(--cyan); }
+  .c-violet  { color: var(--violet); }
+  .c-amber   { color: var(--amber); }
+  .c-rose    { color: var(--rose); }
+
+  /* Section Headings */
+  .sec-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    margin-bottom: 18px;
+  }
+
+  h2 {
+    font-size: 1.28rem;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  h2 .num {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--cyan);
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+  }
+
+  h3 {
+    font-size: 0.98rem;
+    font-weight: 650;
+    color: var(--text-0);
+    margin-bottom: 10px;
+  }
+
+  .sec-note {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-2);
+  }
+
+  /* Tables */
+  .table-wrap {
+    overflow-x: auto;
+    border-radius: 14px;
+    border: 1px solid rgba(148, 184, 255, 0.13);
+    background: rgba(8, 13, 25, 0.58);
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+
+  th, td {
+    padding: 11px 13px;
+    text-align: left;
+    border-bottom: 1px solid rgba(148, 184, 255, 0.09);
+    vertical-align: top;
+  }
+
+  th {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-2);
+    background: rgba(15, 23, 42, 0.72);
+    white-space: nowrap;
+  }
+
+  tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: rgba(56, 189, 248, 0.04); }
+
+  .num-col {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  code {
+    font-family: var(--mono);
+    font-size: 0.86em;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: rgba(148, 184, 255, 0.10);
+    color: #e2e8f0;
+  }
+
+  /* Charts grid */
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+    gap: 18px;
+  }
+
+  .chart-card {
+    background: rgba(8, 13, 25, 0.62);
+    border: 1px solid rgba(148, 184, 255, 0.14);
+    border-radius: 16px;
+    padding: 18px 18px 14px;
+  }
+
+  .chart-card svg {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+
+  /* Callout boxes */
+  .callout-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 14px;
+    margin-top: 16px;
+  }
+
+  .callout {
+    background: rgba(10, 16, 31, 0.68);
+    border: 1px solid rgba(148, 184, 255, 0.14);
+    border-left: 3px solid var(--cyan);
+    border-radius: 12px;
+    padding: 14px 16px;
+    font-size: 13px;
+    color: var(--text-1);
+  }
+
+  .callout.amber { border-left-color: var(--amber); }
+  .callout.emerald { border-left-color: var(--emerald); }
+  .callout.violet { border-left-color: var(--violet); }
+  .callout.rose { border-left-color: var(--rose); }
+
+  .callout strong { color: #fff; }
+
+  /* Gallery */
+  .gallery {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 16px;
+    margin-top: 18px;
+  }
+
+  .mockup-card {
+    background: rgba(8, 13, 25, 0.66);
+    border: 1px solid rgba(148, 184, 255, 0.16);
+    border-radius: 16px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .mockup-card img {
+    width: 100%;
+    aspect-ratio: 16 / 10;
+    object-fit: cover;
+    display: block;
+    border-bottom: 1px solid rgba(148, 184, 255, 0.12);
+  }
+
+  .mockup-meta {
+    padding: 12px 14px;
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+
+  .mockup-meta strong {
+    display: block;
+    color: var(--text-0);
+    margin-bottom: 2px;
+  }
+
+  /* Links */
+  a.inline-link {
+    color: var(--cyan);
+    text-decoration: none;
+    border-bottom: 1px dashed rgba(56, 189, 248, 0.45);
+  }
+  a.inline-link:hover {
+    color: #fff;
+    border-bottom-color: #fff;
+  }
+
+  .link-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 10px;
+    margin-top: 16px;
+  }
+
+  .link-tile {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: rgba(15, 23, 42, 0.62);
+    border: 1px solid rgba(148, 184, 255, 0.14);
+    text-decoration: none;
+    color: var(--text-0);
+    transition: border-color 0.15s ease, transform 0.15s ease;
+  }
+
+  .link-tile:hover {
+    border-color: var(--cyan);
+    transform: translateY(-1px);
+  }
+
+  .link-tile span.path {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--cyan);
+  }
+
+  .link-tile span.desc {
+    font-size: 12px;
+    color: var(--text-2);
+  }
+
+  .badge {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 6px;
+    letter-spacing: 0.04em;
+  }
+  .b-clean  { background: rgba(52, 211, 153, 0.16); color: var(--emerald); border: 1px solid rgba(52, 211, 153, 0.35); }
+  .b-live   { background: rgba(167, 139, 250, 0.18); color: var(--violet); border: 1px solid rgba(167, 139, 250, 0.40); }
+  .b-closed { background: rgba(56, 189, 248, 0.16); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.35); }
+  .b-p1     { background: rgba(251, 113, 133, 0.16); color: var(--rose); border: 1px solid rgba(251, 113, 133, 0.38); }
+  .b-p2     { background: rgba(251, 191, 36, 0.16); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.38); }
+
+  footer {
+    text-align: center;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-2);
+    padding-top: 8px;
+  }
+
+  @media (max-width: 560px) {
+    body { padding: 18px 12px 60px; }
+    .glass { padding: 18px 16px; }
+    .two-col { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- 1. EXECUTIVE VERDICT -->
+  <header class="glass glass-hero" id="verdict">
+    <div class="top-row">
+      <div class="brand">
+        <div class="brand-orb">U</div>
+        <div>
+          <div class="eyebrow">AMOK Phase 4 · Visual Proof &amp; Verification Review</div>
+          <div style="font-family:var(--mono);font-size:12px;color:var(--text-2);">Ursula 48 kHz HNM-Vocos · ECHOGRAM + SomaAudioJepa · OMNI Wave 3</div>
+        </div>
+      </div>
+      <div class="pill-row">
+        <span class="pill pill-emerald"><span class="dot"></span>0 P0 / 0 P1 CLOSED (b314ef2)</span>
+        <span class="pill pill-cyan"><span class="dot"></span>8/8 CLEAN · 95.01 / 100</span>
+        <span class="pill pill-violet"><span class="dot"></span>VOXVOC02-OMNI-ECHO LIVE</span>
+      </div>
+    </div>
+
+    <h1>Pure Zero-Dep Rust 48 kHz HNM-Vocos Meets 4-Channel ECHOGRAM &amp; SomaAudioJepa</h1>
+    <p class="subtitle">
+      Every metric on this page is extracted directly from <a class="inline-link" href="./BASELINE_ECHOGRAM_JEPA.json">BASELINE_ECHOGRAM_JEPA.json</a>,
+      Colab A100 training checkpoints, and verified commits through <code>b314ef2</code>.
+      Training-time <code>InterHarmonicVoidLoss (E_ih)</code> and frozen <code>WavLM-base</code> distill perceptual &amp; negative-space fidelity into the exact same <code>19.9 MB</code> <code>VOXVOC02</code> binary with <strong>0 extra Rust runtime bytes</strong>.
+    </p>
+
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">Rust Runtime Binary</div>
+        <div class="kpi-value c-cyan">1.09 MiB</div>
+        <div class="kpi-sub"><code>0</code> external crates · <code>19.9 MB</code> VOXVOC02 weights</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">M5 CPU Speed (48 kHz)</div>
+        <div class="kpi-value c-emerald">0.314× RTF</div>
+        <div class="kpi-sub"><code>3.92×</code> faster than baseline · zero readbacks</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">ECHOGRAM void_score (P2)</div>
+        <div class="kpi-value c-emerald">95.01 / 100</div>
+        <div class="kpi-sub"><code>8/8 CLEAN</code> · 0 vacuum · 0 hiss · 0 pops · 0 clip</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">SomaAudioJepa CE (GTSinger)</div>
+        <div class="kpi-value c-violet">-10.7%</div>
+        <div class="kpi-sub"><code>1.8481 → 1.6495</code> (overall <code>-9.2%</code> to <code>1.6784</code>)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">GAP_AUDITOR Closure</div>
+        <div class="kpi-value c-cyan">0 P0 / 0 P1</div>
+        <div class="kpi-sub">2 P1 + 1 P2 closed in <code>b314ef2</code></div>
+      </div>
+    </div>
+
+    <nav class="nav-bar" aria-label="Section navigation">
+      <a href="#verdict">01 Executive Verdict</a>
+      <a href="#progression">02 Colab A100 Progression</a>
+      <a href="#echogram">03 ECHOGRAM + JEPA Baseline</a>
+      <a href="#ecosystem">04 Ecosystem &amp; VST Visuals</a>
+      <a href="#audit">05 Zero-Gap Audit Ledger</a>
+    </nav>
+  </header>
+
+  <!-- 2. COLAB A100 TRAINING PROGRESSION + SVG CHART -->
+  <section class="glass" id="progression">
+    <div class="sec-head">
+      <h2><span class="num">02</span> Full Colab A100 Training Progression</h2>
+      <span class="sec-note">VOXVOC01 → Probe → P2 → P3 (WavLM) → INST → OMNI-ECHO (Wave 3 Live)</span>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Checkpoint / Run</th>
+            <th>Steps / Scope</th>
+            <th>Domains &amp; Losses</th>
+            <th class="num-col">mel_l1 (↓)</th>
+            <th class="num-col">Domain Breakdown</th>
+            <th class="num-col">composite (↓)</th>
+            <th class="num-col">ECHOGRAM / JEPA / ZCR</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>VOXVOC01</strong><br><span style="color:var(--text-2);font-size:11.5px;">Legacy 16-harm</span></td>
+            <td class="num-col">legacy</td>
+            <td>16-harmonic baseline (<code>ursula_vocos_48k.bin</code>)</td>
+            <td class="num-col">—</td>
+            <td class="num-col"><code>hayden dx_kurt=99.4</code></td>
+            <td class="num-col">—</td>
+            <td class="num-col"><span class="c-rose">ZCR 2.6–3.1×</span><br>E_ih tilt <code>-2.08..-2.86</code></td>
+          </tr>
+          <tr>
+            <td><strong>VOXVOC02-Probe</strong><br><span style="color:var(--text-2);font-size:11.5px;"><code>voxvoc02_bundle.zip</code></span></td>
+            <td class="num-col">2,000</td>
+            <td>GTSinger only · Mel-L1 + MR-STFT + Phase-IF</td>
+            <td class="num-col">0.2816</td>
+            <td class="num-col"><code>mr_stft=1.0236</code><br><code>phase_if=0.5403</code></td>
+            <td class="num-col">0.6948</td>
+            <td class="num-col">void <strong>94.94</strong> (6/6)<br>JEPA CE <code>1.8481</code></td>
+          </tr>
+          <tr>
+            <td><strong>VOXVOC02-P2</strong><br><span style="color:var(--text-2);font-size:11.5px;"><code>voxvoc02_best_bundle.zip</code></span></td>
+            <td class="num-col">14k cum.</td>
+            <td>GTSinger + VCTK · Multi-domain plateau gate</td>
+            <td class="num-col c-cyan">0.2270</td>
+            <td class="num-col">gtsinger <code>0.2161</code><br>vctk <code>0.2379 (-47.6%)</code><br>hf_mel <code>0.1603</code></td>
+            <td class="num-col c-cyan">0.6602</td>
+            <td class="num-col"><span class="c-emerald">void <strong>95.01</strong> (8/8)</span><br>JEPA CE <strong>1.6495</strong> (-10.7%)</td>
+          </tr>
+          <tr>
+            <td><strong>VOXVOC02-P3 (WavLM)</strong><br><span style="color:var(--text-2);font-size:11.5px;">Perceptual distillation</span></td>
+            <td class="num-col">18k cum.</td>
+            <td>GTSinger + VCTK + frozen <code>wavlm-base</code></td>
+            <td class="num-col c-emerald"><strong>0.2187</strong></td>
+            <td class="num-col">gtsinger <code>0.2081</code><br>vctk <code>0.2293 (-48.4%)</code><br>hf_mel <code>0.1513 (-48.6%)</code></td>
+            <td class="num-col c-emerald"><strong>0.6499</strong></td>
+            <td class="num-col"><code>mr_stft=0.9507</code><br><code>0</code> extra Rust bytes</td>
+          </tr>
+          <tr>
+            <td><strong>VOXVOC02-INST</strong><br><span style="color:var(--text-2);font-size:11.5px;">Orchestral &amp; guitar (3.34 h)</span></td>
+            <td class="num-col">6,000<br>(best @ 4k)</td>
+            <td>TinySOL (14 orchestral solos) + GuitarSet · no <code>E_ih</code></td>
+            <td class="num-col">0.2320<br><span style="color:var(--text-2);font-size:11px;">(6k: 0.2243)</span></td>
+            <td class="num-col">tinysol <code>0.6309→0.2320</code> (-63.2%)<br>guitar <code>0.2588→0.2412</code> (6k: <code>0.2393</code>)</td>
+            <td class="num-col">1.0584 →<br><strong>0.6784</strong></td>
+            <td class="num-col"><span class="c-amber">Cynic Proof:</span><br>ZCR <code>1.191 → 1.280</code> (4k→6k)</td>
+          </tr>
+          <tr style="background:rgba(167,139,250,0.08);">
+            <td><strong>VOXVOC02-OMNI-ECHO</strong><br><span class="badge b-live">GPU WAVE 3 LIVE</span></td>
+            <td class="num-col">Wave 3</td>
+            <td>Unified 4-domain (GTSinger 35% + VCTK 20% + TinySOL 25% + GuitarSet 20%) + <code>InterHarmonicVoidLoss (E_ih)</code> + frozen <code>WavLM</code></td>
+            <td class="num-col c-violet">live</td>
+            <td class="num-col">Targets VCTK HF bias (<code>+2.68 dB</code>), piriform shadow &amp; ZCR lock</td>
+            <td class="num-col c-violet">live</td>
+            <td class="num-col"><code>0</code> extra Rust bytes<br>Batched ECHOGRAM+JEPA gate</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="two-col" style="margin-top:18px;">
+      <!-- SVG Chart A: Composite & Mel-L1 Progression -->
+      <div class="chart-card">
+        <h3>A100 Loss Trajectory: <code>mel_l1</code> &amp; <code>composite_score</code> (Lower is Better)</h3>
+        <svg viewBox="0 0 560 275" role="img" aria-label="Colab A100 Training Progression Chart">
+          <defs>
+            <linearGradient id="gCyan" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.95"/>
+              <stop offset="100%" stop-color="#0284c7" stop-opacity="0.55"/>
+            </linearGradient>
+            <linearGradient id="gViolet" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.95"/>
+              <stop offset="100%" stop-color="#6d28d9" stop-opacity="0.55"/>
+            </linearGradient>
+            <linearGradient id="gAmber" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.95"/>
+              <stop offset="100%" stop-color="#d97706" stop-opacity="0.55"/>
+            </linearGradient>
+          </defs>
+          <!-- Grid -->
+          <g stroke="rgba(148,184,255,0.12)" stroke-width="1">
+            <line x1="56" y1="30"  x2="540" y2="30"/>
+            <line x1="56" y1="75"  x2="540" y2="75"/>
+            <line x1="56" y1="120" x2="540" y2="120"/>
+            <line x1="56" y1="165" x2="540" y2="165"/>
+            <line x1="56" y1="210" x2="540" y2="210"/>
+          </g>
+          <!-- Y-Axis Labels (0.00 to 1.20, height=180px => 150px per 1.0) -->
+          <g fill="#8da2c0" font-family="ui-monospace, monospace" font-size="10" text-anchor="end">
+            <text x="48" y="34">1.20</text>
+            <text x="48" y="79">0.90</text>
+            <text x="48" y="124">0.60</text>
+            <text x="48" y="169">0.30</text>
+            <text x="48" y="214">0.00</text>
+          </g>
+
+          <!-- Bars: composite_score & mel_l1 -->
+          <!-- 1. Probe: comp=0.6948 (y=105.8, h=104.2), mel=0.2816 (y=167.8, h=42.2) -->
+          <rect x="76"  y="105.8" width="28" height="104.2" rx="5" fill="url(#gViolet)"/>
+          <rect x="108" y="167.8" width="28" height="42.2"  rx="5" fill="url(#gCyan)"/>
+          <text x="90"  y="100" fill="#c4b5fd" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">0.695</text>
+          <text x="122" y="162" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">0.282</text>
+
+          <!-- 2. P2: comp=0.6602 (y=111.0, h=99.0), mel=0.2270 (y=176.0, h=34.0) -->
+          <rect x="172" y="111.0" width="28" height="99.0" rx="5" fill="url(#gViolet)"/>
+          <rect x="204" y="176.0" width="28" height="34.0" rx="5" fill="url(#gCyan)"/>
+          <text x="186" y="105" fill="#c4b5fd" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">0.660</text>
+          <text x="218" y="170" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">0.227</text>
+
+          <!-- 3. P3 (WavLM): comp=0.6499 (y=112.5, h=97.5), mel=0.2187 (y=177.2, h=32.8) -->
+          <rect x="268" y="112.5" width="28" height="97.5" rx="5" fill="url(#gViolet)"/>
+          <rect x="300" y="177.2" width="28" height="32.8" rx="5" fill="url(#gCyan)"/>
+          <text x="282" y="106" fill="#34d399" font-family="ui-monospace, monospace" font-size="10" font-weight="700" text-anchor="middle">0.650</text>
+          <text x="314" y="171" fill="#34d399" font-family="ui-monospace, monospace" font-size="10" font-weight="700" text-anchor="middle">0.219</text>
+
+          <!-- 4. INST step 0: comp=1.0584 (y=51.2, h=158.8), tinysol=0.6309 (y=115.4, h=94.6) -->
+          <rect x="364" y="51.2"  width="28" height="158.8" rx="5" fill="rgba(251,191,36,0.45)"/>
+          <rect x="396" y="115.4" width="28" height="94.6"  rx="5" fill="rgba(56,189,248,0.45)"/>
+          <text x="378" y="46"  fill="#fde68a" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">1.058</text>
+          <text x="410" y="110" fill="#bae6fd" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">0.631</text>
+
+          <!-- 5. INST best (4k): comp=0.6784 (y=108.2, h=101.8), tinysol=0.2320 (y=175.2, h=34.8) -->
+          <rect x="460" y="108.2" width="28" height="101.8" rx="5" fill="url(#gAmber)"/>
+          <rect x="492" y="175.2" width="28" height="34.8"  rx="5" fill="url(#gCyan)"/>
+          <text x="474" y="102" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">0.678</text>
+          <text x="506" y="169" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">0.232</text>
+
+          <!-- Trend line across mel_l1 vocal runs -->
+          <polyline points="122,167.8 218,176.0 314,177.2" fill="none" stroke="#34d399" stroke-width="2" stroke-dasharray="4 3"/>
+
+          <!-- X Labels -->
+          <g fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">
+            <text x="106" y="228">Probe (2k)</text>
+            <text x="202" y="228">P2 (14k)</text>
+            <text x="298" y="228">P3 WavLM</text>
+            <text x="394" y="228">INST init</text>
+            <text x="490" y="228">INST 4k (-63%)</text>
+          </g>
+
+          <!-- Legend -->
+          <g font-family="ui-monospace, monospace" font-size="10" fill="#94a3b8">
+            <rect x="64"  y="248" width="10" height="10" rx="2" fill="#a78bfa"/>
+            <text x="79"  y="257">composite_score (vocal)</text>
+            <rect x="236" y="248" width="10" height="10" rx="2" fill="#38bdf8"/>
+            <text x="251" y="257">mel_l1 / tinysol_mel_l1</text>
+            <rect x="410" y="248" width="10" height="10" rx="2" fill="#fbbf24"/>
+            <text x="425" y="257">INST composite</text>
+          </g>
+        </svg>
+      </div>
+
+      <!-- SVG Chart B: ECHOGRAM + SomaAudioJepa Probe vs P2 -->
+      <div class="chart-card">
+        <h3>Before-Wave-3 Oracle: <code>Probe</code> vs <code>P2</code> (JEPA &amp; ECHOGRAM Drift ↓)</h3>
+        <svg viewBox="0 0 560 275" role="img" aria-label="ECHOGRAM and SomaAudioJepa Probe vs P2 Comparison">
+          <!-- Grid -->
+          <g stroke="rgba(148,184,255,0.12)" stroke-width="1">
+            <line x1="56" y1="30"  x2="540" y2="30"/>
+            <line x1="56" y1="75"  x2="540" y2="75"/>
+            <line x1="56" y1="120" x2="540" y2="120"/>
+            <line x1="56" y1="165" x2="540" y2="165"/>
+            <line x1="56" y1="210" x2="540" y2="210"/>
+          </g>
+          <!-- Y-Axis Labels (0.0 to 3.0 => 60px per 1.0) -->
+          <g fill="#8da2c0" font-family="ui-monospace, monospace" font-size="10" text-anchor="end">
+            <text x="48" y="34">3.0</text>
+            <text x="48" y="79">2.25</text>
+            <text x="48" y="124">1.50</text>
+            <text x="48" y="169">0.75</text>
+            <text x="48" y="214">0.00</text>
+          </g>
+
+          <!-- Metric 1: JEPA CE (GTSinger): 1.8481 -> 1.6495 (-10.7%) -->
+          <rect x="74"  y="99.1"  width="26" height="110.9" rx="5" fill="rgba(148,163,184,0.45)"/>
+          <rect x="104" y="111.0" width="26" height="99.0"  rx="5" fill="#34d399"/>
+          <text x="87"  y="93"  fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="9.5" text-anchor="middle">1.85</text>
+          <text x="117" y="105" fill="#34d399" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" text-anchor="middle">1.65</text>
+
+          <!-- Metric 2: JEPA latent_l2: 2.8714 -> 2.4303 (-15.4%) -->
+          <rect x="166" y="37.7"  width="26" height="172.3" rx="5" fill="rgba(148,163,184,0.45)"/>
+          <rect x="196" y="64.2"  width="26" height="145.8" rx="5" fill="#34d399"/>
+          <text x="179" y="32"  fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="9.5" text-anchor="middle">2.87</text>
+          <text x="209" y="58"  fill="#34d399" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" text-anchor="middle">2.43</text>
+
+          <!-- Metric 3: JEPA mel_l1_db: 1.3682 -> 0.8799 (-35.7%) -->
+          <rect x="258" y="127.9" width="26" height="82.1" rx="5" fill="rgba(148,163,184,0.45)"/>
+          <rect x="288" y="157.2" width="26" height="52.8" rx="5" fill="#38bdf8"/>
+          <text x="271" y="122" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="9.5" text-anchor="middle">1.37</text>
+          <text x="301" y="151" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" text-anchor="middle">0.88</text>
+
+          <!-- Metric 4: E_ih tilt_drift penalty: 1.17 -> 0.39 (-66.7%) -->
+          <rect x="350" y="139.8" width="26" height="70.2" rx="5" fill="rgba(148,163,184,0.45)"/>
+          <rect x="380" y="186.6" width="26" height="23.4" rx="5" fill="#38bdf8"/>
+          <text x="363" y="134" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="9.5" text-anchor="middle">1.17</text>
+          <text x="393" y="181" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" text-anchor="middle">0.39</text>
+
+          <!-- Metric 5: JEPA trans_surp_p95: 0.8102 -> 1.1528 (+42% Wave 3 target!) -->
+          <rect x="442" y="161.4" width="26" height="48.6" rx="5" fill="rgba(148,163,184,0.45)"/>
+          <rect x="472" y="140.8" width="26" height="69.2" rx="5" fill="#fb7185"/>
+          <text x="455" y="156" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="9.5" text-anchor="middle">0.81</text>
+          <text x="485" y="135" fill="#fb7185" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" text-anchor="middle">1.15↑</text>
+
+          <!-- X Labels -->
+          <g fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="9.5" text-anchor="middle">
+            <text x="102" y="228">JEPA CE</text>
+            <text x="194" y="228">latent_l2</text>
+            <text x="286" y="228">mel_l1_db</text>
+            <text x="378" y="228">tilt_drift</text>
+            <text x="470" y="228">surp_p95 (!)</text>
+          </g>
+
+          <!-- Legend -->
+          <g font-family="ui-monospace, monospace" font-size="10" fill="#94a3b8">
+            <rect x="64"  y="248" width="10" height="10" rx="2" fill="rgba(148,163,184,0.55)"/>
+            <text x="79"  y="257">VOXVOC02-Probe (2k)</text>
+            <rect x="218" y="248" width="10" height="10" rx="2" fill="#34d399"/>
+            <text x="233" y="257">VOXVOC02-P2 improved</text>
+            <rect x="386" y="248" width="10" height="10" rx="2" fill="#fb7185"/>
+            <text x="401" y="257">Wave 3 target (+42%)</text>
+          </g>
+        </svg>
+      </div>
+    </div>
+
+    <div class="callout-grid">
+      <div class="callout amber">
+        <strong>Cynic Proof on <code>VOXVOC02-INST</code>:</strong> Between step 4k and 6k without <code>InterHarmonicVoidLoss (E_ih)</code>, <code>tinysol</code> Mel-L1 still ticked down (<code>0.2320 → 0.2243</code>) while <code>zcr_ratio</code> crept up <code>1.191 → 1.280</code> — proving Mel-L1 alone permits inter-harmonic HF buzz.
+      </div>
+      <div class="callout emerald">
+        <strong>Standalone <code>ursula sing</code> Restoration:</strong> Moving from legacy <code>VOXVOC01</code> to <code>VOXVOC02-P2</code> restored natural vocal tilt (tenor <code>hayden_2</code>: <code>-2.08 → -3.80 dB/oct</code>; soprano <code>natalie_2</code>: <code>-2.86 → -3.66 dB/oct</code>) and cut tenor derivative kurtosis <code>99.4 → 68.8</code>.
+      </div>
+      <div class="callout violet">
+        <strong>Zero-Byte Wave 3 Distillation:</strong> <code>VOXVOC02-OMNI-ECHO</code> trains on all 4 domains with differentiable <code>E_ih</code> + frozen <code>WavLM-base</code>, exporting to the exact <code>19.9 MB</code> <code>VOXVOC02</code> binary with <code>0</code> additional Rust runtime bytes.
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. ECHOGRAM + SOMAAUDIOJEPA BASELINE BREAKDOWN -->
+  <section class="glass" id="echogram">
+    <div class="sec-head">
+      <h2><span class="num">03</span> ECHOGRAM 4-Channel &amp; SomaAudioJepa Verification</h2>
+      <span class="sec-note">Exact values from <a class="inline-link" href="./BASELINE_ECHOGRAM_JEPA.md">BASELINE_ECHOGRAM_JEPA.md</a></span>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Model / Slice</th>
+            <th class="num-col">Pairs</th>
+            <th>Verdict</th>
+            <th class="num-col">void_score (↑)</th>
+            <th class="num-col">Min–Max</th>
+            <th class="num-col">JEPA CE (↓)</th>
+            <th class="num-col">latent_l2 (↓)</th>
+            <th class="num-col">mel_l1_db (↓)</th>
+            <th class="num-col">phase_coh (↓)</th>
+            <th class="num-col">wf_skew (↓)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>VOXVOC02-Probe</strong> (2k, GTSinger)</td>
+            <td class="num-col">6</td>
+            <td><span class="badge b-clean">6/6 CLEAN</span></td>
+            <td class="num-col">94.94 <span style="color:var(--text-2)">(med 95.99)</span></td>
+            <td class="num-col">88.73–98.37</td>
+            <td class="num-col">1.8481</td>
+            <td class="num-col">2.8714</td>
+            <td class="num-col">1.3682</td>
+            <td class="num-col">0.2750</td>
+            <td class="num-col">0.5028</td>
+          </tr>
+          <tr style="background:rgba(52,211,153,0.06);">
+            <td><strong>VOXVOC02-P2</strong> (8k, ALL)</td>
+            <td class="num-col">8</td>
+            <td><span class="badge b-clean">8/8 CLEAN</span></td>
+            <td class="num-col c-emerald"><strong>95.01</strong> <span style="color:var(--text-2)">(med 94.73)</span></td>
+            <td class="num-col c-emerald"><strong>93.41</strong>–97.87</td>
+            <td class="num-col c-emerald"><strong>1.6784</strong> (-9.2%)</td>
+            <td class="num-col c-emerald"><strong>2.4303</strong> (-15.4%)</td>
+            <td class="num-col c-emerald"><strong>0.8799</strong> (-35.7%)</td>
+            <td class="num-col c-emerald"><strong>0.2525</strong> (-8.2%)</td>
+            <td class="num-col c-emerald"><strong>0.3850</strong> (-23.4%)</td>
+          </tr>
+          <tr>
+            <td style="padding-left:26px;color:var(--text-1);">└ VOXVOC02-P2 (GTSinger only)</td>
+            <td class="num-col">6</td>
+            <td><span class="badge b-clean">6/6 CLEAN</span></td>
+            <td class="num-col">94.96</td>
+            <td class="num-col">93.41–97.87</td>
+            <td class="num-col c-emerald"><strong>1.6495</strong> (-10.7%)</td>
+            <td class="num-col">2.3653</td>
+            <td class="num-col">0.8913</td>
+            <td class="num-col">0.2561</td>
+            <td class="num-col">0.3705</td>
+          </tr>
+          <tr>
+            <td style="padding-left:26px;color:var(--text-1);">└ VOXVOC02-P2 (VCTK only)</td>
+            <td class="num-col">2</td>
+            <td><span class="badge b-clean">2/2 CLEAN</span></td>
+            <td class="num-col">95.15</td>
+            <td class="num-col">94.20–96.10</td>
+            <td class="num-col">1.7649</td>
+            <td class="num-col">2.6255</td>
+            <td class="num-col">0.8458</td>
+            <td class="num-col">0.2417</td>
+            <td class="num-col">0.4287</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout-grid">
+      <div class="callout rose">
+        <strong>Wave 3 Target 1 · Temporal Surprise:</strong> <code>transition_surprise_mean</code> rose <code>+55%</code> (<code>0.1678 → 0.2599</code>) and <code>p95</code> rose <code>+42%</code> (<code>0.8102 → 1.1528</code>, spiking to <code>1.984</code> on <code>04_gtsinger_0007</code>).
+      </div>
+      <div class="callout amber">
+        <strong>Wave 3 Target 2 · VCTK 4–12 kHz Overshoot:</strong> <code>E_res ref_hf_4_12k_bias_db</code> is <code>+2.68 dB</code> on VCTK (<code>+3.39 dB</code> on <code>07_vctk_p225_0383</code>) vs <code>+0.49 dB</code> on GTSinger.
+      </div>
+      <div class="callout">
+        <strong>Wave 3 Target 3 · Piriform Shadow (<code>E_cp</code>):</strong> 4.3–5.2 kHz piriform notch accounts for <strong>66%</strong> of P2's remaining ECHOGRAM penalty (<code>3.28</code> of <code>4.99</code> pts).
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. ECOSYSTEM INTEGRATION MAP & VISUAL PROOF -->
+  <section class="glass" id="ecosystem">
+    <div class="sec-head">
+      <h2><span class="num">04</span> Ecosystem Integration Map (<code>Ursula ↔ PMS ↔ VOX ↔ Soma</code>)</h2>
+      <span class="sec-note">See full contract in <a class="inline-link" href="./ECOSYSTEM_MAP.md">ECOSYSTEM_MAP.md</a></span>
+    </div>
+
+    <!-- Inline SVG Architecture Flow -->
+    <div class="chart-card" style="margin-bottom:18px;">
+      <svg viewBox="0 0 1120 220" role="img" aria-label="Ursula PMS VOX Soma Ecosystem Map">
+        <defs>
+          <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+          </marker>
+          <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+          </marker>
+        </defs>
+
+        <!-- Node 1: Colab A100 Trainer -->
+        <rect x="14" y="26" width="236" height="168" rx="14" fill="rgba(167,139,250,0.10)" stroke="rgba(167,139,250,0.48)" stroke-width="1.4"/>
+        <text x="30" y="52" fill="#a78bfa" font-family="ui-monospace, monospace" font-size="11" font-weight="700">WAVE 3 · COLAB A100</text>
+        <text x="30" y="76" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="14" font-weight="700">OMNI-ECHO Trainer</text>
+        <text x="30" y="100" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• GTSinger + VCTK</text>
+        <text x="30" y="118" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• TinySOL + GuitarSet</text>
+        <text x="30" y="136" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• InterHarmonicVoid (E_ih)</text>
+        <text x="30" y="154" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• Frozen WavLM-base</text>
+        <text x="30" y="178" fill="#34d399" font-family="ui-monospace, monospace" font-size="10.5">0 extra Rust bytes</text>
+
+        <!-- Arrow 1 -> 2 -->
+        <line x1="252" y1="110" x2="294" y2="110" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+
+        <!-- Node 2: ursula_colab_forge.py -->
+        <rect x="298" y="26" width="236" height="168" rx="14" fill="rgba(56,189,248,0.10)" stroke="rgba(56,189,248,0.48)" stroke-width="1.4"/>
+        <text x="314" y="52" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11" font-weight="700">PURE STDLIB BRIDGE</text>
+        <text x="314" y="76" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="14" font-weight="700">ursula_colab_forge.py</text>
+        <text x="314" y="100" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• Pulls 19.9 MB VOXVOC02</text>
+        <text x="314" y="118" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• Runs batched oracle gate</text>
+        <text x="314" y="136" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• Enforces CLEAN verdict</text>
+        <text x="314" y="154" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• Unit tested (392 LoC)</text>
+        <text x="314" y="178" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="10.5">VOX ABI: 19.9 MB .bin</text>
+
+        <!-- Arrow 2 -> 3 (Oracle) -->
+        <line x1="536" y1="74" x2="578" y2="74" stroke="#34d399" stroke-width="2" marker-end="url(#arrowEmerald)"/>
+        <!-- Arrow 2 -> 4 (Runtime) -->
+        <line x1="536" y1="146" x2="578" y2="146" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+
+        <!-- Node 3: PMS + Soma Oracle -->
+        <rect x="582" y="16" width="250" height="90" rx="14" fill="rgba(52,211,153,0.10)" stroke="rgba(52,211,153,0.48)" stroke-width="1.4"/>
+        <text x="598" y="40" fill="#34d399" font-family="ui-monospace, monospace" font-size="11" font-weight="700">PMS × SOMA ORACLE</text>
+        <text x="598" y="61" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="13.5" font-weight="700">jepa_opt (ECHOGRAM + JEPA)</text>
+        <text x="598" y="81" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="10.5">E_ih · E_cp · E_gap · E_res +</text>
+        <text x="598" y="96" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="10.5">soma_audio_jepa.npz (95.01)</text>
+
+        <!-- Node 4: Ursula Pure-Rust Engine -->
+        <rect x="582" y="116" width="250" height="90" rx="14" fill="rgba(56,189,248,0.10)" stroke="rgba(56,189,248,0.48)" stroke-width="1.4"/>
+        <text x="598" y="140" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11" font-weight="700">URSULA RUST ENGINE</text>
+        <text x="598" y="161" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="13.5" font-weight="700">ursula-engine (48 kHz)</text>
+        <text x="598" y="181" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="10.5">0 crates · 1.09 MiB binary</text>
+        <text x="598" y="196" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="10.5">0.314× RTF on M5 CPU</text>
+
+        <!-- Arrow 4 -> 5 -->
+        <line x1="834" y1="160" x2="872" y2="160" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+
+        <!-- Node 5: Studio + VST v2 -->
+        <rect x="876" y="26" width="230" height="168" rx="14" fill="rgba(251,191,36,0.08)" stroke="rgba(251,191,36,0.45)" stroke-width="1.4"/>
+        <text x="892" y="52" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="11" font-weight="700">CREATIVE SURFACE</text>
+        <text x="892" y="76" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="14" font-weight="700">Studio &amp; VST v2</text>
+        <text x="892" y="100" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• studio/index.html</text>
+        <text x="892" y="118" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• 18-voice Preset Vault</text>
+        <text x="892" y="136" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• Prompt-to-Sliders UI</text>
+        <text x="892" y="154" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• Liquid-Glass VST3/AU</text>
+        <text x="892" y="178" fill="#fde68a" font-family="ui-monospace, monospace" font-size="10.5">Commit 668c46e · 0169326</text>
+      </svg>
+    </div>
+
+    <!-- Real VST v2 Visual Mockups -->
+    <div class="gallery">
+      <figure class="mockup-card">
+        <a href="../../mockups/vst_v2/01_ursula_vst_main_liquid_glass.jpg">
+          <img src="../../mockups/vst_v2/01_ursula_vst_main_liquid_glass.jpg" alt="Ursula VST v2 Main Liquid Glass UI">
+        </a>
+        <figcaption class="mockup-meta">
+          <strong>01 · Main Liquid-Glass Surface</strong>
+          <code>docs/mockups/vst_v2/01_ursula_vst_main_liquid_glass.jpg</code>
+        </figcaption>
+      </figure>
+      <figure class="mockup-card">
+        <a href="../../mockups/vst_v2/02_ursula_vst_voice_designer_presets.jpg">
+          <img src="../../mockups/vst_v2/02_ursula_vst_voice_designer_presets.jpg" alt="Ursula VST v2 Voice Designer and 18-Voice Preset Vault">
+        </a>
+        <figcaption class="mockup-meta">
+          <strong>02 · Voice Designer &amp; 18-Voice Preset Vault</strong>
+          <code>docs/mockups/vst_v2/02_ursula_vst_voice_designer_presets.jpg</code>
+        </figcaption>
+      </figure>
+      <figure class="mockup-card">
+        <a href="../../mockups/vst_v2/03_ursula_vst_live_mpe_stage.jpg">
+          <img src="../../mockups/vst_v2/03_ursula_vst_live_mpe_stage.jpg" alt="Ursula VST v2 Live MPE Stage">
+        </a>
+        <figcaption class="mockup-meta">
+          <strong>03 · Live MPE Performance Stage</strong>
+          <code>docs/mockups/vst_v2/03_ursula_vst_live_mpe_stage.jpg</code>
+        </figcaption>
+      </figure>
+    </div>
+
+    <!-- Verified Repo Links -->
+    <div class="link-grid">
+      <a class="link-tile" href="../../../studio/index.html">
+        <strong>Ursula Studio Web UI</strong>
+        <span class="path">studio/index.html</span>
+        <span class="desc">18-voice Preset Vault &amp; Prompt-to-Sliders (668c46e)</span>
+      </a>
+      <a class="link-tile" href="../../../scripts/ursula_colab_forge.py">
+        <strong>Colab Forge CLI</strong>
+        <span class="path">scripts/ursula_colab_forge.py</span>
+        <span class="desc">Pure-stdlib A100 orchestration &amp; ECHOGRAM+JEPA gate</span>
+      </a>
+      <a class="link-tile" href="../../../python/train_vocos_v2_omni_echogram.py">
+        <strong>OMNI-ECHO Wave 3 Trainer</strong>
+        <span class="path">python/train_vocos_v2_omni_echogram.py</span>
+        <span class="desc">4-domain + InterHarmonicVoidLoss (E_ih) + WavLM</span>
+      </a>
+      <a class="link-tile" href="./AMOK_STATE.md">
+        <strong>AMOK State &amp; Artifacts</strong>
+        <span class="path">docs/amok/ursula-echogram-omni/AMOK_STATE.md</span>
+        <span class="desc">Live wave status, commits &amp; verification summary</span>
+      </a>
+    </div>
+  </section>
+
+  <!-- 5. ZERO-GAP AUDIT LEDGER -->
+  <section class="glass" id="audit">
+    <div class="sec-head">
+      <h2><span class="num">05</span> Zero-Gap Audit Ledger (<code>GAP_AUDITOR</code> Gate)</h2>
+      <span class="sec-note"><span class="badge b-clean">0 P0 / 0 P1 / 0 P2 OPEN</span> · Full log in <a class="inline-link" href="./GAP_LEDGER.md">GAP_LEDGER.md</a></span>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Sev</th>
+            <th>Symbol / Location</th>
+            <th>Fresh <code>GAP_AUDITOR</code> Finding</th>
+            <th>Exact Closure (<code>b314ef2</code>)</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>P1-1</code></td>
+            <td><span class="badge b-p1">P1</span></td>
+            <td><code>parse_omni_source</code><br><span style="color:var(--text-2);font-size:11.5px;">train_vocos_v2_omni_echogram.py</span></td>
+            <td>4-field <code>--source</code> flag <code>"0"</code>/<code>"1"</code> was misparsed as <code>max_files</code> instead of <code>allow_up</code>, and invalid tokens silently evaluated to <code>False</code>.</td>
+            <td>Parse boolean tokens (<code>true/false/yes/no/up</code> + 4-field <code>0/1</code>) as <code>allow_up</code>; raise <code>ValueError</code> on invalid 4th tokens.</td>
+            <td><span class="badge b-closed">CLOSED</span></td>
+          </tr>
+          <tr>
+            <td><code>P1-2</code></td>
+            <td><span class="badge b-p1">P1</span></td>
+            <td><code>--init-pt</code> / <code>--init-bin</code><br><span style="color:var(--text-2);font-size:11.5px;">train_vocos_v2_omni_echogram.py</span></td>
+            <td>Missing checkpoint path silently fell through <code>if/elif .exists()</code> to random scratch initialization, risking wasted A100 GPU hours.</td>
+            <td>Fail fast with <code>FileNotFoundError</code> inside explicit <code>is not None</code> branches when checkpoint file does not exist.</td>
+            <td><span class="badge b-closed">CLOSED</span></td>
+          </tr>
+          <tr>
+            <td><code>P2-1</code></td>
+            <td><span class="badge b-p2">P2</span></td>
+            <td><code>DEFAULT_OMNI_SOURCES</code><br><span style="color:var(--text-2);font-size:11.5px;">train_vocos_v2_omni_echogram.py</span></td>
+            <td>Hardcoded <code>:1600</code> 4th field silently overrode <code>--max-files-per-source</code> CLI arguments.</td>
+            <td>Removed hardcoded <code>:1600</code> suffixes so <code>--max-files-per-source</code> governs default 4-domain caps cleanly.</td>
+            <td><span class="badge b-closed">CLOSED</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    Ursula AMOK Phase 4 Standalone Review · Self-contained HTML/CSS/SVG (0 external CDNs) · Verified against <code>b314ef2</code> &amp; <code>BASELINE_ECHOGRAM_JEPA.json</code>
+  </footer>
+
+</div>
+</body>
+</html>

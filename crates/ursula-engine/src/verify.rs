@@ -144,6 +144,12 @@ pub struct QualityMetrics {
     pub hnr_6_10k_db: Option<f64>,
     pub hnr_method: &'static str,
     pub spectral_tilt_db_per_oct: f64,
+    /// Native ECHOGRAM Channel-1 (`E_ih`) inter-harmonic void spectral flatness (`0..1`).
+    pub e_ih_flatness: Option<f64>,
+    /// Native ECHOGRAM Channel-1 (`E_ih`) inter-harmonic void spectral tilt (`dB/oct`, `1–12 kHz`).
+    pub e_ih_tilt_db_per_oct: Option<f64>,
+    /// Native ECHOGRAM `E_ih` classification: `"CLEAN"`, `"VACUUM_VOID"`, `"WHITE_HISS_OVERSHOOT"`, or `"UNVOICED"`.
+    pub e_ih_status: &'static str,
     pub bands_db: BandEnergyDb,
 }
 
@@ -677,6 +683,9 @@ pub fn compute_quality_metrics(
             hnr_6_10k_db: None,
             hnr_method: "boersma_window_corrected_autocorr_proxy",
             spectral_tilt_db_per_oct: 0.0,
+            e_ih_flatness: None,
+            e_ih_tilt_db_per_oct: None,
+            e_ih_status: "UNVOICED",
             bands_db: BandEnergyDb {
                 lt_200_hz: -120.0,
                 b_200_1k_hz: -120.0,
@@ -739,6 +748,9 @@ pub fn compute_quality_metrics(
     let mut total_energy = 0.0f64;
     let mut hnr_vals = Vec::new();
     let mut hnr_hf_vals = Vec::new();
+    let mut void_psd_sum = vec![0.0f64; n_bins + 1];
+    let mut void_psd_cnt = vec![0u32; n_bins + 1];
+    let mut psd = vec![0.0f64; n_bins + 1];
 
     let slack = mono.len().saturating_sub(win_len);
     let n_frames = if slack == 0 {
@@ -809,6 +821,7 @@ pub fn compute_quality_metrics(
             band_energy[b] += ep;
 
             let pf = p as f32;
+            psd[k] = p;
             re[k] = pf;
             im[k] = 0.0;
             let mk = bp_mask[k];
@@ -839,6 +852,37 @@ pub fn compute_quality_metrics(
                     let r_clamped = best_r.clamp(1e-6, 1.0 - 1e-6);
                     let hnr = 10.0 * (r_clamped / (1.0 - r_clamped)).log10();
                     hnr_vals.push(hnr);
+
+                    // Native ECHOGRAM Channel-1 (`E_ih`) Welch-averaged inter-harmonic void PSD (1–12 kHz).
+                    // Parabolic sub-sample lag refinement prevents harmonic-notch drift at high harmonics.
+                    let tau_refined = if best_tau > tau_min && best_tau < tau_max {
+                        let rm = (re[best_tau - 1] as f64 / acf0) / acf_win[best_tau - 1];
+                        let r0 = best_r;
+                        let rp = (re[best_tau + 1] as f64 / acf0) / acf_win[best_tau + 1];
+                        let den = rm - 2.0 * r0 + rp;
+                        if den.abs() > 1e-12 {
+                            best_tau as f64 + (0.5 * (rm - rp) / den).clamp(-0.5, 0.5)
+                        } else {
+                            best_tau as f64
+                        }
+                    } else {
+                        best_tau as f64
+                    };
+                    let f0_hz = sr / tau_refined.max(1.0);
+                    if f0_hz >= 55.0 && nyq > 2000.0 {
+                        let notch_hz = (0.28 * f0_hz).max(2.5 * bin_hz).min(0.45 * f0_hz);
+                        let max_void_hz = 12_000.0f64.min(nyq * 0.95);
+                        let k_lo = ((1000.0 / bin_hz).ceil() as usize).max(1);
+                        let k_hi = ((max_void_hz / bin_hz).floor() as usize).min(n_bins);
+                        for (k, &pk) in psd.iter().enumerate().take(k_hi + 1).skip(k_lo) {
+                            let freq = k as f64 * bin_hz;
+                            let nearest_h = (freq / f0_hz).round().max(1.0);
+                            if (freq - nearest_h * f0_hz).abs() > notch_hz {
+                                void_psd_sum[k] += pk;
+                                void_psd_cnt[k] += 1;
+                            }
+                        }
+                    }
 
                     // Band-limited 6-10 kHz harmonicity proxy at the voiced fundamental lag.
                     if nyq > 6000.0 {
@@ -920,6 +964,54 @@ pub fn compute_quality_metrics(
         }
     };
 
+    // Compute Welch-averaged 1–12 kHz inter-harmonic void flatness & dB/oct tilt.
+    let mut v_sum_p = 0.0f64;
+    let mut v_sum_log_p = 0.0f64;
+    let mut v_sx = 0.0f64;
+    let mut v_sy = 0.0f64;
+    let mut v_sxx = 0.0f64;
+    let mut v_sxy = 0.0f64;
+    let mut v_n = 0usize;
+    for k in 0..=n_bins {
+        if void_psd_cnt[k] > 0 {
+            let p_mean = (void_psd_sum[k] / void_psd_cnt[k] as f64).max(1e-24);
+            let freq = k as f64 * bin_hz;
+            v_sum_p += p_mean;
+            v_sum_log_p += p_mean.ln();
+            let x = freq.log2();
+            let y = 10.0 * p_mean.log10();
+            v_sx += x;
+            v_sy += y;
+            v_sxx += x * x;
+            v_sxy += x * y;
+            v_n += 1;
+        }
+    }
+    let e_ih_flatness = if v_n >= 8 && v_sum_p > 1e-24 {
+        let arith = v_sum_p / v_n as f64;
+        let geom = (v_sum_log_p / v_n as f64).exp();
+        Some(round_to((geom / arith).clamp(0.0, 1.0), 4))
+    } else {
+        None
+    };
+    let e_ih_tilt_db_per_oct = if v_n >= 8 {
+        let tn = v_n as f64;
+        let var_x = v_sxx - (v_sx * v_sx) / tn;
+        if var_x > 1e-12 {
+            Some(round_to((v_sxy - (v_sx * v_sy) / tn) / var_x, 2))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let e_ih_status = match (e_ih_flatness, e_ih_tilt_db_per_oct) {
+        (None, _) => "UNVOICED",
+        (Some(flat), _) if flat < 0.015 => "VACUUM_VOID",
+        (Some(flat), Some(tilt)) if flat >= 0.30 && tilt > 1.0 => "WHITE_HISS_OVERSHOOT",
+        _ => "CLEAN",
+    };
+
     QualityMetrics {
         peak_dbfs: round_to(peak_dbfs, 2),
         rms_dbfs: round_to(rms_dbfs, 2),
@@ -931,6 +1023,9 @@ pub fn compute_quality_metrics(
         hnr_6_10k_db: mean_opt(&hnr_hf_vals),
         hnr_method: "boersma_window_corrected_autocorr_proxy",
         spectral_tilt_db_per_oct: round_to(spectral_tilt, 2),
+        e_ih_flatness,
+        e_ih_tilt_db_per_oct,
+        e_ih_status,
         bands_db: BandEnergyDb {
             lt_200_hz: round_to(bands_raw[0], 2),
             b_200_1k_hz: round_to(bands_raw[1], 2),
@@ -1280,6 +1375,12 @@ impl VerifyReport {
             push_json_str(&mut out, q.hnr_method);
             out.push_str(",\"spectral_tilt_db_per_oct\":");
             push_json_f64(&mut out, q.spectral_tilt_db_per_oct);
+            out.push_str(",\"e_ih_flatness\":");
+            push_json_opt_f64(&mut out, q.e_ih_flatness);
+            out.push_str(",\"e_ih_tilt_db_per_oct\":");
+            push_json_opt_f64(&mut out, q.e_ih_tilt_db_per_oct);
+            out.push_str(",\"e_ih_status\":");
+            push_json_str(&mut out, q.e_ih_status);
             out.push_str(",\"bands_db\":{");
             out.push_str("\"lt_200_hz\":");
             push_json_f64(&mut out, q.bands_db.lt_200_hz);
@@ -1635,8 +1736,71 @@ mod tests {
         assert!(js.contains("\"lyric\":\"a\\\"b\""));
         assert!(js.contains("\"quality\":{"));
         assert!(js.contains("\"hnr_method\":\"boersma_window_corrected_autocorr_proxy\""));
+        assert!(js.contains("\"e_ih_flatness\":"));
+        assert!(js.contains("\"e_ih_tilt_db_per_oct\":"));
+        assert!(js.contains("\"e_ih_status\":"));
         assert!(js.contains("\"refine_steps\":8"));
         assert!(js.contains("\"refine_sigma\":0.08"));
         assert!(!js.contains("NaN") && !js.contains("Infinity"));
+    }
+
+    #[test]
+    fn test_echogram_e_ih_vacuum_void_white_hiss_and_clean_air() {
+        let n = SR as usize / 2; // 0.5 s at 48 kHz
+        let f0 = 261.6256f64; // C4
+        let mut harm = vec![0.0f32; n];
+        for (i, y) in harm.iter_mut().enumerate() {
+            let t = i as f64 / SR as f64;
+            let mut s = 0.0;
+            for h in 1..=14 {
+                s += (TAU * f0 * h as f64 * t).sin() / (h as f64);
+            }
+            *y = (0.35 * s) as f32;
+        }
+
+        // 1. Pure harmonic comb -> VACUUM_VOID (near-zero inter-harmonic flatness).
+        let q_vac = compute_quality_metrics(&harm, SR, 60.0, 1200.0, None);
+        assert_eq!(
+            q_vac.e_ih_status, "VACUUM_VOID",
+            "expected VACUUM_VOID, got {:?}",
+            q_vac
+        );
+        assert!(q_vac.e_ih_flatness.unwrap() < 0.015);
+
+        // 2. Harmonics + bright static white hiss -> WHITE_HISS_OVERSHOOT.
+        let mut rng = TestRng(0x5EED_CAFE);
+        let mut prev = 0.0f32;
+        let mut hiss = harm.clone();
+        for y in &mut hiss {
+            let w = rng.randn() as f32;
+            let bright = w - 0.72 * prev; // bright static fizz (> +1 dB/oct, high flatness)
+            prev = w;
+            *y += 0.06 * bright;
+        }
+        let q_hiss = compute_quality_metrics(&hiss, SR, 60.0, 1200.0, None);
+        assert_eq!(
+            q_hiss.e_ih_status, "WHITE_HISS_OVERSHOOT",
+            "expected WHITE_HISS_OVERSHOOT, got {:?}",
+            q_hiss
+        );
+        assert!(q_hiss.e_ih_flatness.unwrap() >= 0.30);
+        assert!(q_hiss.e_ih_tilt_db_per_oct.unwrap() > 1.0);
+
+        // 3. Harmonics + silky -6 dB/oct low-passed breath air -> CLEAN.
+        let mut rng2 = TestRng(0xB4EA_7401);
+        let mut lp = 0.0f32;
+        let mut clean = harm.clone();
+        for y in &mut clean {
+            let w = rng2.randn() as f32;
+            lp = 0.88 * lp + 0.12 * w; // gentle natural breath rolloff
+            *y += 0.03 * lp;
+        }
+        let q_clean = compute_quality_metrics(&clean, SR, 60.0, 1200.0, None);
+        assert_eq!(
+            q_clean.e_ih_status, "CLEAN",
+            "expected CLEAN, got {:?}",
+            q_clean
+        );
+        assert!(q_clean.e_ih_tilt_db_per_oct.unwrap() < -2.0);
     }
 }
