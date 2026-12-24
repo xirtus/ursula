@@ -2355,6 +2355,86 @@
     .field-row { grid-template-columns: 1fr; }
     .vault-grid { grid-template-columns: repeat(2, 1fr); }
   }
+
+  /* ==================== VOICE PRESET VAULT & PROMPT-TO-SLIDERS BAR ==================== */
+  .preset-prompt-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 13px;
+    border-radius: var(--radius-md);
+    background: linear-gradient(180deg, rgba(16, 24, 39, 0.92), rgba(9, 14, 24, 0.96));
+    border: 1px solid rgba(34, 211, 238, 0.22);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 22px rgba(0, 0, 0, 0.35);
+  }
+  .preset-prompt-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .preset-prompt-label {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--cyan-bright);
+    white-space: nowrap;
+  }
+  .prompt-input-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 320px;
+    min-width: 240px;
+  }
+  .prompt-input-wrap .input {
+    flex: 1;
+    padding: 6px 10px;
+    font-size: 12px;
+    background: rgba(5, 9, 17, 0.85);
+    border-color: rgba(168, 85, 247, 0.30);
+  }
+  .prompt-input-wrap .input:focus {
+    border-color: var(--violet-bright);
+    box-shadow: 0 0 0 2px rgba(168, 85, 247, 0.22);
+  }
+  .lock-voice-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--text-dim);
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+  }
+  .prompt-readout {
+    width: 100%;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-dim);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .prompt-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(34, 211, 238, 0.12);
+    border: 1px solid rgba(34, 211, 238, 0.28);
+    color: var(--cyan-bright);
+    font-size: 10px;
+  }
+  .prompt-chip.violet {
+    background: rgba(168, 85, 247, 0.14);
+    border-color: rgba(168, 85, 247, 0.34);
+    color: var(--violet-bright);
+  }
 </style>
 </head>
 <body>
@@ -2626,6 +2706,27 @@
           </div>
         </div>
 
+        <!-- Voice Preset Vault (18 Curated Voices) & Deterministic Prompt-to-Sliders Bar -->
+        <div class="preset-prompt-bar">
+          <div class="preset-prompt-group">
+            <span class="preset-prompt-label">◈ Voice Preset</span>
+            <select class="select" id="voicePresetSelect" style="width:auto; min-width:235px; padding:5px 10px; font-size:12px;" onchange="applySelectedVoicePreset()">
+              <option value="">Select Voice Preset (18 Vault)…</option>
+            </select>
+          </div>
+          <div class="prompt-input-wrap">
+            <span class="preset-prompt-label" style="color:var(--violet-bright);">✦ Prompt → Sliders</span>
+            <input type="text" class="input" id="promptInput" placeholder='e.g. "warm breathy female indie vocal with soft air"' onkeydown="if(event.key==='Enter'){event.preventDefault();applyPromptToSliders();}" />
+            <label class="lock-voice-toggle" title="Keep your currently selected singer when compiling a text prompt">
+              <input type="checkbox" id="chkLockVoice" />
+              <span>Lock Voice</span>
+            </label>
+            <button class="mini-btn" id="btnApplyPrompt" onclick="applyPromptToSliders()" style="border-color:rgba(168,85,247,0.5); color:#e9d5ff;">Apply</button>
+            <button class="mini-btn" onclick="clearVoicePresetAndPrompt()" title="Clear active preset & prompt DSP post-chain">Reset</button>
+          </div>
+          <div class="prompt-readout" id="promptReadout" style="display:none;"></div>
+        </div>
+
         <!-- Bottom Machined SVG Rotary Knobs Console Strip (01_ursula_phrase_studio.jpg) -->
         <div class="knob-console-bar">
           <!-- Synced backing inputs (exact original IDs preserved for 100% API compatibility) -->
@@ -2634,7 +2735,7 @@
           <input type="hidden" id="ctrlTension" value="0.10" />
           <input type="hidden" id="ctrlClean" value="1.00" />
           <input type="hidden" id="ctrlRefineSteps" value="0" />
-          <input type="hidden" id="ctrlRefineSigma" value="0.10" />
+          <input type="hidden" id="ctrlRefineSigma" value="0.08" />
 
           <div class="knobs-row">
             <!-- Knob 1: Breathiness CC2 -->
@@ -2679,10 +2780,10 @@
 
             <!-- Knob 5: Refiner Sigma -->
             <div class="knob-unit" title="Drag vertically, scroll wheel, or double-click to reset">
-              <div class="rotary-knob" data-knob="ctrlRefineSigma" data-min="0" data-max="0.35" data-step="0.01" data-default="0.10" data-color="#c084fc"></div>
+              <div class="rotary-knob" data-knob="ctrlRefineSigma" data-min="0" data-max="0.35" data-step="0.01" data-default="0.08" data-color="#c084fc"></div>
               <div class="knob-meta">
                 <span class="knob-label">Refiner Sigma</span>
-                <span class="knob-readout" id="valRefineSigma">0.10</span>
+                <span class="knob-readout" id="valRefineSigma">0.08</span>
               </div>
             </div>
 
@@ -3117,6 +3218,9 @@ const state = {
   voices: [],
   groups: [],
   presets: [],
+  voicePresets: [],
+  activePresetId: null,
+  activePrompt: '',
   nSingers: 22,
   activeFlowModel: 'ursula_flow2_22.bin',
   selectedVoiceId: 0,
@@ -4169,9 +4273,11 @@ async function loadPresets() {
     const res = await fetch('/api/presets');
     const data = await res.json();
     if (!data.ok) return;
-    state.presets = data.presets || [];
+
+    // 1. Phrase presets (Song-Swap + demo melodies)
+    state.presets = data.phrase_presets || [];
     const sel = document.getElementById('presetSelect');
-    sel.innerHTML = '<option value="">Load Curated Preset…</option>';
+    sel.innerHTML = '<option value="">Load Phrase Preset…</option>';
 
     const byCat = {};
     for (const p of state.presets) {
@@ -4206,9 +4312,180 @@ async function loadPresets() {
         swapBar.appendChild(btn);
       }
     }
+
+    // 2. Curated 18-voice Preset Vault (ursula_presets_v1.json)
+    state.voicePresets = data.presets || [];
+    const vSel = document.getElementById('voicePresetSelect');
+    if (vSel) {
+      vSel.innerHTML = `<option value="">Select Voice Preset (${state.voicePresets.length} Vault)…</option>`;
+      const vByCat = {};
+      for (const vp of state.voicePresets) {
+        (vByCat[vp.category || 'Curated'] ||= []).push(vp);
+      }
+      for (const [cat, list] of Object.entries(vByCat)) {
+        const grp = document.createElement('optgroup');
+        grp.label = cat;
+        for (const vp of list) {
+          const opt = document.createElement('option');
+          opt.value = vp.id;
+          const badge = vp.preview ? ' [preview]' : '';
+          opt.textContent = `${vp.name}${badge}`;
+          if (vp.available === false) opt.disabled = true;
+          grp.appendChild(opt);
+        }
+        vSel.appendChild(grp);
+      }
+    }
   } catch (err) {
     console.warn('Preset load error:', err);
   }
+}
+
+function applySlidersToUI(sliders, opts = {}) {
+  if (!sliders) return;
+  if (typeof sliders.breath === 'number') {
+    document.getElementById('ctrlBreath').value = sliders.breath.toFixed(2);
+  }
+  if (typeof sliders.tension === 'number') {
+    document.getElementById('ctrlTension').value = sliders.tension.toFixed(2);
+  }
+  if (typeof sliders.clean_studio === 'number') {
+    document.getElementById('ctrlClean').value = sliders.clean_studio.toFixed(2);
+  }
+  if (typeof sliders.refine_steps === 'number') {
+    setRefineSteps(sliders.refine_steps);
+  }
+  if (typeof sliders.refine_sigma === 'number') {
+    document.getElementById('ctrlRefineSigma').value = sliders.refine_sigma.toFixed(2);
+  }
+  if (typeof sliders.double_track === 'boolean') {
+    const dt = document.getElementById('ctrlDoubleTrack');
+    if (dt) {
+      dt.checked = sliders.double_track;
+      syncDoubleTrackPill();
+    }
+  }
+  if (opts.vocoder) {
+    const mode = String(opts.vocoder).toLowerCase().includes('retro') ? 'retro' : 'studio';
+    setVocoderMode(mode);
+  }
+  syncControlLabels();
+  syncAllKnobs();
+}
+
+function renderPromptReadout(chips) {
+  const el = document.getElementById('promptReadout');
+  if (!el) return;
+  if (!chips || !chips.length) {
+    el.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+  el.style.display = 'flex';
+  el.innerHTML = chips.map(c =>
+    `<span class="prompt-chip ${c.variant || ''}">${c.text}</span>`
+  ).join('');
+}
+
+function applySelectedVoicePreset() {
+  const sel = document.getElementById('voicePresetSelect');
+  const id = sel ? sel.value : '';
+  if (!id) {
+    state.activePresetId = null;
+    renderPromptReadout([]);
+    return;
+  }
+  const vp = state.voicePresets.find(x => x.id === id);
+  if (!vp) return;
+
+  state.activePresetId = vp.id;
+  const targetVoice = state.voices.find(v => v.id === vp.voice_id && v.available);
+  if (targetVoice) {
+    state.selectedVoiceId = targetVoice.id;
+    renderVoiceList();
+    updateActiveVoiceUI();
+  }
+  applySlidersToUI(vp.sliders || {}, { vocoder: vp.vocoder });
+
+  const s = vp.sliders || {};
+  const chips = [
+    { text: `Preset: ${vp.name}` },
+    { text: `Voice #${vp.voice_id} (${vp.flow_model || vp.model_file || 'flow2'})`, variant: 'violet' },
+  ];
+  if (typeof s.chest === 'number' && s.chest > 0) chips.push({ text: `Chest ${(s.chest * 100).toFixed(0)}%` });
+  if (typeof s.air === 'number' && s.air > 0) chips.push({ text: `Air ${(s.air * 100).toFixed(0)}%` });
+  if (typeof s.brightness === 'number' && s.brightness !== 0) chips.push({ text: `Bright ${s.brightness > 0 ? '+' : ''}${(s.brightness * 100).toFixed(0)}%` });
+  if (typeof s.fry === 'number' && s.fry > 0) chips.push({ text: `Fry ${(s.fry * 100).toFixed(0)}%` });
+  if (typeof s.stereo_width === 'number' && s.stereo_width > 0) chips.push({ text: `Width ${(s.stereo_width * 100).toFixed(0)}%` });
+  renderPromptReadout(chips);
+  showToast(`Voice Preset loaded: ${vp.name}`);
+}
+
+async function applyPromptToSliders() {
+  const input = document.getElementById('promptInput');
+  const promptText = input ? input.value.trim() : '';
+  if (!promptText) {
+    showToast('Type a vocal style prompt first (e.g. "warm breathy indie vocal")');
+    return;
+  }
+  const lockVoice = Boolean(document.getElementById('chkLockVoice')?.checked);
+  const btn = document.getElementById('btnApplyPrompt');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/prompt-to-sliders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: promptText,
+        preset_id: state.activePresetId,
+        lock_voice: lockVoice,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+
+    state.activePrompt = promptText;
+    if (!lockVoice && typeof data.voice_id === 'number') {
+      const targetVoice = state.voices.find(v => v.id === data.voice_id && v.available);
+      if (targetVoice) {
+        state.selectedVoiceId = targetVoice.id;
+        renderVoiceList();
+        updateActiveVoiceUI();
+      }
+    }
+    if (data.base_preset_id) {
+      state.activePresetId = data.base_preset_id;
+      const vSel = document.getElementById('voicePresetSelect');
+      if (vSel) vSel.value = data.base_preset_id;
+    }
+    applySlidersToUI(data.sliders || {}, { vocoder: data.vocoder });
+
+    const matched = (data.matched_rules || []).slice(0, 6);
+    const chips = [
+      { text: `Voice: ${data.voice_name || ('#' + data.voice_id)}`, variant: 'violet' },
+      ...matched.map(r => ({ text: r })),
+    ];
+    if (data.sliders) {
+      chips.push({ text: `Breath ${(data.sliders.breath * 100).toFixed(0)}% · Tens ${data.sliders.tension >= 0 ? '+' : ''}${data.sliders.tension.toFixed(2)}` });
+    }
+    renderPromptReadout(chips);
+    showToast(`Prompt compiled → ${data.voice_name || 'updated sliders'}`);
+  } catch (err) {
+    showToast(`Prompt error: ${err.message}`);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function clearVoicePresetAndPrompt() {
+  state.activePresetId = null;
+  state.activePrompt = '';
+  const vSel = document.getElementById('voicePresetSelect');
+  if (vSel) vSel.value = '';
+  const pIn = document.getElementById('promptInput');
+  if (pIn) pIn.value = '';
+  renderPromptReadout([]);
+  showToast('Cleared active voice preset & prompt');
 }
 
 function getSelectedVoice() {
@@ -5028,6 +5305,8 @@ async function synthesizePhrase() {
     seed: parseInt(document.getElementById('ctrlSeed').value, 10) || 42,
     double_track: document.getElementById('ctrlDoubleTrack').checked,
     vocoder: state.vocoderMode,
+    ...(state.activePresetId ? { preset_id: state.activePresetId } : {}),
+    ...(state.activePrompt ? { prompt: state.activePrompt } : {}),
   };
 
   try {
