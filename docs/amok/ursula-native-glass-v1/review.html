@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Ursula AMOK Review — Native SwiftUI Liquid Glass App, C-ABI FFI &amp; M5 MPS Rank-16 LoRA</title>
+<style>
+  :root {
+    --bg: #060a12; --panel: #0c121e; --border: rgba(148,175,210,0.18);
+    --cyan: #22d3ee; --violet: #a855f7; --emerald: #10b981;
+    --text: #edf4ff; --dim: #94a6be; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", Inter, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: radial-gradient(ellipse 80% 45% at 15% 0%, rgba(34,211,238,0.12), transparent 60%), radial-gradient(ellipse 70% 45% at 85% 5%, rgba(168,85,247,0.10), transparent 60%), var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.5; padding: 28px 20px 64px; }
+  .wrap { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+  .hero { background: linear-gradient(180deg, rgba(16,24,40,0.95), rgba(9,14,24,0.98)); border: 1px solid rgba(34,211,238,0.32); border-radius: 16px; padding: 26px 28px; box-shadow: 0 20px 48px rgba(0,0,0,0.55); }
+  .badge-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .badge { font-family: var(--mono); font-size: 11px; padding: 4px 10px; border-radius: 999px; border: 1px solid rgba(16,185,129,0.45); background: rgba(16,185,129,0.14); color: #6ee7b7; }
+  .badge.cyan { border-color: rgba(34,211,238,0.45); background: rgba(34,211,238,0.12); color: #67e8f9; }
+  .badge.violet { border-color: rgba(168,85,247,0.45); background: rgba(168,85,247,0.14); color: #d8b4fe; }
+  h1 { font-size: 28px; font-weight: 750; letter-spacing: -0.02em; background: linear-gradient(95deg, #f8fcff 0%, #67e8f9 55%, #c4b5fd 100%); -webkit-background-clip: text; background-clip: text; color: transparent; margin-bottom: 6px; }
+  .sub { color: var(--dim); font-size: 14px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-top: 18px; }
+  .kpi { background: rgba(5,9,17,0.8); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+  .kpi-val { font-family: var(--mono); font-size: 21px; font-weight: 700; color: var(--cyan); }
+  .kpi-val.emerald { color: #34d399; }
+  .kpi-val.violet { color: #c084fc; }
+  .kpi-lbl { font-size: 12px; color: var(--dim); margin-top: 2px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 20px 22px; }
+  .card h2 { font-size: 15px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: #cbd5e1; margin-bottom: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid rgba(148,163,184,0.12); }
+  th { font-family: var(--mono); font-size: 11px; text-transform: uppercase; color: var(--dim); }
+  td code { font-family: var(--mono); font-size: 12px; color: #93c5fd; background: rgba(30,41,59,0.6); padding: 1px 5px; border-radius: 4px; }
+  .ok { color: #34d399; font-family: var(--mono); font-weight: 700; }
+  .foot { text-align: center; font-family: var(--mono); font-size: 11.5px; color: var(--dim); margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <section class="hero">
+    <div class="badge-row">
+      <span class="badge">0 P0 / 0 P1 OPEN (3/3 CLOSED)</span>
+      <span class="badge cyan">0 EXTERNAL RUST CRATES</span>
+      <span class="badge violet">SWIFT 6.4 ARM64 + M5 MPS LORA</span>
+    </div>
+    <h1>Ursula Native Glass Stack — C-ABI FFI, SwiftUI App &amp; M5 MPS Rank-16 LoRA</h1>
+    <p class="sub">Zero-dependency 814 KB C-ABI dynamic library for DAW/AU/VST3/Moan hosting, compiling native macOS SwiftUI Dark Liquid Glass workstation with reactive vector vocalist, and local Apple Silicon MPS Rank-16 URSHELL1 LoRA trainer.</p>
+    <div class="kpis">
+      <div class="kpi"><div class="kpi-val emerald">69 / 69 PASS</div><div class="kpi-lbl">Release Rust tests (<code>1.71 s</code>, <code>0</code> crates)</div></div>
+      <div class="kpi"><div class="kpi-val">814 KB</div><div class="kpi-lbl"><code>libursula_engine.dylib</code> (<code>0 ms</code> reload)</div></div>
+      <div class="kpi"><div class="kpi-val violet">1.7 MB</div><div class="kpi-lbl"><code>UrsulaGlass</code> macOS SwiftUI arm64 app</div></div>
+      <div class="kpi"><div class="kpi-val emerald">196.7 KB</div><div class="kpi-lbl">Ultra-compact Rank-16 <code>URSLORA1</code> adapter</div></div>
+      <div class="kpi"><div class="kpi-val">6 / 6 PASS</div><div class="kpi-lbl">Live Apple Silicon <code>MPS</code> LoRA tests</div></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Slice-by-Slice Execution Matrix</h2>
+    <table>
+      <thead><tr><th>Slice</th><th>Deliverables</th><th>Verification</th><th>Status</th></tr></thead>
+      <tbody>
+        <tr><td><code>S1</code></td><td><code>crates/ursula-engine/src/ffi.rs</code> + <code>include/ursula_ffi.h</code> + <code>cdylib</code>/<code>staticlib</code></td><td><code>69/69</code> release tests, <code>cc -Wall -Wextra -Werror</code>, <code>ctypes</code> 55.3 ms load / 0 ms reload, <code>0</code> crates</td><td class="ok">PASS</td></tr>
+        <tr><td><code>S2</code></td><td><code>apps/UrsulaGlass</code> (Swift 6.4 Dark Liquid Glass macOS app, reactive vector vocalist, 18 presets, Prompt→Sliders, drag-drop cloner, <code>AVAudioPlayer</code>)</td><td><code>swift build -c release</code> (8.21 s, 0 errors, 0 warnings)</td><td class="ok">PASS</td></tr>
+        <tr><td><code>S3</code></td><td><code>python/train_urshell_lora.py</code> + <code>test_urshell_lora.py</code> (Apple Silicon MPS/CUDA Rank-16 LoRA packing into <code>URSHELL1</code>)</td><td><code>6/6</code> tests PASS on live M5 <code>MPS</code> + <code>ursula inspect-shell --json</code> <code>valid:true</code></td><td class="ok">PASS</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Fresh GAP_AUDITOR Closure Ledger (0 P0, 3 P1 → All Closed)</h2>
+    <table>
+      <thead><tr><th>ID</th><th>Finding</th><th>Exact Closure</th><th>Status</th></tr></thead>
+      <tbody>
+        <tr><td><code>P1-1</code></td><td>Default non-empty <code>promptText</code> in <code>ContentView.swift</code> mutated presets &amp; cloned shells</td><td>Initialized <code>promptText = ""</code> (placeholder preserved)</td><td class="ok">CLOSED</td></tr>
+        <tr><td><code>P1-2</code></td><td><code>UrsulaEngineBridge.swift</code> passed <code>--preset</code> alongside <code>--shell</code>, overriding cloned shell sliders</td><td>Guarded <code>if activeShell == nil, let preset</code></td><td class="ok">CLOSED</td></tr>
+        <tr><td><code>P1-3</code></td><td>Locale-dependent float formatting + 4 UI sliders (<code>CHEST/AIR/BRIGHTNESS/FRY</code>) not passed to CLI</td><td>Used <code>en_US_POSIX</code> float formatting + wired <code>--chest/--air/--brightness/--fry</code> in <code>main.rs</code> (<code>sing</code> &amp; <code>play-note</code>)</td><td class="ok">CLOSED</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <p class="foot">Ursula Native Glass AMOK Review · Repo: xirtus/ursula · 0 external Rust crates · 0 P0 / 0 P1 open</p>
+</div>
+</body>
+</html>

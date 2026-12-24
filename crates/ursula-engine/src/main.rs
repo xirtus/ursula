@@ -2845,6 +2845,10 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
     let mut presets_file_opt: Option<&str> = None;
     let mut prompt_opt: Option<&str> = None;
     let mut shell_opt: Option<&str> = None;
+    let mut chest_arg: Option<f32> = None;
+    let mut air_arg: Option<f32> = None;
+    let mut brightness_arg: Option<f32> = None;
+    let mut fry_arg: Option<f32> = None;
     let mut wav_format = WavFormat::Pcm16;
     let mut phonemes_score: Option<&str> = None;
 
@@ -2943,6 +2947,42 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
                     .ok_or("--shell requires a .shell file path")?;
                 shell_opt = Some(v.as_str());
             }
+            "--chest" => {
+                i += 1;
+                let v = args.get(i).ok_or("--chest requires a float value")?;
+                chest_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --chest '{}'", v))?
+                        .clamp(-1.0, 1.0),
+                );
+            }
+            "--air" => {
+                i += 1;
+                let v = args.get(i).ok_or("--air requires a float value")?;
+                air_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --air '{}'", v))?
+                        .clamp(0.0, 1.0),
+                );
+            }
+            "--brightness" => {
+                i += 1;
+                let v = args.get(i).ok_or("--brightness requires a float value")?;
+                brightness_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --brightness '{}'", v))?
+                        .clamp(-1.0, 1.0),
+                );
+            }
+            "--fry" => {
+                i += 1;
+                let v = args.get(i).ok_or("--fry requires a float value")?;
+                fry_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --fry '{}'", v))?
+                        .clamp(0.0, 1.0),
+                );
+            }
             "--wav-format" | "--format" => {
                 i += 1;
                 let v = args
@@ -3001,7 +3041,7 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
 
     let t0 = Instant::now();
     let singer_id = resolve_singer_id(singer_arg)?;
-    let (mut opts, slider_dsp) = resolve_cli_synth_controls(
+    let (mut opts, mut slider_dsp) = resolve_cli_synth_controls(
         singer_id,
         seed,
         0.2,
@@ -3015,6 +3055,22 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
         prompt_opt,
         shell_opt,
     )?;
+    if chest_arg.is_some() || air_arg.is_some() || brightness_arg.is_some() || fry_arg.is_some() {
+        let mut s = slider_dsp.unwrap_or_default();
+        if let Some(v) = chest_arg {
+            s.chest_weight = v;
+        }
+        if let Some(v) = air_arg {
+            s.air = v;
+        }
+        if let Some(v) = brightness_arg {
+            s.brightness = v;
+        }
+        if let Some(v) = fry_arg {
+            s.fry = v;
+        }
+        slider_dsp = Some(s.clamped());
+    }
     opts.use_duration_net = use_duration_net;
 
     let acoustic = AcousticModel::from_file(flow_path)?;
@@ -3048,6 +3104,10 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
     let mut presets_file_opt: Option<&str> = None;
     let mut prompt_opt: Option<&str> = None;
     let mut shell_opt: Option<&str> = None;
+    let mut chest_arg: Option<f32> = None;
+    let mut air_arg: Option<f32> = None;
+    let mut brightness_arg: Option<f32> = None;
+    let mut fry_arg: Option<f32> = None;
     let mut wav_format = WavFormat::Pcm16;
 
     let mut i = 0usize;
@@ -3137,6 +3197,42 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
                     .ok_or("--shell requires a .shell file path")?;
                 shell_opt = Some(v.as_str());
             }
+            "--chest" => {
+                i += 1;
+                let v = args.get(i).ok_or("--chest requires a float value")?;
+                chest_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --chest '{}'", v))?
+                        .clamp(-1.0, 1.0),
+                );
+            }
+            "--air" => {
+                i += 1;
+                let v = args.get(i).ok_or("--air requires a float value")?;
+                air_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --air '{}'", v))?
+                        .clamp(0.0, 1.0),
+                );
+            }
+            "--brightness" => {
+                i += 1;
+                let v = args.get(i).ok_or("--brightness requires a float value")?;
+                brightness_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --brightness '{}'", v))?
+                        .clamp(-1.0, 1.0),
+                );
+            }
+            "--fry" => {
+                i += 1;
+                let v = args.get(i).ok_or("--fry requires a float value")?;
+                fry_arg = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("invalid --fry '{}'", v))?
+                        .clamp(0.0, 1.0),
+                );
+            }
             "--wav-format" | "--format" => {
                 i += 1;
                 let v = args
@@ -3175,7 +3271,7 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
 
     let t0 = Instant::now();
     let singer_id = resolve_singer_id(singer_arg)?;
-    let (opts, slider_dsp) = resolve_cli_synth_controls(
+    let (opts, mut slider_dsp) = resolve_cli_synth_controls(
         singer_id,
         seed,
         0.15,
@@ -3189,6 +3285,22 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
         prompt_opt,
         shell_opt,
     )?;
+    if chest_arg.is_some() || air_arg.is_some() || brightness_arg.is_some() || fry_arg.is_some() {
+        let mut s = slider_dsp.unwrap_or_default();
+        if let Some(v) = chest_arg {
+            s.chest_weight = v;
+        }
+        if let Some(v) = air_arg {
+            s.air = v;
+        }
+        if let Some(v) = brightness_arg {
+            s.brightness = v;
+        }
+        if let Some(v) = fry_arg {
+            s.fry = v;
+        }
+        slider_dsp = Some(s.clamped());
+    }
 
     let acoustic = AcousticModel::from_file(flow_path)?;
     let vocoder = Vocoder::from_file(voc_path)?;

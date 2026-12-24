@@ -3,6 +3,7 @@
 
 pub mod expression;
 pub mod f16;
+pub mod ffi;
 pub mod flow;
 pub mod flow2;
 pub mod g2p;

@@ -1,4 +1,5 @@
 target/
+apps/UrsulaGlass/.build/
 *.pt
 *.npz
 __pycache__/
