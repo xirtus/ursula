@@ -11,7 +11,7 @@ extern "C" {
 /** Opaque handle holding preloaded VOXFLOW2 + VOXVOC01/VOXVOC02 weights and caches in RAM. */
 typedef struct UrsulaEngineHandle UrsulaEngineHandle;
 
-/** Owned interleaved f32 PCM audio buffer returned by ursula_engine_sing_pcm(). */
+/** Owned interleaved f32 PCM audio buffer returned by ursula_engine_sing_pcm() / ursula_engine_play_note_pcm(). */
 typedef struct {
     float* samples;       /* interleaved f32 PCM in [-1.0, 1.0] */
     size_t sample_count;  /* total f32 elements (frames * channels) */
@@ -154,10 +154,72 @@ int32_t ursula_engine_sing_pcm(
 );
 
 /**
- * Releases an UrsulaPcmBuffer populated by ursula_engine_sing_pcm() and zeroes all fields.
+ * Low-latency single-note live MIDI / piano-key audition in RAM using the preloaded
+ * handle (reusing cached URSLORA1 vocoders and the cached preset vault).
+ *
+ * Builds a sustained single-note score (midi clamped to [36, 96], dur_s clamped to
+ * [0.08, 6.0], vowel_ph defaulting to "aa" when NULL or ""), writes interleaved f32
+ * PCM in [-1.0, 1.0] into out_pcm (zeroed on error), and must be released with
+ * ursula_engine_free_pcm().
+ *
+ * Optional C-string parameters (vowel_ph, shell_path, preset_id, prompt) may be NULL or "".
+ *
+ * Returns URSULA_OK (0) on success, or a negative error code with details in err_buf.
+ */
+int32_t ursula_engine_play_note_pcm(
+    const UrsulaEngineHandle* handle,
+    uint32_t singer_id,
+    const char* vowel_ph,
+    float midi,
+    float dur_s,
+    float breath,
+    float tension,
+    float clean_studio,
+    float chest,
+    float air,
+    float brightness,
+    float fry,
+    uint64_t seed,
+    int32_t double_track,
+    int32_t refine_steps,
+    const char* shell_path,
+    const char* preset_id,
+    const char* prompt,
+    UrsulaPcmBuffer* out_pcm,
+    char* err_buf,
+    size_t err_cap
+);
+
+/**
+ * Releases an UrsulaPcmBuffer populated by ursula_engine_sing_pcm() or
+ * ursula_engine_play_note_pcm() and zeroes all fields.
  * Passing NULL or calling twice is a safe no-op.
  */
 void ursula_engine_free_pcm(UrsulaPcmBuffer* pcm);
+
+/**
+ * Applies zero-disk in-place physical acoustics sculpting (Dang-Honda piriform fossa
+ * antiformant, Levine-Schwinger lip radiation, breath floor, and soft limiter) directly
+ * to an interleaved f32 PCM buffer.
+ *
+ * - channels == 1 (mono): sculpts samples[0..sample_count] directly in-place.
+ * - channels == 2 (stereo): de-interleaves L/R (ignoring any trailing odd sample),
+ *   sculpts L and R independently preserving stereo phase, and re-interleaves in-place.
+ * - preset_name: "vocal_silk", "operatic_ring", "breathy_intimate", or "neutral"
+ *   (NULL, "", or "neutral" is a bit-exact safe no-op returning URSULA_OK).
+ *
+ * Returns URSULA_OK (0) on success, URSULA_ERR_INVALID_ARG (-3) on unknown preset or
+ * invalid sample_rate/channels, or another negative error code with details in err_buf.
+ */
+int32_t ursula_physics_sculpt_pcm(
+    float* samples,
+    size_t sample_count,
+    uint32_t sample_rate,
+    uint32_t channels,
+    const char* preset_name,
+    char* err_buf,
+    size_t err_cap
+);
 
 /**
  * Extracts a verified URSHELL1 voice/instrument shell from wav_path, optionally saves

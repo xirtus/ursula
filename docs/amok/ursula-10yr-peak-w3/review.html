@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Ursula 10-Year Peak · Wave 3 AMOK Review</title>
+<style>
+  :root {
+    --bg: #07090f;
+    --panel: rgba(15, 20, 34, 0.78);
+    --border: rgba(148, 210, 255, 0.16);
+    --text: #e8eef7;
+    --muted: #93a4bd;
+    --cyan: #38e1ff;
+    --violet: #9d6bff;
+    --mint: #3ef0b4;
+    --amber: #ffbe55;
+    --rose: #ff6b8b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background:
+      radial-gradient(900px 520px at 12% -5%, rgba(56, 225, 255, 0.16), transparent 60%),
+      radial-gradient(840px 520px at 88% 8%, rgba(157, 107, 255, 0.16), transparent 62%),
+      var(--bg);
+    color: var(--text);
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    padding: 36px 24px 64px;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  header {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    padding: 28px 32px;
+    backdrop-filter: blur(18px);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+  }
+  .eyebrow {
+    font: 700 11px/1 "SF Mono", ui-monospace, monospace;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--cyan);
+    margin-bottom: 10px;
+  }
+  h1 { margin: 0 0 8px; font-size: 30px; letter-spacing: -0.02em; }
+  .subtitle { margin: 0; color: var(--muted); max-width: 780px; }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 14px;
+    margin-top: 22px;
+  }
+  .kpi {
+    background: rgba(8, 12, 22, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+    padding: 14px 16px;
+  }
+  .kpi .val {
+    font: 700 24px/1.15 "SF Mono", ui-monospace, monospace;
+    color: var(--mint);
+  }
+  .kpi .lbl { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+    gap: 18px;
+    margin-top: 22px;
+  }
+  section.card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 22px 24px;
+    backdrop-filter: blur(14px);
+  }
+  h2 {
+    margin: 0 0 12px;
+    font-size: 17px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .badge {
+    font: 700 10px/1 "SF Mono", ui-monospace, monospace;
+    padding: 4px 8px;
+    border-radius: 999px;
+    background: rgba(62, 240, 180, 0.14);
+    color: var(--mint);
+    border: 1px solid rgba(62, 240, 180, 0.32);
+  }
+  .badge.p0 { background: rgba(255, 107, 139, 0.14); color: var(--rose); border-color: rgba(255, 107, 139, 0.35); }
+  .badge.p1 { background: rgba(255, 190, 85, 0.14); color: var(--amber); border-color: rgba(255, 190, 85, 0.35); }
+  code {
+    font: 12.5px/1.4 "SF Mono", ui-monospace, monospace;
+    background: rgba(255, 255, 255, 0.06);
+    padding: 2px 6px;
+    border-radius: 6px;
+    color: #b7eaff;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { padding: 9px 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); text-align: left; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .num { font-family: "SF Mono", ui-monospace, monospace; text-align: right; }
+  .full { margin-top: 22px; }
+  svg { width: 100%; height: auto; display: block; }
+  footer { margin-top: 28px; color: var(--muted); font-size: 12.5px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="eyebrow">MaxValue · AMOK Wave 3 · Zero-Gap Sign-Off</div>
+    <h1>Ursula 10-Year Peak — Wave 3: 100% Zero-Disk Live Stage &amp; Physical Excitation</h1>
+    <p class="subtitle">
+      Three disjoint parallel slices delivering zero-disk in-RAM physical acoustics sculpting (<code>0.604 ms</code>),
+      live single-note CoreMIDI + 2-octave frosted glass piano audition, analytic Fant LF &amp; glottal phase-modulated noise flags in
+      <code>VOXVOC02</code>, pure-Swift WAV export, and OpenSing <code>.oscore</code> YAML/JSON import — audited clean by a fresh zero-shared-history <code>GAP_AUDITOR</code>.
+    </p>
+    <div class="kpis">
+      <div class="kpi"><div class="val">0.604 ms</div><div class="lbl">In-RAM Physics Sculpt (48 kHz)</div></div>
+      <div class="kpi"><div class="val">87 / 87</div><div class="lbl">Rust Release Tests · 0 Warnings</div></div>
+      <div class="kpi"><div class="val">0 crates</div><div class="lbl">External Runtime Dependencies</div></div>
+      <div class="kpi"><div class="val">-14.16 dB</div><div class="lbl">LF Carrier HF Tilt · 0% Extra ALU</div></div>
+      <div class="kpi"><div class="val">+5.41 dB</div><div class="lbl">Open vs Closed Glottal Noise Sync</div></div>
+      <div class="kpi"><div class="val">4.7 MB</div><div class="lbl">Signed UrsulaGlass.app (arm64)</div></div>
+    </div>
+  </header>
+
+  <section class="card full">
+    <h2>Zero-Disk Live Stage Architecture <span class="badge">100% IN-RAM PCM</span></h2>
+    <svg viewBox="0 0 1040 165" role="img" aria-label="Ursula Wave 3 Zero-Disk Live Stage Architecture">
+      <defs>
+        <linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#19334d"/><stop offset="100%" stop-color="#111b2e"/>
+        </linearGradient>
+        <linearGradient id="g2" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#2b1e54"/><stop offset="100%" stop-color="#15182d"/>
+        </linearGradient>
+        <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,1 L9,5 L0,9 z" fill="#38e1ff"/>
+        </marker>
+      </defs>
+      <rect x="12" y="24" width="185" height="114" rx="14" fill="url(#g1)" stroke="#38e1ff" stroke-opacity="0.45"/>
+      <text x="28" y="54" fill="#38e1ff" font-family="SF Mono, monospace" font-size="11" font-weight="700">INPUT · SWIFT 6</text>
+      <text x="28" y="78" fill="#e8eef7" font-size="14" font-weight="700">CoreMIDI + Piano</text>
+      <text x="28" y="100" fill="#93a4bd" font-size="12">UMP 1.0/2.0 · C3–C5</text>
+      <text x="28" y="118" fill="#93a4bd" font-size="12">6 Vowels · .oscore I/O</text>
+
+      <line x1="197" y1="81" x2="236" y2="81" stroke="#38e1ff" stroke-width="2" marker-end="url(#arr)"/>
+
+      <rect x="242" y="24" width="230" height="114" rx="14" fill="url(#g2)" stroke="#9d6bff" stroke-opacity="0.5"/>
+      <text x="258" y="54" fill="#b794ff" font-family="SF Mono, monospace" font-size="11" font-weight="700">C-ABI · 0 MS RELOAD</text>
+      <text x="258" y="78" fill="#e8eef7" font-size="14" font-weight="700">play_note_pcm / sing_pcm</text>
+      <text x="258" y="100" fill="#93a4bd" font-size="12">VOXFLOW2 + VOXVOC02 RAM</text>
+      <text x="258" y="118" fill="#93a4bd" font-size="12">LF Carrier + Phase-Mod Flags</text>
+
+      <line x1="472" y1="81" x2="511" y2="81" stroke="#38e1ff" stroke-width="2" marker-end="url(#arr)"/>
+
+      <rect x="517" y="24" width="225" height="114" rx="14" fill="url(#g1)" stroke="#3ef0b4" stroke-opacity="0.5"/>
+      <text x="533" y="54" fill="#3ef0b4" font-family="SF Mono, monospace" font-size="11" font-weight="700">IN-PLACE · 0.604 MS</text>
+      <text x="533" y="78" fill="#e8eef7" font-size="14" font-weight="700">physics_sculpt_pcm</text>
+      <text x="533" y="100" fill="#93a4bd" font-size="12">Dang–Honda Piriform Notch</text>
+      <text x="533" y="118" fill="#93a4bd" font-size="12">Levine–Schwinger Lip Rad</text>
+
+      <line x1="742" y1="81" x2="781" y2="81" stroke="#38e1ff" stroke-width="2" marker-end="url(#arr)"/>
+
+      <rect x="787" y="24" width="240" height="114" rx="14" fill="url(#g2)" stroke="#38e1ff" stroke-opacity="0.45"/>
+      <text x="803" y="54" fill="#38e1ff" font-family="SF Mono, monospace" font-size="11" font-weight="700">ZERO-DISK PLAYBACK</text>
+      <text x="803" y="78" fill="#e8eef7" font-size="14" font-weight="700">AVAudioEngine + Export</text>
+      <text x="803" y="100" fill="#93a4bd" font-size="12">Direct AVAudioPCMBuffer</text>
+      <text x="803" y="118" fill="#93a4bd" font-size="12">Pure-Swift 44B RIFF WAV</text>
+    </svg>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <h2>W3-S1 · Zero-Disk Physics &amp; Play-Note FFI <span class="badge">11/11 PASS</span></h2>
+      <p>Added two zero-dependency C-ABI entry points in <code>src/ffi.rs</code> &amp; <code>include/ursula_ffi.h</code>:</p>
+      <ul>
+        <li><code>ursula_physics_sculpt_pcm</code>: in-place mono &amp; stereo phase-preserving physical acoustics sculpting (<code>0.604 ms</code> mean on M5).</li>
+        <li><code>ursula_engine_play_note_pcm</code>: single-note RAM PCM audition with full 6-slider, shell/LoRA, preset, prompt &amp; <code>double_track</code> support.</li>
+        <li>Strict <code>cc</code> &amp; <code>c++ -x c++-header -Wall -Wextra -Werror</code> clean.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>W3-S2 · VOXVOC02 Physical Excitation Flags <span class="badge">BIT-EXACT</span></h2>
+      <p>Added opt-in excitation flags in <code>src/vocos.rs</code> with zero extra weights and <code>0</code> new <code>unsafe</code> blocks:</p>
+      <ul>
+        <li><code>FLAG_LF_CARRIER (1&lt;&lt;2)</code>: analytic Fant LF spectral rolloff, unit-RMS normalized (<code>1.0018</code>), <code>-14.16 dB</code> steeper HF tilt, <code>0%</code> extra carrier ALU.</li>
+        <li><code>FLAG_PHASE_MOD_NOISE (1&lt;&lt;3)</code>: cycle-synchronous open-phase glottal noise modulation (<code>+5.41 dB</code> open vs closed), exact unvoiced bypass.</li>
+        <li><code>flags == 3</code> legacy models stay <code>0.0</code> max-abs-diff bit-exact; NEON fast path active with 0 warnings.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>W3-S3 · UrsulaGlass Live Stage &amp; I/O <span class="badge">SWIFT 6</span></h2>
+      <p>Upgraded <code>apps/UrsulaGlass</code> into a standalone zero-disk live vocal workstation:</p>
+      <ul>
+        <li><code>PianoKeyboardView.swift</code>: interactive 2-octave (<code>C3–C5</code>) frosted glass keys + live hardware CoreMIDI (MIDI 1.0/2.0 UMP) + 6 canonical ARPAbet vowels.</li>
+        <li>Physics Sculpt now runs 100% zero-disk via <code>ursula_physics_sculpt_pcm</code> (no CLI fallback needed).</li>
+        <li>Toolbar <strong>Import .oscore</strong> (YAML/JSON + BOM-safe) &amp; <strong>Export WAV</strong> (pure-Swift 44B RIFF PCM16).</li>
+      </ul>
+    </section>
+  </div>
+
+  <section class="card full">
+    <h2>Live M5 arm64 FFI Benchmark — 6/6 Piano Vowels + In-RAM Physics Sculpt</h2>
+    <p style="color:var(--muted);margin-top:0">Measured directly against <code>libursula_engine.dylib</code> + <code>ursula_flow2_29.bin</code> + <code>ursula_vocos_v2_48k.bin</code> (one-time load: <code>27.8 ms</code>, <code>0.650 s</code> @ 48 kHz mono per note, <code>operatic_ring</code> in-place sculpt).</p>
+    <table>
+      <thead>
+        <tr><th>UI Pill</th><th>ARPAbet</th><th>MIDI</th><th class="num">Audio Dur</th><th class="num">Synth Time</th><th class="num">RTF</th><th class="num">Physics Sculpt</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>aa</code></td><td><code>aa</code></td><td>C4 (60)</td><td class="num">0.650 s</td><td class="num">708.6 ms (cold)</td><td class="num">1.090×</td><td class="num">0.728 ms</td></tr>
+        <tr><td><code>ee</code></td><td><code>iy</code></td><td>D4 (62)</td><td class="num">0.650 s</td><td class="num">826.0 ms</td><td class="num">1.271×</td><td class="num">0.844 ms</td></tr>
+        <tr><td><code>ih</code></td><td><code>ih</code></td><td>E4 (64)</td><td class="num">0.650 s</td><td class="num">583.6 ms</td><td class="num">0.898×</td><td class="num">0.845 ms</td></tr>
+        <tr><td><code>oh</code></td><td><code>ow</code></td><td>F#4 (66)</td><td class="num">0.650 s</td><td class="num">510.5 ms</td><td class="num">0.785×</td><td class="num">0.302 ms</td></tr>
+        <tr><td><code>oo</code></td><td><code>uw</code></td><td>G#4 (68)</td><td class="num">0.650 s</td><td class="num">425.6 ms</td><td class="num">0.655×</td><td class="num">0.304 ms</td></tr>
+        <tr><td><code>la</code></td><td><code>l aa</code></td><td>A#4 (70)</td><td class="num">0.650 s</td><td class="num">475.5 ms</td><td class="num">0.732×</td><td class="num">0.603 ms</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="card full">
+    <h2>Fresh Zero-Shared-History GAP_AUDITOR Receipt <span class="badge">ZERO_GAP_SIGNOFF</span></h2>
+    <table>
+      <thead>
+        <tr><th>Severity</th><th>Location</th><th>Adversarial Finding</th><th>Kintsugi Closure</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span class="badge p0">P0 CLOSED</span></td>
+          <td><code>PianoKeyboardView.swift:112-177</code></td>
+          <td><code>MIDIEventPacket.words</code> 256B tuple copy OOB read + 4B-misaligned <code>UnsafePointer&lt;MIDIEventPacket&gt;</code> UB via <code>MIDIEventPacketNext</code>.</td>
+          <td>Rewrote packet walk using pure <code>UnsafeRawPointer</code> + <code>loadUnaligned(fromByteOffset:as:UInt32.self)</code> and exact byte stride <code>wordsOffset + rawWordCount * 4</code>.</td>
+        </tr>
+        <tr>
+          <td><span class="badge p1">P1 CLOSED</span></td>
+          <td><code>PianoKeyboardView.swift:250</code> · <code>UrsulaEngineBridge.swift:830</code></td>
+          <td>4 of 6 UI vowel pills (<code>ee</code>, <code>oh</code>, <code>oo</code>, <code>la</code>) rejected by Rust 42-phoneme ARPAbet table (<code>URSULA_ERR_INVALID_ARG</code>).</td>
+          <td>Mapped UI pills to canonical ARPAbet (<code>aa, iy, ih, ow, uw, l aa</code>) + added Swift 6 <code>nonisolated static normalizePlayNotePhoneme</code> defense-in-depth; verified 6/6 live E2E.</td>
+        </tr>
+        <tr>
+          <td><span class="badge p1">P1 CLOSED</span></td>
+          <td><code>UrsulaEngineBridge.swift:1814</code></td>
+          <td><code>importOscoreFile</code> did not strip leading UTF-8 BOM (<code>\u{FEFF}</code>), causing BOM-prefixed JSON scores to misroute to YAML parser.</td>
+          <td>Stripped leading <code>\u{FEFF}</code> into <code>cleanText</code> before JSON/YAML detection and parsing, matching Rust <code>oscore.rs</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <footer>
+    Generated by Ursula MaxValue / AMOK Wave 3 · 0 External Rust Crates · Signed macOS arm64 Bundle · Zero-Gap Verified
+  </footer>
+</div>
+</body>
+</html>

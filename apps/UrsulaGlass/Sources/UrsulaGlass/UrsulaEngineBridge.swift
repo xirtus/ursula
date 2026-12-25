@@ -250,6 +250,15 @@ struct SynthesisResult: Sendable {
     let usedPCMStream: Bool
 }
 
+struct OscoreImportResult: Sendable {
+    let title: String
+    let trackName: String
+    let lyrics: String
+    let midiCSV: String
+    let noteCount: Int
+    let bpm: Double?
+}
+
 private struct PromptToSlidersJSON: Decodable {
     let ok: Bool
     let prompt: String
@@ -326,6 +335,8 @@ enum EngineBridgeError: LocalizedError {
     case nonZeroExit(code: Int32, stderr: String)
     case invalidJSON(String)
     case ffiError(String)
+    case exportError(String)
+    case oscoreError(String)
 
     var errorDescription: String? {
         switch self {
@@ -340,6 +351,10 @@ enum EngineBridgeError: LocalizedError {
             return "Failed to parse ursula JSON output: \(detail)"
         case .ffiError(let detail):
             return "Ursula FFI error: \(detail)"
+        case .exportError(let detail):
+            return "WAV export failed: \(detail)"
+        case .oscoreError(let detail):
+            return "OpenSing .oscore import failed: \(detail)"
         }
     }
 }
@@ -357,6 +372,8 @@ private struct FFIPcmPayload: Sendable {
     let sampleRate: Double
     let channelCount: Int
     let reloaded: Bool
+    let physicsSculpted: Bool
+    let usedDirectNoteAPI: Bool
 }
 
 private actor UrsulaFFIActor {
@@ -432,6 +449,38 @@ private actor UrsulaFFIActor {
         size_t
     ) -> Int32
     private typealias UrsulaEngineFreePcmFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
+    private typealias UrsulaPhysicsSculptPcmFn = @convention(c) (
+        UnsafeMutablePointer<Float>?,
+        size_t,
+        UInt32,
+        UInt32,
+        UnsafePointer<CChar>?,
+        UnsafeMutablePointer<CChar>?,
+        size_t
+    ) -> Int32
+    private typealias UrsulaEnginePlayNotePcmFn = @convention(c) (
+        OpaquePointer?,
+        UInt32,
+        UnsafePointer<CChar>?,
+        Float,
+        Float,
+        Float,
+        Float,
+        Float,
+        Float,
+        Float,
+        Float,
+        Float,
+        UInt64,
+        Int32,
+        Int32,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafeMutableRawPointer?,
+        UnsafeMutablePointer<CChar>?,
+        size_t
+    ) -> Int32
     private typealias UrsulaCloneShellJsonFn = @convention(c) (
         UnsafePointer<CChar>?,
         UnsafePointer<CChar>?,
@@ -470,6 +519,8 @@ private actor UrsulaFFIActor {
     private var fnSingWavEx: UrsulaEngineSingWavExFn?
     private var fnSingPcm: UrsulaEngineSingPcmFn?
     private var fnFreePcm: UrsulaEngineFreePcmFn?
+    private var fnPhysicsSculptPcm: UrsulaPhysicsSculptPcmFn?
+    private var fnPlayNotePcm: UrsulaEnginePlayNotePcmFn?
     private var fnCloneShellJson: UrsulaCloneShellJsonFn?
     private var fnPromptToSlidersJson: UrsulaPromptToSlidersJsonFn?
 
@@ -542,13 +593,28 @@ private actor UrsulaFFIActor {
                 self.fnSingPcm = unsafeBitCast(symSingPcm, to: UrsulaEngineSingPcmFn.self)
                 self.fnFreePcm = unsafeBitCast(symFreePcm, to: UrsulaEngineFreePcmFn.self)
             }
+            if let symPhysicsSculpt = dlsym(handle, "ursula_physics_sculpt_pcm") {
+                self.fnPhysicsSculptPcm = unsafeBitCast(symPhysicsSculpt, to: UrsulaPhysicsSculptPcmFn.self)
+            }
+            if let symPlayNotePcm = dlsym(handle, "ursula_engine_play_note_pcm") {
+                self.fnPlayNotePcm = unsafeBitCast(symPlayNotePcm, to: UrsulaEnginePlayNotePcmFn.self)
+            }
             return true
         }
         return false
     }
 
     func canSingPcmInProcess(physicsPreset: PhysicsPreset) -> Bool {
-        physicsPreset == .neutral && ensureLoaded() && fnSingPcm != nil && fnFreePcm != nil
+        guard ensureLoaded(), fnSingPcm != nil, fnFreePcm != nil else { return false }
+        if physicsPreset == .neutral {
+            return true
+        }
+        return fnPhysicsSculptPcm != nil
+    }
+
+    func canPlayNoteInProcess() -> Bool {
+        guard ensureLoaded(), fnFreePcm != nil else { return false }
+        return fnPlayNotePcm != nil || fnSingPcm != nil
     }
 
     func canSingInProcess(sliders: ExpressionSliders, doubleTrack: Bool, physicsPreset: PhysicsPreset) -> Bool {
@@ -701,13 +767,193 @@ private actor UrsulaFFIActor {
         }
 
         let usableCount = frameCount * channelCount
+        var didSculpt = false
+        if physicsPreset != .neutral {
+            guard let sculptFn = fnPhysicsSculptPcm else {
+                return nil
+            }
+            var sculptErrBuf = [CChar](repeating: 0, count: 1024)
+            let sculptStatus: Int32 = physicsPreset.rawValue.withCString { presetPtr in
+                sculptErrBuf.withUnsafeMutableBufferPointer { errPtr in
+                    sculptFn(
+                        samplesPtr,
+                        usableCount,
+                        sampleRateU32,
+                        channelsU32,
+                        presetPtr,
+                        errPtr.baseAddress,
+                        errPtr.count
+                    )
+                }
+            }
+            guard sculptStatus == Self.statusOK else {
+                let msg = Self.decodeCString(sculptErrBuf)
+                throw EngineBridgeError.ffiError(
+                    msg.isEmpty ? "physics sculpt failed (code \(sculptStatus))" : msg
+                )
+            }
+            didSculpt = true
+        }
+
         let copied = Array(UnsafeBufferPointer(start: samplesPtr, count: usableCount))
         return FFIPcmPayload(
             interleaved: copied,
             frameCount: frameCount,
             sampleRate: sampleRate,
             channelCount: channelCount,
-            reloaded: reloaded
+            reloaded: reloaded,
+            physicsSculpted: didSculpt,
+            usedDirectNoteAPI: false
+        )
+    }
+
+    func playNotePcm(
+        flowPath: String,
+        vocoderPath: String,
+        singerID: UInt32,
+        vowel: String,
+        midi: Int,
+        durSec: Float,
+        sliders: ExpressionSliders,
+        cleanStudio: Float,
+        seed: UInt64,
+        doubleTrack: Bool,
+        refineSteps: Int32,
+        shellPath: String?,
+        presetID: String?,
+        prompt: String?,
+        physicsPreset: PhysicsPreset
+    ) throws -> FFIPcmPayload? {
+        guard ensureLoaded(), let freePcm = fnFreePcm else {
+            return nil
+        }
+
+        let activeVowel = UrsulaEngineBridge.normalizePlayNotePhoneme(vowel)
+
+        if let playNote = fnPlayNotePcm {
+            let (engine, reloaded) = try ensureEngine(flowPath: flowPath, vocoderPath: vocoderPath)
+            var errBuf = [CChar](repeating: 0, count: 1024)
+            let pcmRaw = UnsafeMutableRawPointer.allocate(byteCount: 24, alignment: 8)
+            pcmRaw.initializeMemory(as: UInt8.self, repeating: 0, count: 24)
+            defer {
+                freePcm(pcmRaw)
+                pcmRaw.deallocate()
+            }
+
+            let status: Int32 = activeVowel.withCString { vowelPtr in
+                Self.withOptionalCString(shellPath) { shellPtr in
+                    Self.withOptionalCString(presetID) { presetPtr in
+                        Self.withOptionalCString(prompt) { promptPtr in
+                            errBuf.withUnsafeMutableBufferPointer { errPtr in
+                                playNote(
+                                    engine,
+                                    singerID,
+                                    vowelPtr,
+                                    Float(midi),
+                                    durSec,
+                                    Float(sliders.breath),
+                                    Float(sliders.tension),
+                                    cleanStudio,
+                                    Float(sliders.chest),
+                                    Float(sliders.air),
+                                    Float(sliders.brightness),
+                                    Float(sliders.fry),
+                                    seed,
+                                    doubleTrack ? 1 : 0,
+                                    refineSteps,
+                                    shellPtr,
+                                    presetPtr,
+                                    promptPtr,
+                                    pcmRaw,
+                                    errPtr.baseAddress,
+                                    errPtr.count
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            guard status == Self.statusOK else {
+                let msg = Self.decodeCString(errBuf)
+                throw EngineBridgeError.ffiError(msg.isEmpty ? "Live note synthesis failed (code \(status))" : msg)
+            }
+
+            let samplesPtr = pcmRaw.load(fromByteOffset: 0, as: UnsafeMutablePointer<Float>?.self)
+            let sampleCount = pcmRaw.load(fromByteOffset: 8, as: size_t.self)
+            let sampleRateU32 = pcmRaw.load(fromByteOffset: 16, as: UInt32.self)
+            let channelsU32 = pcmRaw.load(fromByteOffset: 20, as: UInt32.self)
+
+            let channelCount = Int(channelsU32)
+            let sampleRate = Double(sampleRateU32)
+            guard let samplesPtr,
+                  sampleCount > 0,
+                  sampleRate > 0,
+                  channelCount == 1 || channelCount == 2 else {
+                throw EngineBridgeError.ffiError("ursula_engine_play_note_pcm returned an empty or invalid PCM buffer")
+            }
+
+            let frameCount = sampleCount / channelCount
+            guard frameCount > 0 else {
+                throw EngineBridgeError.ffiError("ursula_engine_play_note_pcm returned zero audio frames")
+            }
+
+            let usableCount = frameCount * channelCount
+            var didSculpt = false
+            if physicsPreset != .neutral, let sculptFn = fnPhysicsSculptPcm {
+                var sculptErrBuf = [CChar](repeating: 0, count: 1024)
+                let sculptStatus: Int32 = physicsPreset.rawValue.withCString { presetPtr in
+                    sculptErrBuf.withUnsafeMutableBufferPointer { errPtr in
+                        sculptFn(
+                            samplesPtr,
+                            usableCount,
+                            sampleRateU32,
+                            channelsU32,
+                            presetPtr,
+                            errPtr.baseAddress,
+                            errPtr.count
+                        )
+                    }
+                }
+                guard sculptStatus == Self.statusOK else {
+                    let msg = Self.decodeCString(sculptErrBuf)
+                    throw EngineBridgeError.ffiError(
+                        msg.isEmpty ? "physics sculpt failed (code \(sculptStatus))" : msg
+                    )
+                }
+                didSculpt = true
+            }
+
+            let copied = Array(UnsafeBufferPointer(start: samplesPtr, count: usableCount))
+            return FFIPcmPayload(
+                interleaved: copied,
+                frameCount: frameCount,
+                sampleRate: sampleRate,
+                channelCount: channelCount,
+                reloaded: reloaded,
+                physicsSculpted: didSculpt,
+                usedDirectNoteAPI: true
+            )
+        }
+
+        // Fallback to 1-note singPcm when ursula_engine_play_note_pcm is not yet exported.
+        let fallbackPhysics: PhysicsPreset = (physicsPreset != .neutral && fnPhysicsSculptPcm != nil) ? physicsPreset : .neutral
+        return try singPcm(
+            flowPath: flowPath,
+            vocoderPath: vocoderPath,
+            singerID: singerID,
+            lyrics: activeVowel,
+            midiCSV: String(midi),
+            tempo: 120.0,
+            sliders: sliders,
+            cleanStudio: cleanStudio,
+            seed: seed,
+            doubleTrack: doubleTrack,
+            refineSteps: refineSteps,
+            shellPath: shellPath,
+            presetID: presetID,
+            prompt: prompt,
+            physicsPreset: fallbackPhysics
         )
     }
 
@@ -1008,6 +1254,8 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
     private var pcmNeedsReschedule: Bool = false
     private var meterTimer: Timer?
     private var smoothedLevel: Double = 0.0
+    private var liveNoteGeneration: UInt64 = 0
+    private var liveNoteTask: Task<Void, Never>?
 
     override init() {
         let root = Self.discoverRepoRoot()
@@ -1159,7 +1407,11 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
         isSynthesizing = true
         errorBanner = nil
         if willUsePCM {
-            statusText = "RENDERING · \(selectedVocoder.shortLabel) · FFI PCM…"
+            if activePhysics != .neutral {
+                statusText = "RENDERING · \(selectedVocoder.shortLabel) · \(activePhysics.shortLabel) · FFI PCM…"
+            } else {
+                statusText = "RENDERING · \(selectedVocoder.shortLabel) · FFI PCM…"
+            }
         } else if willUseFFIWav {
             statusText = "RENDERING · \(selectedVocoder.shortLabel) · FFI…"
         } else if activePhysics != .neutral {
@@ -1170,7 +1422,7 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
 
         let start = CFAbsoluteTimeGetCurrent()
         do {
-            // 1. Primary path: Zero-disk in-RAM PCM streaming via ursula_engine_sing_pcm + AVAudioEngine
+            // 1. Primary path: Zero-disk in-RAM PCM streaming (+ in-place physics sculpt) via FFI + AVAudioEngine
             if willUsePCM,
                let payload = try await ffi.singPcm(
                    flowPath: flowURL.path,
@@ -1197,7 +1449,16 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
                 self.hasPlayableAudio = true
                 self.isDiskFreePCM = true
                 self.lastRTF = rtf
-                self.statusText = String(format: "%.2fx RTF · %@ · FFI PCM · 0ms disk-free", rtf, selectedVocoder.shortLabel)
+                if payload.physicsSculpted {
+                    self.statusText = String(
+                        format: "%.2fx RTF · %@ · %@ · FFI PCM · 0ms disk-free",
+                        rtf,
+                        selectedVocoder.shortLabel,
+                        activePhysics.shortLabel
+                    )
+                } else {
+                    self.statusText = String(format: "%.2fx RTF · %@ · FFI PCM · 0ms disk-free", rtf, selectedVocoder.shortLabel)
+                }
                 self.isSynthesizing = false
 
                 return SynthesisResult(
@@ -1324,6 +1585,648 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
             self.errorBanner = error.localizedDescription
             self.statusText = "RENDER FAILED"
             return nil
+        }
+    }
+
+    // MARK: - Live Keyboard / CoreMIDI Zero-Disk Note Audition
+
+    func playLiveNote(midi: Int, vowel: String = "aa") {
+        let clampedMidi = min(max(midi, 21), 108)
+        let activeVowel = UrsulaEngineBridge.normalizePlayNotePhoneme(vowel)
+
+        let fm = FileManager.default
+        let preset = selectedPreset
+        let voiceID = preset?.voiceID ?? 0
+        let flowModelName = preset?.modelFile ?? (voiceID >= 22 ? "ursula_flow2_29.bin" : "ursula_flow2_22.bin")
+        let flowURL = repoRoot.appendingPathComponent("models/\(flowModelName)")
+        let vocoderURL = repoRoot.appendingPathComponent(selectedVocoder.modelRelativePath)
+
+        guard fm.fileExists(atPath: flowURL.path) else {
+            errorBanner = EngineBridgeError.modelNotFound(flowURL.path).localizedDescription
+            return
+        }
+        guard fm.fileExists(atPath: vocoderURL.path) else {
+            errorBanner = EngineBridgeError.modelNotFound(vocoderURL.path).localizedDescription
+            return
+        }
+
+        let activeSliders = sliders
+        let activePresetID = activeShell == nil ? preset?.id : nil
+        let activeShellPath = activeShell?.shellPath
+        let activePhysics = selectedPhysics
+        let vocoderShort = selectedVocoder.shortLabel
+
+        liveNoteGeneration &+= 1
+        let gen = liveNoteGeneration
+        liveNoteTask?.cancel()
+        errorBanner = nil
+
+        liveNoteTask = Task { [weak self] in
+            guard let self else { return }
+            let start = CFAbsoluteTimeGetCurrent()
+            do {
+                guard let payload = try await self.ffi.playNotePcm(
+                    flowPath: flowURL.path,
+                    vocoderPath: vocoderURL.path,
+                    singerID: UInt32(max(voiceID, 0)),
+                    vowel: activeVowel,
+                    midi: clampedMidi,
+                    durSec: 0.55,
+                    sliders: activeSliders,
+                    cleanStudio: 1.0,
+                    seed: 0,
+                    doubleTrack: false,
+                    refineSteps: 0,
+                    shellPath: activeShellPath,
+                    presetID: activePresetID,
+                    prompt: nil,
+                    physicsPreset: activePhysics
+                ) else {
+                    guard self.liveNoteGeneration == gen else { return }
+                    self.errorBanner = "Live note audition requires libursula_engine.dylib with PCM export."
+                    return
+                }
+
+                guard self.liveNoteGeneration == gen, !Task.isCancelled else { return }
+                let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+                _ = try self.loadAndPlayPCM(payload: payload)
+                self.lastRenderedWAV = nil
+                self.hasPlayableAudio = true
+                self.isDiskFreePCM = true
+                let noteLabel = Self.midiToNoteName(clampedMidi)
+                let tag = payload.usedDirectNoteAPI ? "LIVE NOTE" : "LIVE PCM"
+                let physSuffix = payload.physicsSculpted ? " · \(activePhysics.shortLabel)" : ""
+                self.statusText = String(
+                    format: "%@ · %@ (%d) · '%@' · %.0f ms · %@%@",
+                    tag,
+                    noteLabel,
+                    clampedMidi,
+                    activeVowel,
+                    elapsedMs,
+                    vocoderShort,
+                    physSuffix
+                )
+            } catch {
+                guard self.liveNoteGeneration == gen, !Task.isCancelled else { return }
+                self.errorBanner = error.localizedDescription
+                self.statusText = "LIVE NOTE FAILED"
+            }
+        }
+    }
+
+    // MARK: - Pure Swift 44-Byte RIFF PCM16 WAV Export
+
+    @discardableResult
+    func exportCurrentBufferToWAV(url: URL) throws -> Int {
+        errorBanner = nil
+
+        if let buffer = currentPCMBuffer, let channelData = buffer.floatChannelData {
+            let frameCount = Int(buffer.frameLength)
+            let channelCount = Int(buffer.format.channelCount)
+            let sampleRate = UInt32(buffer.format.sampleRate.rounded())
+
+            guard frameCount > 0, channelCount == 1 || channelCount == 2, sampleRate > 0 else {
+                let err = EngineBridgeError.exportError("RAM PCM buffer is empty or has an unsupported format.")
+                errorBanner = err.localizedDescription
+                throw err
+            }
+
+            let bytesPerSample: UInt32 = 2
+            let totalSamples = frameCount * channelCount
+            let dataByteCount = UInt32(totalSamples) * bytesPerSample
+            let riffChunkSize = UInt32(36) &+ dataByteCount
+            let byteRate = sampleRate * UInt32(channelCount) * bytesPerSample
+            let blockAlign = UInt16(channelCount) * UInt16(bytesPerSample)
+            let bitsPerSample: UInt16 = 16
+
+            var wavData = Data(capacity: 44 + Int(dataByteCount))
+            // RIFF header (44 bytes)
+            wavData.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+            Self.appendLittleEndian(riffChunkSize, to: &wavData)
+            wavData.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+            wavData.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+            Self.appendLittleEndian(UInt32(16), to: &wavData)    // Subchunk1Size (PCM)
+            Self.appendLittleEndian(UInt16(1), to: &wavData)     // AudioFormat = 1 (PCM)
+            Self.appendLittleEndian(UInt16(channelCount), to: &wavData)
+            Self.appendLittleEndian(sampleRate, to: &wavData)
+            Self.appendLittleEndian(byteRate, to: &wavData)
+            Self.appendLittleEndian(blockAlign, to: &wavData)
+            Self.appendLittleEndian(bitsPerSample, to: &wavData)
+            wavData.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+            Self.appendLittleEndian(dataByteCount, to: &wavData)
+
+            // Interleaved signed 16-bit PCM payload
+            var pcm16 = [Int16](repeating: 0, count: totalSamples)
+            var outIdx = 0
+            for frame in 0..<frameCount {
+                for ch in 0..<channelCount {
+                    let s = channelData[ch][frame]
+                    let clamped: Float
+                    if s.isFinite {
+                        clamped = min(max(s, -1.0), 1.0)
+                    } else {
+                        clamped = 0.0
+                    }
+                    let scaled = clamped >= 0 ? clamped * 32767.0 : clamped * 32768.0
+                    pcm16[outIdx] = Int16(scaled.rounded()).littleEndian
+                    outIdx += 1
+                }
+            }
+            pcm16.withUnsafeBytes { rawBytes in
+                wavData.append(contentsOf: rawBytes)
+            }
+
+            do {
+                try wavData.write(to: url, options: .atomic)
+            } catch {
+                let wrapped = EngineBridgeError.exportError(error.localizedDescription)
+                errorBanner = wrapped.localizedDescription
+                throw wrapped
+            }
+
+            statusText = String(
+                format: "EXPORTED WAV · %@ (%.1f KB)",
+                url.lastPathComponent,
+                Double(wavData.count) / 1024.0
+            )
+            return wavData.count
+        }
+
+        if let existingWAV = lastRenderedWAV {
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: existingWAV.path) else {
+                let err = EngineBridgeError.exportError("Rendered WAV file no longer exists on disk.")
+                errorBanner = err.localizedDescription
+                throw err
+            }
+            do {
+                if existingWAV.standardizedFileURL != url.standardizedFileURL {
+                    if fm.fileExists(atPath: url.path) {
+                        try fm.removeItem(at: url)
+                    }
+                    try fm.copyItem(at: existingWAV, to: url)
+                }
+                let attrs = try fm.attributesOfItem(atPath: url.path)
+                let size = (attrs[.size] as? Int) ?? 0
+                statusText = String(
+                    format: "EXPORTED WAV · %@ (%.1f KB)",
+                    url.lastPathComponent,
+                    Double(size) / 1024.0
+                )
+                return size
+            } catch {
+                let wrapped = EngineBridgeError.exportError(error.localizedDescription)
+                errorBanner = wrapped.localizedDescription
+                throw wrapped
+            }
+        }
+
+        let err = EngineBridgeError.exportError("No synthesized audio buffer available to export.")
+        errorBanner = err.localizedDescription
+        throw err
+    }
+
+    /// Maps friendly vowel labels (`ee`, `oh`, `oo`, `la`) to Ursula's canonical 42-phoneme ARPAbet.
+    nonisolated static func normalizePlayNotePhoneme(_ raw: String) -> String {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch clean {
+        case "": return "aa"
+        case "ee": return "iy"
+        case "oh": return "ow"
+        case "oo": return "uw"
+        case "la": return "l aa"
+        default: return clean
+        }
+    }
+
+    // MARK: - OpenSing .oscore YAML / JSON Importer
+
+    func importOscoreFile(url: URL) throws -> OscoreImportResult {
+        errorBanner = nil
+        let rawText: String
+        do {
+            rawText = try String(contentsOf: url, encoding: .utf8)
+        } catch {
+            let wrapped = EngineBridgeError.oscoreError("Could not read file: \(error.localizedDescription)")
+            errorBanner = wrapped.localizedDescription
+            throw wrapped
+        }
+
+        let cleanText = rawText.hasPrefix("\u{FEFF}") ? String(rawText.dropFirst()) : rawText
+        let trimmed = cleanText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            let err = EngineBridgeError.oscoreError("Score file is empty.")
+            errorBanner = err.localizedDescription
+            throw err
+        }
+
+        do {
+            let result: OscoreImportResult
+            if trimmed.hasPrefix("{") {
+                result = try Self.parseJSONOscore(text: trimmed, fallbackTitle: url.deletingPathExtension().lastPathComponent)
+            } else {
+                result = try Self.parseYAMLOscore(text: cleanText, fallbackTitle: url.deletingPathExtension().lastPathComponent)
+            }
+            statusText = "LOADED .OSCORE · \(result.title.uppercased()) (\(result.noteCount) NOTES)"
+            return result
+        } catch {
+            errorBanner = error.localizedDescription
+            throw error
+        }
+    }
+
+    private static func parseJSONOscore(text: String, fallbackTitle: String) throws -> OscoreImportResult {
+        guard let data = text.data(using: .utf8),
+              let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw EngineBridgeError.oscoreError("Invalid JSON structure in .oscore file.")
+        }
+
+        let title = (root["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackTitle
+        let bpm = (root["bpm"] as? NSNumber)?.doubleValue
+
+        var selectedTrackName = "lead"
+        var extracted: [(midi: Int, lyric: String)] = []
+
+        if let tracks = root["tracks"] as? [[String: Any]] {
+            // Prefer track named "lead" if it has notes; otherwise first track with notes.
+            let orderedTracks = tracks.sorted { lhs, rhs in
+                let lLead = ((lhs["name"] as? String)?.lowercased() == "lead")
+                let rLead = ((rhs["name"] as? String)?.lowercased() == "lead")
+                if lLead != rLead { return lLead }
+                return false
+            }
+
+            for track in orderedTracks {
+                let notes = extractJSONTrackNotes(track)
+                if !notes.isEmpty {
+                    selectedTrackName = (track["name"] as? String) ?? "lead"
+                    extracted = notes
+                    break
+                }
+            }
+        }
+
+        if extracted.isEmpty, let rootNotes = root["notes"] as? [Any] {
+            extracted = extractJSONNoteArray(rootNotes)
+        }
+
+        return try buildOscoreResult(title: title, trackName: selectedTrackName, notes: extracted, bpm: bpm)
+    }
+
+    private static func extractJSONTrackNotes(_ track: [String: Any]) -> [(midi: Int, lyric: String)] {
+        var out: [(midi: Int, lyric: String)] = []
+        if let phrases = track["phrases"] as? [[String: Any]] {
+            for phrase in phrases {
+                if let notes = phrase["notes"] as? [Any] {
+                    out.append(contentsOf: extractJSONNoteArray(notes))
+                }
+            }
+        }
+        if out.isEmpty, let notes = track["notes"] as? [Any] {
+            out.append(contentsOf: extractJSONNoteArray(notes))
+        }
+        return out
+    }
+
+    private static func extractJSONNoteArray(_ items: [Any]) -> [(midi: Int, lyric: String)] {
+        var out: [(midi: Int, lyric: String)] = []
+        for item in items {
+            if let arr = item as? [Any], arr.count >= 4 {
+                let pitchVal = arr[2]
+                let lyricVal = arr[3]
+                if let midi = parsePitchValue(pitchVal) {
+                    let lyric = (lyricVal as? String) ?? "\(lyricVal)"
+                    out.append((midi: midi, lyric: lyric))
+                }
+            } else if let dict = item as? [String: Any] {
+                let pitchVal = dict["pitch"] ?? dict["midi"] ?? dict["note"]
+                let lyric = (dict["lyric"] as? String) ?? (dict["text"] as? String) ?? ""
+                if let pitchVal, let midi = parsePitchValue(pitchVal) {
+                    out.append((midi: midi, lyric: lyric))
+                }
+            }
+        }
+        return out
+    }
+
+    private static func parseYAMLOscore(text: String, fallbackTitle: String) throws -> OscoreImportResult {
+        var title = fallbackTitle
+        var bpm: Double?
+        var currentTrackName = "lead"
+        var selectedTrackName = "lead"
+        var trackCount = 0
+        var inTracks = false
+        var trackIndent = -1
+        var notes: [(midi: Int, lyric: String)] = []
+
+        // State for dict-style YAML notes (`- beat: ... / pitch: ... / lyric: ...`)
+        var pendingPitch: Int?
+        var pendingLyric: String?
+        var insideDictNote = false
+
+        func flushPendingDictNote() {
+            if let midi = pendingPitch {
+                notes.append((midi: midi, lyric: pendingLyric ?? ""))
+            }
+            pendingPitch = nil
+            pendingLyric = nil
+            insideDictNote = false
+        }
+
+        let lines = text.components(separatedBy: .newlines)
+        for rawLine in lines {
+            let cleaned = stripYAMLComment(rawLine)
+            let trimmed = cleaned.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+
+            let indent = rawLine.prefix(while: { $0 == " " }).count
+
+            if indent == 0 {
+                if trimmed.hasPrefix("title:") {
+                    let v = unquoteYAML(String(trimmed.dropFirst("title:".count)))
+                    if !v.isEmpty { title = v }
+                    continue
+                }
+                if trimmed.hasPrefix("bpm:") {
+                    let v = unquoteYAML(String(trimmed.dropFirst("bpm:".count)))
+                    bpm = Double(v)
+                    continue
+                }
+                if trimmed == "tracks:" {
+                    inTracks = true
+                    continue
+                }
+                if inTracks && !trimmed.hasPrefix("-") {
+                    flushPendingDictNote()
+                    inTracks = false
+                }
+            }
+
+            if inTracks && trimmed.hasPrefix("- name:") {
+                if trackIndent == -1 || indent <= trackIndent {
+                    flushPendingDictNote()
+                    if !notes.isEmpty {
+                        // Stop after the first populated track so derived/harmony tracks aren't merged in.
+                        break
+                    }
+                    trackIndent = indent
+                    trackCount += 1
+                    currentTrackName = unquoteYAML(String(trimmed.dropFirst("- name:".count)))
+                    selectedTrackName = currentTrackName.isEmpty ? "track_\(trackCount)" : currentTrackName
+                    continue
+                }
+            }
+
+            // Inline array-style note: `- [0.0, 0.5, "A4", "mid"]` or `- [0.0, 0.5, F#4, "-"]`
+            if trimmed.hasPrefix("- [") || trimmed.hasPrefix("-[") {
+                flushPendingDictNote()
+                if let openIdx = trimmed.firstIndex(of: "["),
+                   let closeIdx = trimmed.lastIndex(of: "]"),
+                   openIdx < closeIdx {
+                    let inner = String(trimmed[trimmed.index(after: openIdx)..<closeIdx])
+                    let fields = splitYAMLFlowSequence(inner)
+                    if fields.count >= 4 {
+                        let pitchToken = unquoteYAML(fields[2])
+                        let lyricToken = unquoteYAML(fields[3])
+                        if let midi = parsePitchString(pitchToken) {
+                            notes.append((midi: midi, lyric: lyricToken))
+                        }
+                    }
+                }
+                continue
+            }
+
+            // Dict-style note entry starting with `- beat:` / `- pitch:` / `- midi:` / `- lyric:`
+            if trimmed.hasPrefix("- ") {
+                let afterDash = trimmed.dropFirst(2).trimmingCharacters(in: .whitespaces)
+                if afterDash.hasPrefix("beat:") || afterDash.hasPrefix("pitch:") || afterDash.hasPrefix("midi:") || afterDash.hasPrefix("lyric:") {
+                    flushPendingDictNote()
+                    insideDictNote = true
+                    applyDictNoteField(afterDash, pendingPitch: &pendingPitch, pendingLyric: &pendingLyric)
+                    continue
+                } else {
+                    flushPendingDictNote()
+                }
+            } else if insideDictNote {
+                applyDictNoteField(trimmed, pendingPitch: &pendingPitch, pendingLyric: &pendingLyric)
+            }
+        }
+
+        flushPendingDictNote()
+        return try buildOscoreResult(title: title, trackName: selectedTrackName, notes: notes, bpm: bpm)
+    }
+
+    private static func applyDictNoteField(
+        _ fieldLine: String,
+        pendingPitch: inout Int?,
+        pendingLyric: inout String?
+    ) {
+        guard let colonIdx = fieldLine.firstIndex(of: ":") else { return }
+        let key = fieldLine[..<colonIdx].trimmingCharacters(in: .whitespaces).lowercased()
+        let rawVal = String(fieldLine[fieldLine.index(after: colonIdx)...])
+        let val = unquoteYAML(rawVal)
+        switch key {
+        case "pitch", "midi", "note":
+            if let midi = parsePitchString(val) {
+                pendingPitch = midi
+            }
+        case "lyric", "text":
+            pendingLyric = val
+        default:
+            break
+        }
+    }
+
+    private static func buildOscoreResult(
+        title: String,
+        trackName: String,
+        notes: [(midi: Int, lyric: String)],
+        bpm: Double?
+    ) throws -> OscoreImportResult {
+        guard !notes.isEmpty else {
+            throw EngineBridgeError.oscoreError("No notes with valid pitches found in .oscore file.")
+        }
+
+        let continueSet: Set<String> = ["-", "+", "—", "ー", ""]
+        let midiCSV = notes.map { String($0.midi) }.joined(separator: ",")
+        let lyricTokens = notes
+            .map { $0.lyric.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !continueSet.contains($0) }
+        let lyrics = lyricTokens.isEmpty ? "aa" : lyricTokens.joined(separator: " ")
+
+        return OscoreImportResult(
+            title: title,
+            trackName: trackName,
+            lyrics: lyrics,
+            midiCSV: midiCSV,
+            noteCount: notes.count,
+            bpm: bpm
+        )
+    }
+
+    private static func stripYAMLComment(_ line: String) -> String {
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        var prevWasSpaceOrStart = true
+        var result = ""
+        result.reserveCapacity(line.count)
+
+        for ch in line {
+            if escaped {
+                result.append(ch)
+                escaped = false
+                prevWasSpaceOrStart = false
+                continue
+            }
+            if inDouble && ch == "\\" {
+                result.append(ch)
+                escaped = true
+                prevWasSpaceOrStart = false
+                continue
+            }
+            if !inDouble && ch == "'" {
+                inSingle.toggle()
+                result.append(ch)
+                prevWasSpaceOrStart = false
+                continue
+            }
+            if !inSingle && ch == "\"" {
+                inDouble.toggle()
+                result.append(ch)
+                prevWasSpaceOrStart = false
+                continue
+            }
+            // Only treat '#' as a YAML comment when outside quotes AND preceded by whitespace (preserves unquoted F#4).
+            if !inSingle && !inDouble && ch == "#" && prevWasSpaceOrStart {
+                break
+            }
+            result.append(ch)
+            prevWasSpaceOrStart = (ch == " " || ch == "\t")
+        }
+        return result
+    }
+
+    private static func splitYAMLFlowSequence(_ inner: String) -> [String] {
+        var fields: [String] = []
+        var current = ""
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        var braceDepth = 0
+        var bracketDepth = 0
+
+        for ch in inner {
+            if escaped {
+                current.append(ch)
+                escaped = false
+                continue
+            }
+            if inDouble && ch == "\\" {
+                current.append(ch)
+                escaped = true
+                continue
+            }
+            if !inDouble && ch == "'" {
+                inSingle.toggle()
+                current.append(ch)
+                continue
+            }
+            if !inSingle && ch == "\"" {
+                inDouble.toggle()
+                current.append(ch)
+                continue
+            }
+            if !inSingle && !inDouble {
+                if ch == "{" { braceDepth += 1 }
+                else if ch == "}" { braceDepth = max(0, braceDepth - 1) }
+                else if ch == "[" { bracketDepth += 1 }
+                else if ch == "]" { bracketDepth = max(0, bracketDepth - 1) }
+                else if ch == "," && braceDepth == 0 && bracketDepth == 0 {
+                    fields.append(current.trimmingCharacters(in: .whitespaces))
+                    current = ""
+                    continue
+                }
+            }
+            current.append(ch)
+        }
+        let tail = current.trimmingCharacters(in: .whitespaces)
+        if !tail.isEmpty {
+            fields.append(tail)
+        }
+        return fields
+    }
+
+    private static func unquoteYAML(_ raw: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.count >= 2 && ((s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'"))) {
+            return String(s.dropFirst().dropLast())
+        }
+        return s
+    }
+
+    private static func parsePitchValue(_ value: Any) -> Int? {
+        if let num = value as? NSNumber {
+            let midi = num.intValue
+            return (0...127).contains(midi) ? midi : nil
+        }
+        if let str = value as? String {
+            return parsePitchString(str)
+        }
+        return nil
+    }
+
+    static func parsePitchString(_ raw: String) -> Int? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let direct = Int(s), (0...127).contains(direct) {
+            return direct
+        }
+        let bytes = Array(s.utf8)
+        guard bytes.count >= 2 else { return nil }
+        let letter = Character(UnicodeScalar(bytes[0])).uppercased()
+        let base: Int
+        switch letter {
+        case "C": base = 0
+        case "D": base = 2
+        case "E": base = 4
+        case "F": base = 5
+        case "G": base = 7
+        case "A": base = 9
+        case "B": base = 11
+        default: return nil
+        }
+        var idx = 1
+        var accidental = 0
+        if idx < bytes.count {
+            if bytes[idx] == UInt8(ascii: "#") {
+                accidental = 1
+                idx += 1
+            } else if bytes[idx] == UInt8(ascii: "b") {
+                accidental = -1
+                idx += 1
+            }
+        }
+        guard idx < bytes.count,
+              let octStr = String(bytes: bytes[idx...], encoding: .utf8),
+              let octave = Int(octStr) else {
+            return nil
+        }
+        let midi = (octave + 1) * 12 + base + accidental
+        return (0...127).contains(midi) ? midi : nil
+    }
+
+    static func midiToNoteName(_ midi: Int) -> String {
+        let names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+        let clamped = min(max(midi, 0), 127)
+        let octave = (clamped / 12) - 1
+        let pc = clamped % 12
+        return "\(names[pc])\(octave)"
+    }
+
+    private static func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { bytes in
+            data.append(contentsOf: bytes)
         }
     }
 

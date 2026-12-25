@@ -23,9 +23,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::expression::double_track_right_seed;
 use crate::flow::align_lyrics_and_midi;
-use crate::flow2::{Flow2Params, VoxFlow2Model};
+use crate::flow2::{build_play_note_score, Flow2Params, VoxFlow2Model};
 use crate::json::{self, Value as JsonValue};
 use crate::osing::sha256_hex;
+use crate::physics::{self, PhysicsSculptParams};
 use crate::presets::{self, PresetVault, SliderState};
 use crate::shell::{clone_shell_from_wav, load_shell};
 use crate::vocos::VoxVocosModel;
@@ -53,7 +54,8 @@ pub const URSULA_ERR_PANIC: i32 = -99;
 const DEFAULT_PRESETS_REL_PATH: &str = "models/presets/ursula_presets_v1.json";
 const MAX_CACHED_LORA_VOCODERS: usize = 8;
 
-/// Owned interleaved `f32` PCM buffer returned by [`ursula_engine_sing_pcm`].
+/// Owned interleaved `f32` PCM buffer returned by [`ursula_engine_sing_pcm`] and
+/// [`ursula_engine_play_note_pcm`].
 /// Always release with [`ursula_engine_free_pcm`].
 #[repr(C)]
 pub struct UrsulaPcmBuffer {
@@ -453,13 +455,24 @@ struct SynthResult {
     sample_rate: u32,
 }
 
+enum ScoreInput {
+    Lyrics {
+        lyrics: *const c_char,
+        midi_csv: *const c_char,
+        tempo: f32,
+    },
+    PlayNote {
+        vowel_ph: *const c_char,
+        midi: f32,
+        dur_s: f32,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_core(
     handle: *const UrsulaEngineHandle,
     singer_id: u32,
-    lyrics: *const c_char,
-    midi_csv: *const c_char,
-    tempo: f32,
+    score_input: ScoreInput,
     breath: f32,
     tension: f32,
     ext_sliders: Option<(f32, f32, f32, f32)>,
@@ -478,8 +491,29 @@ fn synthesize_core(
     // SAFETY: Checked non-null; caller guarantees handle is live for the duration of the call.
     let engine = unsafe { &*handle };
 
-    let lyrics_str = read_required_cstr(lyrics, "lyrics")?;
-    let midi_str = read_required_cstr(midi_csv, "midi_csv")?;
+    let (parsed_lyrics, parsed_play_note) = match score_input {
+        ScoreInput::Lyrics {
+            lyrics,
+            midi_csv,
+            tempo,
+        } => {
+            let lyrics_str = read_required_cstr(lyrics, "lyrics")?;
+            let midi_str = read_required_cstr(midi_csv, "midi_csv")?;
+            (Some((lyrics_str, midi_str, tempo)), None)
+        }
+        ScoreInput::PlayNote {
+            vowel_ph,
+            midi,
+            dur_s,
+        } => {
+            let vowel_opt = read_optional_cstr(vowel_ph, "vowel_ph")?;
+            let vowel_str = vowel_opt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("aa");
+            (None, Some((vowel_str, midi, dur_s)))
+        }
+    };
     let shell_opt = read_optional_cstr(shell_path, "shell_path")?;
     let preset_opt = read_optional_cstr(preset_id, "preset_id")?;
     let prompt_opt = read_optional_cstr(prompt, "prompt")?;
@@ -494,11 +528,27 @@ fn synthesize_core(
             ),
         ));
     }
-    if !tempo.is_finite() || tempo <= 0.0 {
-        return Err((
-            URSULA_ERR_INVALID_ARG,
-            format!("tempo must be finite and > 0 (got {tempo})"),
-        ));
+    if let Some((_, _, tempo)) = parsed_lyrics {
+        if !tempo.is_finite() || tempo <= 0.0 {
+            return Err((
+                URSULA_ERR_INVALID_ARG,
+                format!("tempo must be finite and > 0 (got {tempo})"),
+            ));
+        }
+    }
+    if let Some((_, midi, dur_s)) = parsed_play_note {
+        if !midi.is_finite() {
+            return Err((
+                URSULA_ERR_INVALID_ARG,
+                format!("midi must be a finite float (got {midi})"),
+            ));
+        }
+        if !dur_s.is_finite() {
+            return Err((
+                URSULA_ERR_INVALID_ARG,
+                format!("dur_s must be a finite float (got {dur_s})"),
+            ));
+        }
     }
     if !breath.is_finite() || !tension.is_finite() || !clean_studio.is_finite() {
         return Err((
@@ -515,8 +565,19 @@ fn synthesize_core(
         }
     }
 
-    let score = align_lyrics_and_midi(lyrics_str, midi_str, tempo.max(20.0))
-        .map_err(|e| (URSULA_ERR_INVALID_ARG, e))?;
+    let (score, use_duration_net) = if let Some((lyrics_str, midi_str, tempo)) = parsed_lyrics {
+        let sc = align_lyrics_and_midi(lyrics_str, midi_str, tempo.max(20.0))
+            .map_err(|e| (URSULA_ERR_INVALID_ARG, e))?;
+        (sc, true)
+    } else if let Some((vowel_str, midi, dur_s)) = parsed_play_note {
+        let clamped_midi = midi.clamp(36.0, 96.0);
+        let clamped_dur = dur_s.clamp(0.08, 6.0);
+        let sc = build_play_note_score(vowel_str, clamped_midi, clamped_dur)
+            .map_err(|e| (URSULA_ERR_INVALID_ARG, e))?;
+        (sc, false)
+    } else {
+        unreachable!("ScoreInput must be either Lyrics or PlayNote");
+    };
 
     let loaded_shell = if let Some(sp) = shell_opt {
         Some(load_shell(Path::new(sp)).map_err(|e| (URSULA_ERR_MODEL_LOAD, e))?)
@@ -583,7 +644,7 @@ fn synthesize_core(
         clean_studio: sliders.clean_studio,
         refine_steps: sliders.refine_steps as usize,
         refine_sigma: sliders.refine_sigma,
-        use_duration_net: true,
+        use_duration_net,
     };
 
     // Retrieve cached folded URSLORA1 vocoder Arc (or base Arc with 0 clone / 0 fold).
@@ -660,9 +721,11 @@ fn sing_wav_inner(
     let res = synthesize_core(
         handle,
         singer_id,
-        lyrics,
-        midi_csv,
-        tempo,
+        ScoreInput::Lyrics {
+            lyrics,
+            midi_csv,
+            tempo,
+        },
         breath,
         tension,
         ext_sliders,
@@ -685,13 +748,38 @@ fn sing_wav_inner(
     Ok(())
 }
 
+fn pack_synth_result_to_pcm(res: SynthResult, out_pcm: *mut UrsulaPcmBuffer) {
+    let (interleaved, channels): (Vec<f32>, u32) = if let Some(proc_r) = res.right {
+        (interleave_stereo_clamped(&res.left, &proc_r), 2)
+    } else {
+        let mono = res.left.into_iter().map(clamp_pcm_sample).collect();
+        (mono, 1)
+    };
+
+    let (samples_ptr, sample_count) = if interleaved.is_empty() {
+        (ptr::null_mut(), 0usize)
+    } else {
+        let boxed: Box<[f32]> = interleaved.into_boxed_slice();
+        let len = boxed.len();
+        (Box::into_raw(boxed) as *mut f32, len)
+    };
+
+    // SAFETY: Caller has already verified `out_pcm` is non-null and writable.
+    unsafe {
+        *out_pcm = UrsulaPcmBuffer {
+            samples: samples_ptr,
+            sample_count,
+            sample_rate: res.sample_rate,
+            channels,
+        };
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sing_pcm_inner(
     handle: *const UrsulaEngineHandle,
     singer_id: u32,
-    lyrics: *const c_char,
-    midi_csv: *const c_char,
-    tempo: f32,
+    score_input: ScoreInput,
     breath: f32,
     tension: f32,
     clean_studio: f32,
@@ -724,9 +812,7 @@ fn sing_pcm_inner(
     let res = synthesize_core(
         handle,
         singer_id,
-        lyrics,
-        midi_csv,
-        tempo,
+        score_input,
         breath,
         tension,
         Some((chest, air, brightness, fry)),
@@ -740,29 +826,65 @@ fn sing_pcm_inner(
         prompt,
     )?;
 
-    let (interleaved, channels): (Vec<f32>, u32) = if let Some(proc_r) = res.right {
-        (interleave_stereo_clamped(&res.left, &proc_r), 2)
-    } else {
-        let mono = res.left.into_iter().map(clamp_pcm_sample).collect();
-        (mono, 1)
-    };
+    pack_synth_result_to_pcm(res, out_pcm);
+    Ok(())
+}
 
-    let (samples_ptr, sample_count) = if interleaved.is_empty() {
-        (ptr::null_mut(), 0usize)
-    } else {
-        let boxed: Box<[f32]> = interleaved.into_boxed_slice();
-        let len = boxed.len();
-        (Box::into_raw(boxed) as *mut f32, len)
+fn physics_sculpt_pcm_inner(
+    samples: *mut f32,
+    sample_count: usize,
+    sample_rate: u32,
+    channels: u32,
+    preset_name: *const c_char,
+) -> Result<(), (i32, String)> {
+    if samples.is_null() {
+        return Err((
+            URSULA_ERR_NULL_PTR,
+            "required pointer 'samples' is NULL".to_string(),
+        ));
+    }
+    if sample_rate == 0 {
+        return Err((
+            URSULA_ERR_INVALID_ARG,
+            "sample_rate must be > 0".to_string(),
+        ));
+    }
+    if channels != 1 && channels != 2 {
+        return Err((
+            URSULA_ERR_INVALID_ARG,
+            format!("channels must be 1 or 2 (got {channels})"),
+        ));
+    }
+    let Some(preset_str) = read_optional_cstr(preset_name, "preset_name")? else {
+        return Ok(());
     };
+    let params = PhysicsSculptParams::from_preset(preset_str)
+        .map_err(|e| (URSULA_ERR_INVALID_ARG, e))?;
+    if params.bypass || sample_count == 0 {
+        return Ok(());
+    }
 
-    // SAFETY: `out_pcm` was checked non-null above and caller guarantees valid writable storage.
-    unsafe {
-        *out_pcm = UrsulaPcmBuffer {
-            samples: samples_ptr,
-            sample_count,
-            sample_rate: res.sample_rate,
-            channels,
-        };
+    // SAFETY: `samples` is non-null, `sample_count > 0`, and caller guarantees valid writable
+    // storage for `sample_count` contiguous `f32` elements.
+    let slice = unsafe { std::slice::from_raw_parts_mut(samples, sample_count) };
+    if channels == 1 {
+        physics::apply_physics_sculpt(slice, sample_rate, &params);
+    } else {
+        let frames = sample_count / 2;
+        if frames > 0 {
+            let mut left = Vec::with_capacity(frames);
+            let mut right = Vec::with_capacity(frames);
+            for i in 0..frames {
+                left.push(slice[2 * i]);
+                right.push(slice[2 * i + 1]);
+            }
+            physics::apply_physics_sculpt(&mut left, sample_rate, &params);
+            physics::apply_physics_sculpt(&mut right, sample_rate, &params);
+            for i in 0..frames {
+                slice[2 * i] = left[i];
+                slice[2 * i + 1] = right[i];
+            }
+        }
     }
     Ok(())
 }
@@ -922,9 +1044,11 @@ pub extern "C" fn ursula_engine_sing_pcm(
         sing_pcm_inner(
             handle,
             singer_id,
-            lyrics,
-            midi_csv,
-            tempo,
+            ScoreInput::Lyrics {
+                lyrics,
+                midi_csv,
+                tempo,
+            },
             breath,
             tension,
             clean_studio,
@@ -957,8 +1081,127 @@ pub extern "C" fn ursula_engine_sing_pcm(
     }
 }
 
-/// Frees an [`UrsulaPcmBuffer`] populated by [`ursula_engine_sing_pcm`] and zeroes all fields
-/// so calling it with `NULL` or calling it twice is always a safe no-op.
+/// Low-latency single-note live MIDI / piano-key audition in RAM using the preloaded
+/// [`UrsulaEngineHandle`] (reusing `lora_vocoder_cache` and `preset_vault_cache`).
+///
+/// Builds a sustained single-note score (`midi` clamped `36.0..=96.0`, `dur_s` clamped
+/// `0.08..=6.0`, `vowel_ph` defaulting to `"aa"` when `NULL` or empty) and writes interleaved
+/// `f32` PCM in `[-1.0, 1.0]` into `out_pcm` (zeroed on error).
+/// Always release successful buffers with [`ursula_engine_free_pcm`].
+///
+/// Returns `0` (`URSULA_OK`) on success, or a negative error code with details in `err_buf`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn ursula_engine_play_note_pcm(
+    handle: *const UrsulaEngineHandle,
+    singer_id: u32,
+    vowel_ph: *const c_char,
+    midi: f32,
+    dur_s: f32,
+    breath: f32,
+    tension: f32,
+    clean_studio: f32,
+    chest: f32,
+    air: f32,
+    brightness: f32,
+    fry: f32,
+    seed: u64,
+    double_track: i32,
+    refine_steps: i32,
+    shell_path: *const c_char,
+    preset_id: *const c_char,
+    prompt: *const c_char,
+    out_pcm: *mut UrsulaPcmBuffer,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        clear_c_string(err_buf, err_cap);
+        sing_pcm_inner(
+            handle,
+            singer_id,
+            ScoreInput::PlayNote {
+                vowel_ph,
+                midi,
+                dur_s,
+            },
+            breath,
+            tension,
+            clean_studio,
+            chest,
+            air,
+            brightness,
+            fry,
+            seed,
+            double_track,
+            refine_steps,
+            shell_path,
+            preset_id,
+            prompt,
+            out_pcm,
+        )
+    }));
+
+    match result {
+        Ok(Ok(())) => URSULA_OK,
+        Ok(Err((code, msg))) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(err_buf, err_cap, &msg);
+            code
+        }
+        Err(_) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(
+                err_buf,
+                err_cap,
+                "internal panic in ursula_engine_play_note_pcm",
+            );
+            URSULA_ERR_PANIC
+        }
+    }
+}
+
+/// Applies zero-disk in-place physical acoustics sculpting (Dang–Honda piriform fossa
+/// antiformant, Levine–Schwinger lip radiation, envelope-following breath floor, and soft
+/// limiter) directly to an interleaved `f32` PCM buffer.
+///
+/// - `channels == 1` (mono): sculpts `samples[..sample_count]` directly in-place.
+/// - `channels == 2` (stereo): de-interleaves L/R (ignoring any trailing odd sample), applies
+///   [`physics::apply_physics_sculpt`] independently to L and R (preserving stereo phase), and
+///   re-interleaves in-place.
+/// - `preset_name`: `NULL`, `""`, or `"neutral"` is a bit-exact safe no-op returning `URSULA_OK`.
+/// - Unknown `preset_name` returns `URSULA_ERR_INVALID_ARG` with a descriptive message in `err_buf`.
+#[no_mangle]
+pub extern "C" fn ursula_physics_sculpt_pcm(
+    samples: *mut f32,
+    sample_count: usize,
+    sample_rate: u32,
+    channels: u32,
+    preset_name: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        clear_c_string(err_buf, err_cap);
+        physics_sculpt_pcm_inner(samples, sample_count, sample_rate, channels, preset_name)
+    }));
+
+    match result {
+        Ok(Ok(())) => URSULA_OK,
+        Ok(Err((code, msg))) => {
+            write_c_string(err_buf, err_cap, &msg);
+            code
+        }
+        Err(_) => {
+            write_c_string(err_buf, err_cap, "internal panic in ursula_physics_sculpt_pcm");
+            URSULA_ERR_PANIC
+        }
+    }
+}
+
+/// Frees an [`UrsulaPcmBuffer`] populated by [`ursula_engine_sing_pcm`] or
+/// [`ursula_engine_play_note_pcm`] and zeroes all fields so calling it with `NULL` or calling
+/// it twice is always a safe no-op.
 #[no_mangle]
 pub extern "C" fn ursula_engine_free_pcm(pcm: *mut UrsulaPcmBuffer) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -1733,5 +1976,405 @@ mod tests {
         ursula_engine_free_pcm(&mut pcm_stereo);
         assert!(pcm_stereo.samples.is_null());
         assert_eq!(pcm_stereo.sample_count, 0);
+    }
+
+    #[test]
+    fn test_ffi_physics_sculpt_pcm_mono_stereo_and_validation() {
+        let mut err = vec![0 as c_char; 256];
+        let sr = 48_000u32;
+        let neutral_c = CString::new("neutral").unwrap();
+        let empty_c = CString::new("").unwrap();
+        let operatic_c = CString::new("operatic_ring").unwrap();
+        let unknown_c = CString::new("not_a_real_preset").unwrap();
+
+        // 1. NULL safety and invalid arguments.
+        assert_eq!(
+            ursula_physics_sculpt_pcm(
+                ptr::null_mut(),
+                128,
+                sr,
+                1,
+                operatic_c.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        assert!(buf_to_string(&err).contains("NULL"));
+
+        let mut tiny = [0.25f32; 8];
+        assert_eq!(
+            ursula_physics_sculpt_pcm(
+                tiny.as_mut_ptr(),
+                tiny.len(),
+                0,
+                1,
+                operatic_c.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ursula_physics_sculpt_pcm(
+                tiny.as_mut_ptr(),
+                tiny.len(),
+                sr,
+                0,
+                operatic_c.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ursula_physics_sculpt_pcm(
+                tiny.as_mut_ptr(),
+                tiny.len(),
+                sr,
+                3,
+                operatic_c.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ursula_physics_sculpt_pcm(
+                tiny.as_mut_ptr(),
+                tiny.len(),
+                sr,
+                1,
+                unknown_c.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert!(buf_to_string(&err).contains("unknown physics preset"));
+
+        let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+        assert_eq!(
+            ursula_physics_sculpt_pcm(
+                tiny.as_mut_ptr(),
+                tiny.len(),
+                sr,
+                1,
+                bad_utf8.as_ptr() as *const c_char,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_UTF8
+        );
+
+        // 2. Build deterministic two-tone mono test signal (3.0 kHz + 4.6 kHz).
+        let n_frames = 1024usize;
+        let orig_mono: Vec<f32> = (0..n_frames)
+            .map(|i| {
+                let t = (i as f64) / (sr as f64);
+                (0.28 * (std::f64::consts::TAU * 3000.0 * t).sin()
+                    + 0.28 * (std::f64::consts::TAU * 4600.0 * t).sin()) as f32
+            })
+            .collect();
+
+        // NULL, "", and "neutral" must be bit-exact no-ops.
+        for preset_ptr in [ptr::null(), empty_c.as_ptr(), neutral_c.as_ptr()] {
+            let mut buf = orig_mono.clone();
+            let rc = ursula_physics_sculpt_pcm(
+                buf.as_mut_ptr(),
+                buf.len(),
+                sr,
+                1,
+                preset_ptr,
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(rc, URSULA_OK, "err={}", buf_to_string(&err));
+            assert_eq!(buf, orig_mono, "neutral/empty/NULL preset must be bit-exact");
+        }
+
+        // 3. Mono "operatic_ring" modifies signal cleanly and matches direct apply_physics_sculpt.
+        let mut mono_ffi = orig_mono.clone();
+        let rc_mono = ursula_physics_sculpt_pcm(
+            mono_ffi.as_mut_ptr(),
+            mono_ffi.len(),
+            sr,
+            1,
+            operatic_c.as_ptr(),
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_mono, URSULA_OK, "err={}", buf_to_string(&err));
+        assert!(mono_ffi.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        let mut mono_ref = orig_mono.clone();
+        let params = PhysicsSculptParams::from_preset("operatic_ring").unwrap();
+        physics::apply_physics_sculpt(&mut mono_ref, sr, &params);
+        assert_eq!(mono_ffi, mono_ref);
+        let mono_delta: f32 = orig_mono
+            .iter()
+            .zip(mono_ffi.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(mono_delta > 0.05, "operatic_ring must visibly sculpt mono buffer");
+
+        // 4. Stereo "operatic_ring" preserves independent L/R phase and leaves trailing odd sample intact.
+        let orig_right: Vec<f32> = (0..n_frames)
+            .map(|i| {
+                let t = (i as f64) / (sr as f64);
+                (0.24 * (std::f64::consts::TAU * 2200.0 * t).cos()
+                    + 0.24 * (std::f64::consts::TAU * 4600.0 * t).sin()) as f32
+            })
+            .collect();
+        let mut stereo_interleaved = Vec::with_capacity(n_frames * 2 + 1);
+        for i in 0..n_frames {
+            stereo_interleaved.push(orig_mono[i]);
+            stereo_interleaved.push(orig_right[i]);
+        }
+        let trailing_sentinel = 0.4242f32;
+        stereo_interleaved.push(trailing_sentinel);
+
+        // Neutral stereo must be bit-exact.
+        let mut stereo_neutral = stereo_interleaved.clone();
+        assert_eq!(
+            ursula_physics_sculpt_pcm(
+                stereo_neutral.as_mut_ptr(),
+                stereo_neutral.len(),
+                sr,
+                2,
+                neutral_c.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_OK
+        );
+        assert_eq!(stereo_neutral, stereo_interleaved);
+
+        // Operatic ring stereo must match independent mono L/R processing bit-exact.
+        let rc_stereo = ursula_physics_sculpt_pcm(
+            stereo_interleaved.as_mut_ptr(),
+            stereo_interleaved.len(),
+            sr,
+            2,
+            operatic_c.as_ptr(),
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_stereo, URSULA_OK, "err={}", buf_to_string(&err));
+        let mut right_ref = orig_right.clone();
+        physics::apply_physics_sculpt(&mut right_ref, sr, &params);
+        for i in 0..n_frames {
+            assert_eq!(stereo_interleaved[2 * i], mono_ref[i]);
+            assert_eq!(stereo_interleaved[2 * i + 1], right_ref[i]);
+        }
+        assert_eq!(
+            *stereo_interleaved.last().unwrap(),
+            trailing_sentinel,
+            "trailing odd stereo sample must be ignored untouched"
+        );
+    }
+
+    #[test]
+    fn test_ffi_play_note_pcm_null_and_live_synthesis() {
+        let engine = build_synthetic_engine_handle(None);
+        let mut err = vec![0 as c_char; 256];
+
+        // 1. NULL out_pcm -> URSULA_ERR_NULL_PTR.
+        assert_eq!(
+            ursula_engine_play_note_pcm(
+                &engine,
+                0,
+                ptr::null(),
+                60.0,
+                0.25,
+                0.2,
+                0.0,
+                1.0,
+                0.0,
+                0.25,
+                0.0,
+                0.0,
+                42,
+                0,
+                -1,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+
+        // 2. NULL handle zeroes stale out_pcm and returns URSULA_ERR_NULL_PTR.
+        let mut pcm = UrsulaPcmBuffer {
+            samples: ptr::NonNull::dangling().as_ptr(),
+            sample_count: 77,
+            sample_rate: 44_100,
+            channels: 2,
+        };
+        assert_eq!(
+            ursula_engine_play_note_pcm(
+                ptr::null(),
+                0,
+                ptr::null(),
+                60.0,
+                0.25,
+                0.2,
+                0.0,
+                1.0,
+                0.0,
+                0.25,
+                0.0,
+                0.0,
+                42,
+                0,
+                -1,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        assert!(pcm.samples.is_null());
+        assert_eq!(pcm.sample_count, 0);
+        assert_eq!(pcm.sample_rate, 0);
+        assert_eq!(pcm.channels, 0);
+
+        // 3. Non-finite midi / dur_s / unknown phoneme rejected cleanly.
+        assert_eq!(
+            ursula_engine_play_note_pcm(
+                &engine,
+                0,
+                ptr::null(),
+                f32::NAN,
+                0.25,
+                0.2,
+                0.0,
+                1.0,
+                0.0,
+                0.25,
+                0.0,
+                0.0,
+                42,
+                0,
+                -1,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        let bad_ph = CString::new("xyzzy").unwrap();
+        assert_eq!(
+            ursula_engine_play_note_pcm(
+                &engine,
+                0,
+                bad_ph.as_ptr(),
+                60.0,
+                0.25,
+                0.2,
+                0.0,
+                1.0,
+                0.0,
+                0.25,
+                0.0,
+                0.0,
+                42,
+                0,
+                -1,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+
+        // 4. Live mono single-note (NULL vowel_ph -> "aa", clamped midi/dur_s).
+        let mut pcm_mono = UrsulaPcmBuffer::empty();
+        let rc_mono = ursula_engine_play_note_pcm(
+            &engine,
+            0,
+            ptr::null(),
+            12.0,  // clamped to 36.0
+            0.01,  // clamped to 0.08
+            0.2,
+            0.0,
+            1.0,
+            0.0,
+            0.25,
+            0.0,
+            0.0,
+            42,
+            0,
+            -1,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            &mut pcm_mono,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_mono, URSULA_OK, "err={}", buf_to_string(&err));
+        assert_eq!(pcm_mono.channels, 1);
+        assert_eq!(pcm_mono.sample_rate, 48_000);
+        assert!(pcm_mono.sample_count > 0 && !pcm_mono.samples.is_null());
+        unsafe {
+            let s = std::slice::from_raw_parts(pcm_mono.samples, pcm_mono.sample_count);
+            assert!(s.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+        }
+        ursula_engine_free_pcm(&mut pcm_mono);
+        assert!(pcm_mono.samples.is_null());
+        assert_eq!(pcm_mono.sample_count, 0);
+
+        // 5. Live stereo double_track single-note with explicit phoneme syllable.
+        let vowel = CString::new("sh aa").unwrap();
+        let mut pcm_stereo = UrsulaPcmBuffer::empty();
+        let rc_stereo = ursula_engine_play_note_pcm(
+            &engine,
+            0,
+            vowel.as_ptr(),
+            64.0,
+            0.22,
+            0.2,
+            0.1,
+            1.0,
+            0.1,
+            0.25,
+            0.05,
+            0.0,
+            99,
+            1,
+            1,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            &mut pcm_stereo,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_stereo, URSULA_OK, "err={}", buf_to_string(&err));
+        assert_eq!(pcm_stereo.channels, 2);
+        assert_eq!(pcm_stereo.sample_rate, 48_000);
+        assert!(pcm_stereo.sample_count > 0 && pcm_stereo.sample_count % 2 == 0);
+        assert!(!pcm_stereo.samples.is_null());
+        unsafe {
+            let s = std::slice::from_raw_parts(pcm_stereo.samples, pcm_stereo.sample_count);
+            assert!(s.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+        }
+        ursula_engine_free_pcm(&mut pcm_stereo);
+        assert!(pcm_stereo.samples.is_null());
+        assert_eq!(pcm_stereo.sample_count, 0);
+        // Double-free safety.
+        ursula_engine_free_pcm(&mut pcm_stereo);
     }
 }

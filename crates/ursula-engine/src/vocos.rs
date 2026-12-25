@@ -11,6 +11,11 @@
 //!     before unit-phasor normalization to prevent high-band phase blowup.
 //!   - `FLAG_NOISE_RESIDUAL_WEIGHT = 1 << 1`: power-conserving raised-cosine ceiling blend
 //!     `w_h = sqrt(alpha * mask_cov)`, `w_n = sqrt(1 - alpha * mask_cov)`.
+//!   - `FLAG_LF_CARRIER = 1 << 2`: analytic Fant LF glottal spectral tilt
+//!     `1 / (h * sqrt(1 + (h / h_knee)^2))` (unit-RMS normalized) instead of flat `1 / sqrt(h)`.
+//!   - `FLAG_PHASE_MOD_NOISE = 1 << 3`: glottal open-phase synchronous modulation of `s_noise`
+//!     on voiced frames (`env(phi) = 0.35 + 0.65 * (0.5 - 0.5 * cos(phi))`, RMS-normalized;
+//!     unvoiced frames keep `env = 1.0`).
 //! - Exact sequential weights (`f16` weights decoded to `f32`, `f32` biases/LN/gamma/stats):
 //!   1. `mel_mean [n_mels]` (f32), `mel_std [n_mels]` (f32)
 //!   2. `embed_conv`: `Conv1d(in_channels -> dim, k=embed_kernel, pad=embed_kernel/2)`
@@ -47,6 +52,12 @@ pub const FLAG_CARRIER_COVERAGE_MASK: u32 = 1 << 0;
 /// Enable power-conserving harmonic/noise residual weighting using raised-cosine coverage mask
 /// (`w_h = sqrt(alpha * mask_cov)`, `w_n = sqrt(1 - alpha * mask_cov)`).
 pub const FLAG_NOISE_RESIDUAL_WEIGHT: u32 = 1 << 1;
+/// Enable analytic Fant LF glottal spectral tilt (`1 / (h * sqrt(1 + (h / h_knee)^2))`,
+/// unit-RMS normalized) for the harmonic carrier instead of flat `1 / sqrt(h)`.
+pub const FLAG_LF_CARRIER: u32 = 1 << 2;
+/// Enable glottal open-phase synchronous modulation of `s_noise` on voiced frames
+/// (`env(phi) = 0.35 + 0.65 * (0.5 - 0.5 * cos(phi))`, RMS-normalized; unvoiced frames keep `1.0`).
+pub const FLAG_PHASE_MOD_NOISE: u32 = 1 << 3;
 
 /// Magic header for self-verifying FP16 Rank-r LoRA adapter containers (`URSLORA1`).
 pub const URSLORA1_MAGIC: &[u8; 8] = b"URSLORA1";
@@ -65,6 +76,13 @@ pub const URSLORA1_LAYER_PWCONV2: u32 = 1;
 
 const HARMONIC_LEAKAGE_FLOOR_RATIO: f32 = 1e-3;
 const DEFAULT_COVERAGE_FADE_HZ: f32 = 500.0;
+/// Analytic Fant LF glottal spectral tilt return-phase knee harmonic (`-6 dB/oct` -> `-12 dB/oct`).
+const LF_CARRIER_H_KNEE: f32 = 4.0;
+const PHASE_MOD_BASE: f32 = 0.35;
+const PHASE_MOD_DEPTH: f32 = 0.65;
+/// Exact energy normalization `1 / sqrt(E[(0.35 + 0.65 * (0.5 - 0.5 * cos(phi)))^2])`
+/// where `E = 0.675^2 + 0.5 * 0.325^2 = 0.5084375`.
+const PHASE_MOD_RMS_NORM: f32 = 1.402_430_1_f32;
 
 /// Exact 64-byte `VOXVOC01` header (`<8s14I`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1375,7 +1393,109 @@ fn phasor_ladder_scalar_sample(c1: f32, s1: f32, h_max: usize, inv_sqrt_h: &[f32
     acc
 }
 
+/// Precompute per-harmonic carrier amplitudes for `h = 1..=n_harm`:
+/// - `use_lf == false`: exact legacy flat `1 / sqrt(h)`.
+/// - `use_lf == true`: analytic Fant LF glottal spectral tilt `1 / (h * sqrt(1 + (h / h_knee)^2))`
+///   normalized to unit carrier RMS (`sqrt(0.5 * sum(w_h^2)) == 1.0`).
+fn build_harmonic_weights(n_harm: usize, use_lf: bool) -> Vec<f32> {
+    if !use_lf {
+        return (1..=n_harm).map(|h| 1.0f32 / (h as f32).sqrt()).collect();
+    }
+    let mut raw = Vec::with_capacity(n_harm);
+    let mut sum_sq = 0.0f64;
+    let h_knee = LF_CARRIER_H_KNEE as f64;
+    for h in 1..=n_harm {
+        let hf = h as f64;
+        let ratio = hf / h_knee;
+        let w = 1.0 / (hf * (1.0 + ratio * ratio).sqrt());
+        sum_sq += w * w;
+        raw.push(w);
+    }
+    let scale = if sum_sq > 0.0 {
+        (2.0 / sum_sq).sqrt()
+    } else {
+        0.0
+    };
+    raw.into_iter().map(|w| (w * scale) as f32).collect()
+}
+
+/// Modulate `noise` synchronously with the glottal open phase on voiced frames (`f0_hz[t] > 40.0`),
+/// leaving unvoiced frames (`f0_hz[t] <= 40.0`) bit-exact unchanged (`env = 1.0`).
+fn apply_phase_mod_noise(
+    f0_hz: &[f32],
+    hop: usize,
+    sample_rate: usize,
+    noise: &[f32],
+    out: &mut [f32],
+) {
+    let t_frames = f0_hz.len();
+    let n_samples = noise.len();
+    debug_assert_eq!(out.len(), n_samples);
+    if n_samples == 0 || t_frames == 0 || hop == 0 || sample_rate == 0 {
+        out.copy_from_slice(noise);
+        return;
+    }
+    let sr = sample_rate as f64;
+    let hop_f = hop as f64;
+    let max_idx = (t_frames - 1) as f64;
+    let mut cycles = 0.0f64;
+
+    for n in 0..n_samples {
+        let frame_idx = (n / hop).min(t_frames - 1);
+        let f0_frame = f0_hz[frame_idx];
+        let (f0_up, c1, _s1) =
+            eval_f0_and_base_phasor(f0_hz, n, hop_f, max_idx, sr, &mut cycles);
+        if !cycles.is_finite() {
+            cycles = 0.0;
+        }
+        if f0_frame.is_finite()
+            && f0_frame > 40.0
+            && f0_up.is_finite()
+            && f0_up > 40.0
+            && c1.is_finite()
+        {
+            let env = (PHASE_MOD_BASE + PHASE_MOD_DEPTH * (0.5 - 0.5 * c1)) * PHASE_MOD_RMS_NORM;
+            out[n] = if env.is_finite() {
+                noise[n] * env
+            } else {
+                noise[n]
+            };
+        } else {
+            out[n] = noise[n];
+        }
+    }
+}
+
 #[cfg(any(not(target_arch = "aarch64"), test))]
+fn generate_harmonic_carrier_scalar_with_weights(
+    f0_hz: &[f32],
+    hop: usize,
+    sample_rate: usize,
+    weights: &[f32],
+    out: &mut [f32],
+) {
+    let t_frames = f0_hz.len();
+    let n_harm = weights.len();
+    let n_samples = t_frames * hop;
+    assert_eq!(out.len(), n_samples);
+    if n_samples == 0 || n_harm == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let sr = sample_rate as f64;
+    let hop_f = hop as f64;
+    let max_idx = (t_frames - 1) as f64;
+
+    let mut cycles = 0.0f64;
+    for (n, dst) in out.iter_mut().enumerate() {
+        let (f0_up, c1, s1) =
+            eval_f0_and_base_phasor(f0_hz, n, hop_f, max_idx, sr, &mut cycles);
+        let h_max = harmonic_limit(f0_up, n_harm);
+        *dst = phasor_ladder_scalar_sample(c1, s1, h_max, weights);
+    }
+}
+
+#[cfg(test)]
 fn generate_harmonic_carrier_scalar(
     f0_hz: &[f32],
     hop: usize,
@@ -1383,37 +1503,21 @@ fn generate_harmonic_carrier_scalar(
     n_harm: usize,
     out: &mut [f32],
 ) {
-    let t_frames = f0_hz.len();
-    let n_samples = t_frames * hop;
-    assert_eq!(out.len(), n_samples);
-    if n_samples == 0 || n_harm == 0 {
-        out.fill(0.0);
-        return;
-    }
-    let sr = sample_rate as f64;
-    let hop_f = hop as f64;
-    let max_idx = (t_frames - 1) as f64;
-    let inv_sqrt_h: Vec<f32> = (1..=n_harm).map(|h| 1.0f32 / (h as f32).sqrt()).collect();
-
-    let mut cycles = 0.0f64;
-    for (n, dst) in out.iter_mut().enumerate() {
-        let (f0_up, c1, s1) =
-            eval_f0_and_base_phasor(f0_hz, n, hop_f, max_idx, sr, &mut cycles);
-        let h_max = harmonic_limit(f0_up, n_harm);
-        *dst = phasor_ladder_scalar_sample(c1, s1, h_max, &inv_sqrt_h);
-    }
+    let weights = build_harmonic_weights(n_harm, false);
+    generate_harmonic_carrier_scalar_with_weights(f0_hz, hop, sample_rate, &weights, out);
 }
 
 #[cfg(target_arch = "aarch64")]
-fn generate_harmonic_carrier_neon(
+fn generate_harmonic_carrier_neon_with_weights(
     f0_hz: &[f32],
     hop: usize,
     sample_rate: usize,
-    n_harm: usize,
+    weights: &[f32],
     out: &mut [f32],
 ) {
     use std::arch::aarch64::*;
     let t_frames = f0_hz.len();
+    let n_harm = weights.len();
     let n_samples = t_frames * hop;
     assert_eq!(out.len(), n_samples);
     if n_samples == 0 || n_harm == 0 {
@@ -1423,7 +1527,6 @@ fn generate_harmonic_carrier_neon(
     let sr = sample_rate as f64;
     let hop_f = hop as f64;
     let max_idx = (t_frames - 1) as f64;
-    let inv_sqrt_h: Vec<f32> = (1..=n_harm).map(|h| 1.0f32 / (h as f32).sqrt()).collect();
 
     let mut cycles = 0.0f64;
     let mut n = 0usize;
@@ -1453,7 +1556,7 @@ fn generate_harmonic_carrier_neon(
         if h_min == 0 {
             for lane in 0..4 {
                 out[n + lane] =
-                    phasor_ladder_scalar_sample(c_arr[lane], s_arr[lane], hm_arr[lane], &inv_sqrt_h);
+                    phasor_ladder_scalar_sample(c_arr[lane], s_arr[lane], hm_arr[lane], weights);
             }
             n += 4;
             continue;
@@ -1461,16 +1564,16 @@ fn generate_harmonic_carrier_neon(
 
         // SAFETY: NEON is architecturally mandatory on `aarch64`. `c_arr` and `s_arr` are
         // initialized 4-element `f32` stack arrays. `1 <= h_min <= h_max_any <= n_harm ==
-        // inv_sqrt_h.len()`, so `inv_sqrt_h[0]` and `inv_sqrt_h[1..h_min]` are strictly in bounds.
+        // weights.len()`, so `weights[0]` and `weights[1..h_min]` are strictly in bounds.
         // `n + 4 <= n_samples == out.len()`, so `out.as_mut_ptr().add(n)` has 4 valid writable floats.
         unsafe {
             let c1 = vld1q_f32(c_arr.as_ptr());
             let s1 = vld1q_f32(s_arr.as_ptr());
             let mut zr = c1;
             let mut zi = s1;
-            let mut acc = vmulq_n_f32(zi, inv_sqrt_h[0]);
+            let mut acc = vmulq_n_f32(zi, weights[0]);
 
-            for &amp in &inv_sqrt_h[1..h_min] {
+            for &amp in &weights[1..h_min] {
                 let nzr = vfmsq_f32(vmulq_f32(zr, c1), zi, s1);
                 let nzi = vfmaq_f32(vmulq_f32(zr, s1), zi, c1);
                 zr = nzr;
@@ -1490,7 +1593,7 @@ fn generate_harmonic_carrier_neon(
                     let mut ci = zi_a[lane];
                     let cl = c_arr[lane];
                     let sl = s_arr[lane];
-                    for &amp in &inv_sqrt_h[h_min..hm_arr[lane]] {
+                    for &amp in &weights[h_min..hm_arr[lane]] {
                         let ncr = cr * cl - ci * sl;
                         let nci = cr * sl + ci * cl;
                         cr = ncr;
@@ -1509,9 +1612,21 @@ fn generate_harmonic_carrier_neon(
     while n < n_samples {
         let (f0_up, c1, s1) = eval_f0_and_base_phasor(f0_hz, n, hop_f, max_idx, sr, &mut cycles);
         let h_max = harmonic_limit(f0_up, n_harm);
-        out[n] = phasor_ladder_scalar_sample(c1, s1, h_max, &inv_sqrt_h);
+        out[n] = phasor_ladder_scalar_sample(c1, s1, h_max, weights);
         n += 1;
     }
+}
+
+#[cfg(all(target_arch = "aarch64", test))]
+fn generate_harmonic_carrier_neon(
+    f0_hz: &[f32],
+    hop: usize,
+    sample_rate: usize,
+    n_harm: usize,
+    out: &mut [f32],
+) {
+    let weights = build_harmonic_weights(n_harm, false);
+    generate_harmonic_carrier_neon_with_weights(f0_hz, hop, sample_rate, &weights, out);
 }
 
 /// Smooth raised-cosine harmonic coverage mask for `VOXVOC02` `FLAG_NOISE_RESIDUAL_WEIGHT`.
@@ -1871,9 +1986,23 @@ impl VoxVocosModel {
         out
     }
 
+    /// Return a cloned `VoxVocosModel` with `header.flags` set to `flags`, leaving `self` untouched.
+    pub fn with_flags(&self, flags: u32) -> Self {
+        let mut cloned = self.clone();
+        cloned.header.flags = flags;
+        cloned
+    }
+
+    /// Update `header.flags` in place (e.g. to toggle `FLAG_LF_CARRIER | FLAG_PHASE_MOD_NOISE`).
+    pub fn set_flags(&mut self, flags: u32) {
+        self.header.flags = flags;
+    }
+
     /// Exact `CarrierGen` harmonic excitation waveform `s_harm` of length `T * hop_length`.
     /// Uses an `aarch64` NEON `f32x4` complex phasor ladder (seeded from exact `f64` `(cos φ, sin φ)`
     /// per sample) with portable scalar fallback, supporting arbitrary `n_harmonics` (`16`, `64`, `256+`).
+    /// When `FLAG_LF_CARRIER` is set, uses analytic Fant LF glottal spectral tilt weights
+    /// normalized to unit RMS instead of flat `1 / sqrt(h)`.
     pub fn generate_harmonic_carrier(&self, f0_hz: &[f32]) -> Vec<f32> {
         let t_frames = f0_hz.len();
         let hop = self.header.hop_length;
@@ -1882,27 +2011,54 @@ impl VoxVocosModel {
         if n_samples == 0 || self.header.n_harmonics == 0 {
             return s_harm;
         }
+        let use_lf = (self.header.flags & FLAG_LF_CARRIER) != 0;
+        let weights = build_harmonic_weights(self.header.n_harmonics, use_lf);
         #[cfg(target_arch = "aarch64")]
         {
-            generate_harmonic_carrier_neon(
+            generate_harmonic_carrier_neon_with_weights(
                 f0_hz,
                 hop,
                 self.header.sample_rate,
-                self.header.n_harmonics,
+                &weights,
                 &mut s_harm,
             );
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            generate_harmonic_carrier_scalar(
+            generate_harmonic_carrier_scalar_with_weights(
                 f0_hz,
                 hop,
                 self.header.sample_rate,
-                self.header.n_harmonics,
+                &weights,
                 &mut s_harm,
             );
         }
         s_harm
+    }
+
+    /// Apply glottal open-phase synchronous modulation to noise excitation `noise` when
+    /// `FLAG_PHASE_MOD_NOISE` is set; returns an exact copy when the flag is clear.
+    pub fn modulate_noise_carrier(&self, f0_hz: &[f32], noise: &[f32]) -> Result<Vec<f32>, String> {
+        let hop = self.header.hop_length;
+        let expected = f0_hz
+            .len()
+            .checked_mul(hop)
+            .ok_or_else(|| "noise carrier length overflow".to_string())?;
+        if noise.len() != expected {
+            return Err(format!(
+                "noise length {} != n_frames({}) * hop_length({}) = {}",
+                noise.len(),
+                f0_hz.len(),
+                hop,
+                expected
+            ));
+        }
+        if (self.header.flags & FLAG_PHASE_MOD_NOISE) == 0 {
+            return Ok(noise.to_vec());
+        }
+        let mut modulated = vec![0.0f32; noise.len()];
+        apply_phase_mod_noise(f0_hz, hop, self.header.sample_rate, noise, &mut modulated);
+        Ok(modulated)
     }
 
     /// Vocode channel-major log-mel `[n_mels, T]` and `f0_hz [T]` using deterministic PRNG noise.
@@ -2025,6 +2181,7 @@ impl VoxVocosModel {
 
         let use_coverage_mask = (self.header.flags & FLAG_CARRIER_COVERAGE_MASK) != 0;
         let use_noise_residual = (self.header.flags & FLAG_NOISE_RESIDUAL_WEIGHT) != 0;
+        let use_phase_mod_noise = (self.header.flags & FLAG_PHASE_MOD_NOISE) != 0;
         let harm_floor = if use_coverage_mask {
             Some(HARMONIC_LEAKAGE_FLOOR_RATIO)
         } else {
@@ -2036,12 +2193,21 @@ impl VoxVocosModel {
             stft_unit_phasor_frame_major(&s_harm, n_fft, hop, t_frames, &window, &plan, harm_floor);
 
         let generated_noise;
-        let s_noise: &[f32] = if let Some(n) = noise_override {
+        let s_noise_raw: &[f32] = if let Some(n) = noise_override {
             n
         } else {
             let mut rng = Rng::new(seed);
             generated_noise = (0..n_samples).map(|_| rng.randn()).collect::<Vec<f32>>();
             &generated_noise
+        };
+        let modulated_noise;
+        let s_noise: &[f32] = if use_phase_mod_noise {
+            let mut buf = vec![0.0f32; n_samples];
+            apply_phase_mod_noise(f0_hz, hop, self.header.sample_rate, s_noise_raw, &mut buf);
+            modulated_noise = buf;
+            &modulated_noise
+        } else {
+            s_noise_raw
         };
         let (un_re, un_im) =
             stft_unit_phasor_frame_major(s_noise, n_fft, hop, t_frames, &window, &plan, None);
@@ -3401,6 +3567,262 @@ mod tests {
         assert_eq!(
             w3.w_kc_all[0].to_bits(),
             model.blocks[0].dwconv.weight[0].to_bits()
+        );
+    }
+
+    #[test]
+    fn test_voxvoc02_lf_carrier_and_phase_mod_noise_flags() {
+        assert_eq!(FLAG_LF_CARRIER, 1 << 2);
+        assert_eq!(FLAG_PHASE_MOD_NOISE, 1 << 3);
+
+        let base_flags = FLAG_CARRIER_COVERAGE_MASK | FLAG_NOISE_RESIDUAL_WEIGHT;
+        assert_eq!(base_flags, 3);
+        let all_flags = base_flags | FLAG_LF_CARRIER | FLAG_PHASE_MOD_NOISE;
+
+        let base = make_synthetic_vocos(base_flags, 0);
+        let n_frames = 16usize;
+        let mut mel = vec![-4.5f32; base.header.n_mels * n_frames];
+        for m in 0..base.header.n_mels {
+            for t in 0..n_frames {
+                mel[m * n_frames + t] = -5.0 + 0.03 * (m as f32) + 0.12 * (t as f32).sin();
+            }
+        }
+        let f0_mixed: Vec<f32> = (0..n_frames)
+            .map(|t| if t < 3 { 0.0 } else { 220.0 })
+            .collect();
+
+        // (a) Bit-exact backward compatibility for flags == 3 (and flags == 0)
+        let wav_flags3 = base.vocode(&mel, &f0_mixed, 77).expect("flags=3 vocode");
+        let mut toggled = base.with_flags(all_flags);
+        assert_eq!(toggled.header.flags, all_flags);
+        assert_eq!(base.header.flags, base_flags, "with_flags must not mutate base");
+        toggled.set_flags(base_flags);
+        let wav_flags3_restored = toggled
+            .vocode(&mel, &f0_mixed, 77)
+            .expect("restored flags=3 vocode");
+        assert_eq!(
+            max_abs_diff(&wav_flags3, &wav_flags3_restored),
+            0.0,
+            "flags==3 output must be bit-exact identical"
+        );
+        for (i, (&a, &b)) in wav_flags3.iter().zip(wav_flags3_restored.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "flags==3 bit mismatch at sample {i}");
+        }
+
+        // Verify legacy flat carrier matches generate_harmonic_carrier bit-for-bit when FLAG_LF_CARRIER is off
+        let flat_from_model = base.generate_harmonic_carrier(&f0_mixed);
+        let mut flat_legacy = vec![0.0f32; f0_mixed.len() * base.header.hop_length];
+        #[cfg(target_arch = "aarch64")]
+        generate_harmonic_carrier_neon(
+            &f0_mixed,
+            base.header.hop_length,
+            base.header.sample_rate,
+            base.header.n_harmonics,
+            &mut flat_legacy,
+        );
+        #[cfg(not(target_arch = "aarch64"))]
+        generate_harmonic_carrier_scalar(
+            &f0_mixed,
+            base.header.hop_length,
+            base.header.sample_rate,
+            base.header.n_harmonics,
+            &mut flat_legacy,
+        );
+        assert_eq!(
+            max_abs_diff(&flat_from_model, &flat_legacy),
+            0.0,
+            "flags==3 carrier must be bit-exact identical to legacy flat carrier"
+        );
+
+        // Serialization round-trip preserves new flags with VOXVOC02 magic and 0 extra weight bytes
+        let base_bytes = base.to_bytes();
+        let all_model = base.with_flags(all_flags);
+        let all_bytes = all_model.to_bytes();
+        assert_eq!(&all_bytes[0..8], VOXVOC02_MAGIC);
+        assert_eq!(all_bytes.len(), base_bytes.len(), "new flags must add 0 extra bytes");
+        let reloaded = VoxVocosModel::from_bytes(&all_bytes).expect("reload all_flags model");
+        assert_eq!(reloaded.header.flags, all_flags);
+
+        // (b) FLAG_LF_CARRIER: finite, unit-RMS normalized, strictly steeper HF rolloff than 1/sqrt(h)
+        let mut carrier_model = make_synthetic_vocos(base_flags, 0);
+        carrier_model.header.hop_length = 240;
+        carrier_model.header.n_fft = 1024;
+        carrier_model.header.sample_rate = 48_000;
+        carrier_model.header.n_harmonics = 16;
+        let lf_model = carrier_model.with_flags(base_flags | FLAG_LF_CARRIER);
+
+        let f0_const = vec![220.0f32; 24]; // 5760 samples = 120 ms (~26.4 glottal cycles)
+        let c_flat = carrier_model.generate_harmonic_carrier(&f0_const);
+        let c_lf = lf_model.generate_harmonic_carrier(&f0_const);
+        assert!(c_lf.iter().all(|v| v.is_finite()), "LF carrier must be strictly finite");
+
+        // Verify scalar vs NEON parity for LF carrier weights
+        #[cfg(target_arch = "aarch64")]
+        {
+            let lf_w = build_harmonic_weights(carrier_model.header.n_harmonics, true);
+            let mut c_lf_scalar = vec![0.0f32; c_lf.len()];
+            generate_harmonic_carrier_scalar_with_weights(
+                &f0_const,
+                carrier_model.header.hop_length,
+                carrier_model.header.sample_rate,
+                &lf_w,
+                &mut c_lf_scalar,
+            );
+            assert!(
+                max_abs_diff(&c_lf, &c_lf_scalar) < 1e-5,
+                "LF carrier NEON vs scalar parity exceeded 1e-5"
+            );
+        }
+
+        let rms_lf = (c_lf.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+            / (c_lf.len() as f64))
+            .sqrt();
+        assert!(
+            (rms_lf - 1.0).abs() < 0.05,
+            "LF carrier should be unit-RMS normalized, got rms={rms_lf:.4}"
+        );
+
+        let n_fft = 1024usize;
+        let win = hann_window_periodic(n_fft);
+        let start = 2048usize;
+        let mut frame_flat = vec![0.0f32; n_fft];
+        let mut frame_lf = vec![0.0f32; n_fft];
+        for i in 0..n_fft {
+            frame_flat[i] = c_flat[start + i] * win[i];
+            frame_lf[i] = c_lf[start + i] * win[i];
+        }
+        let (re_flat, im_flat) = rfft(&frame_flat);
+        let (re_lf, im_lf) = rfft(&frame_lf);
+        let bin_hz = 48_000.0f32 / (n_fft as f32);
+        let hf_ratio = |re: &[f32], im: &[f32]| -> f64 {
+            let mut e_low = 0.0f64;
+            let mut e_high = 0.0f64;
+            for k in 1..re.len() {
+                let f = (k as f32) * bin_hz;
+                let p = (re[k] as f64).powi(2) + (im[k] as f64).powi(2);
+                if f <= 1200.0 {
+                    e_low += p;
+                } else if f <= 4000.0 {
+                    e_high += p;
+                }
+            }
+            e_high / e_low.max(1e-12)
+        };
+        let hf_ratio_flat = hf_ratio(&re_flat, &im_flat);
+        let hf_ratio_lf = hf_ratio(&re_lf, &im_lf);
+        let lf_tilt_delta_db = 10.0 * (hf_ratio_lf / hf_ratio_flat).log10();
+        assert!(
+            hf_ratio_lf < hf_ratio_flat && lf_tilt_delta_db < -10.0,
+            "FLAG_LF_CARRIER must have strictly steeper HF rolloff (flat={hf_ratio_flat:.4}, lf={hf_ratio_lf:.4}, delta={lf_tilt_delta_db:.2} dB)"
+        );
+
+        // (c) FLAG_PHASE_MOD_NOISE: voiced cyclic modulation (> 4 dB open vs closed) + unvoiced unchanged
+        let pm_model = carrier_model.with_flags(base_flags | FLAG_PHASE_MOD_NOISE);
+        let f0_voiced = vec![220.0f32; 40]; // 9600 samples (~44 glottal cycles)
+        let n_voiced = f0_voiced.len() * pm_model.header.hop_length;
+        let mut rng = Rng::new(12345);
+        let raw_noise: Vec<f32> = (0..n_voiced).map(|_| rng.randn()).collect();
+
+        // Flag off -> bit-exact unchanged
+        let unmod_off = carrier_model
+            .modulate_noise_carrier(&f0_voiced, &raw_noise)
+            .expect("flag-off modulate_noise_carrier");
+        assert_eq!(max_abs_diff(&raw_noise, &unmod_off), 0.0);
+
+        // Flag on + voiced -> RMS matches stationary noise, open-phase RMS > closed-phase RMS by > 4 dB
+        let mod_voiced = pm_model
+            .modulate_noise_carrier(&f0_voiced, &raw_noise)
+            .expect("voiced modulate_noise_carrier");
+        assert!(mod_voiced.iter().all(|v| v.is_finite()));
+        let rms_raw = (raw_noise.iter().map(|&v| (v as f64).powi(2)).sum::<f64>()
+            / (n_voiced as f64))
+            .sqrt();
+        let rms_mod = (mod_voiced.iter().map(|&v| (v as f64).powi(2)).sum::<f64>()
+            / (n_voiced as f64))
+            .sqrt();
+        assert!(
+            (rms_mod / rms_raw - 1.0).abs() < 0.05,
+            "phase-mod noise must preserve stationary RMS (raw={rms_raw:.4}, mod={rms_mod:.4})"
+        );
+
+        let mut cycles = 0.0f64;
+        let hop_f = pm_model.header.hop_length as f64;
+        let max_idx = (f0_voiced.len() - 1) as f64;
+        let sr = pm_model.header.sample_rate as f64;
+        let mut open_sq = 0.0f64;
+        let mut open_n = 0usize;
+        let mut closed_sq = 0.0f64;
+        let mut closed_n = 0usize;
+        for (n, &sample) in mod_voiced.iter().enumerate() {
+            let (_f0_up, c1, _s1) =
+                eval_f0_and_base_phasor(&f0_voiced, n, hop_f, max_idx, sr, &mut cycles);
+            if c1 <= 0.0 {
+                open_sq += (sample as f64).powi(2);
+                open_n += 1;
+            } else {
+                closed_sq += (sample as f64).powi(2);
+                closed_n += 1;
+            }
+        }
+        let rms_open = (open_sq / (open_n as f64)).sqrt();
+        let rms_closed = (closed_sq / (closed_n as f64)).sqrt();
+        let phase_mod_db = 20.0 * (rms_open / rms_closed).log10();
+        assert!(
+            phase_mod_db > 4.0,
+            "open-phase RMS must exceed closed-phase RMS by > 4 dB (got {phase_mod_db:.2} dB)"
+        );
+
+        // Flag on + unvoiced (f0 == 0) -> bit-exact unchanged (max_abs_diff == 0.0)
+        let f0_unvoiced = vec![0.0f32; 40];
+        let mod_unvoiced = pm_model
+            .modulate_noise_carrier(&f0_unvoiced, &raw_noise)
+            .expect("unvoiced modulate_noise_carrier");
+        assert_eq!(
+            max_abs_diff(&raw_noise, &mod_unvoiced),
+            0.0,
+            "unvoiced frames must remain bit-exact unchanged under FLAG_PHASE_MOD_NOISE"
+        );
+        let f0_zero_short = vec![0.0f32; n_frames];
+        let wav_uv_base = base
+            .vocode(&mel, &f0_zero_short, 77)
+            .expect("unvoiced base vocode");
+        let wav_uv_pm = base
+            .with_flags(base_flags | FLAG_PHASE_MOD_NOISE)
+            .vocode(&mel, &f0_zero_short, 77)
+            .expect("unvoiced pm vocode");
+        assert_eq!(
+            max_abs_diff(&wav_uv_base, &wav_uv_pm),
+            0.0,
+            "full vocode on unvoiced frames must be bit-exact unchanged under FLAG_PHASE_MOD_NOISE"
+        );
+
+        // (d) Full VoxVocosModel forward pass with flags = 3 | FLAG_LF_CARRIER | FLAG_PHASE_MOD_NOISE
+        let wav_lf_only = base
+            .with_flags(base_flags | FLAG_LF_CARRIER)
+            .vocode(&mel, &f0_mixed, 77)
+            .expect("LF-only vocode");
+        let wav_pm_only = base
+            .with_flags(base_flags | FLAG_PHASE_MOD_NOISE)
+            .vocode(&mel, &f0_mixed, 77)
+            .expect("PM-only vocode");
+        let wav_all = all_model
+            .vocode(&mel, &f0_mixed, 77)
+            .expect("all_flags vocode");
+        assert_eq!(wav_all.len(), wav_flags3.len());
+        assert!(
+            wav_all.iter().all(|v| v.is_finite() && v.abs() <= 0.999),
+            "all_flags vocode output must be finite and bounded in [-0.999, 0.999]"
+        );
+        let diff_lf = max_abs_diff(&wav_flags3, &wav_lf_only);
+        let diff_pm = max_abs_diff(&wav_flags3, &wav_pm_only);
+        let diff_all = max_abs_diff(&wav_flags3, &wav_all);
+        assert!(diff_lf > 1e-4, "FLAG_LF_CARRIER must alter vocode output (diff={diff_lf})");
+        assert!(diff_pm > 1e-4, "FLAG_PHASE_MOD_NOISE must alter vocode output (diff={diff_pm})");
+        assert!(diff_all > 1e-4, "combined flags must alter vocode output (diff={diff_all})");
+
+        eprintln!(
+            "VOXVOC02 LF+PhaseMod metrics: lf_rms={rms_lf:.4}, hf_ratio_flat={hf_ratio_flat:.4}, hf_ratio_lf={hf_ratio_lf:.4} ({lf_tilt_delta_db:+.2} dB), phase_mod_open_vs_closed={phase_mod_db:+.2} dB (rms_ratio={:.4}), vocode_diff(lf={diff_lf:.5}, pm={diff_pm:.5}, both={diff_all:.5})",
+            rms_mod / rms_raw
         );
     }
 }

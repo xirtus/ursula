@@ -159,6 +159,58 @@ struct ContentView: View {
 
             Spacer()
 
+            // Compact Studio I/O Toolbar Buttons (.oscore Import & .wav Export)
+            HStack(spacing: 6) {
+                Button {
+                    openOscoreFilePicker()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("Open .oscore")
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    }
+                    .foregroundStyle(.white.opacity(0.88))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.white.opacity(0.08), in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help("Import lyrics and MIDI melody from an OpenSing .oscore YAML/JSON file")
+
+                Button {
+                    exportWavFilePicker()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("Export .wav")
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    }
+                    .foregroundStyle(bridge.hasPlayableAudio ? Color(red: 0.45, green: 0.96, blue: 0.88) : .white.opacity(0.38))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        bridge.hasPlayableAudio
+                            ? Color(red: 0.14, green: 0.42, blue: 0.42).opacity(0.34)
+                            : .white.opacity(0.04),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(
+                            bridge.hasPlayableAudio
+                                ? Color(red: 0.40, green: 0.94, blue: 0.84).opacity(0.45)
+                                : .white.opacity(0.09),
+                            lineWidth: 1
+                        )
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!bridge.hasPlayableAudio)
+                .help("Export the current 48 kHz RAM PCM buffer or rendered audio to a 16-bit WAV file")
+            }
+
             // Live RTF / Status Pill
             HStack(spacing: 8) {
                 if bridge.isSynthesizing || bridge.isCloning {
@@ -429,7 +481,7 @@ struct ContentView: View {
     // MARK: - Center Stage
 
     private var centerStage: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             // Hero Vocalist Stage
             VocalistStageView(
                 audioLevel: bridge.audioLevel,
@@ -440,7 +492,7 @@ struct ContentView: View {
                 activeSubtitle: activeSubtitle,
                 activeShell: bridge.activeShell
             )
-            .frame(minHeight: 240, maxHeight: .infinity)
+            .frame(minHeight: 185, maxHeight: .infinity)
 
             // Error Banner (only when needed)
             if let err = bridge.errorBanner {
@@ -688,6 +740,11 @@ struct ContentView: View {
 
             // Bottom Action & Transport Bar
             transportBar
+
+            // Interactive 2-Octave Glass Piano + Live CoreMIDI Audition Strip
+            PianoKeyboardView { midi, vowel in
+                bridge.playLiveNote(midi: midi, vowel: vowel)
+            }
         }
     }
 
@@ -884,6 +941,36 @@ struct ContentView: View {
         return String(format: "%02d:%02d", total / 60, total % 60)
     }
 
+    private func openOscoreFilePicker() {
+        let panel = NSOpenPanel()
+        panel.title = "Open OpenSing .oscore File"
+        var allowed: [UTType] = [.json, .yaml]
+        if let oscoreType = UTType(filenameExtension: "oscore") {
+            allowed.insert(oscoreType, at: 0)
+        }
+        panel.allowedContentTypes = allowed
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            if let imported = try? bridge.importOscoreFile(url: url) {
+                lyrics = imported.lyrics
+                midiCSV = imported.midiCSV
+            }
+        }
+    }
+
+    private func exportWavFilePicker() {
+        let panel = NSSavePanel()
+        panel.title = "Export 48 kHz PCM16 WAV"
+        panel.allowedContentTypes = [UTType.wav]
+        let slug = bridge.selectedPreset?.voiceSlug ?? "ursula"
+        panel.nameFieldStringValue = "ursula_\(slug).wav"
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            _ = try? bridge.exportCurrentBufferToWAV(url: url)
+        }
+    }
+
     private func openWavFilePicker() {
         let panel = NSOpenPanel()
         panel.title = "Select Reference WAV for URSHELL1 Voice Cloning"
@@ -956,7 +1043,7 @@ private struct GlassExpressionSlider: View {
 
 // MARK: - Glass Panel Modifier
 
-private extension View {
+extension View {
     func glassPanel(cornerRadius: CGFloat = 16) -> some View {
         self
             .background(.ultraThinMaterial.opacity(0.76), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
