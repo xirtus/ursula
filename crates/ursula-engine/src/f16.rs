@@ -322,7 +322,7 @@ unsafe fn decode_f16_neon_fcvtl_raw(src: *const u8, dst: *mut f32, count: usize)
 /// - `dst` must be properly aligned for `f32`, non-overlapping with `src`, and valid for
 ///   writes of `count` `f32` elements. Upon return, all `count` slots are initialized.
 unsafe fn decode_f16_le_bytes_uninit(src: &[u8], dst: *mut f32, count: usize) {
-    debug_assert!(src.len() >= count.checked_mul(2).expect("f16 byte count overflow"));
+    debug_assert!(src.len() / 2 >= count);
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if count >= 8 && std::arch::is_aarch64_feature_detected!("fp16") {
         // SAFETY: Runtime check verified FEAT_FP16; caller guarantees `src` holds `count * 2`
@@ -392,11 +392,10 @@ pub fn decode_f16_u16_into(src: &[u16], dst: &mut [f32]) {
     }
     #[cfg(target_endian = "little")]
     {
+        let byte_len = core::mem::size_of_val(src);
         // SAFETY: Little-endian `u16` slice of length `count` has exact `[u8; 2]` layout
-        // matching `count * 2` initialized little-endian bytes for the duration of this call.
-        let bytes = unsafe {
-            core::slice::from_raw_parts(src.as_ptr() as *const u8, count.checked_mul(2).unwrap())
-        };
+        // matching `byte_len == count * 2` initialized little-endian bytes for the duration of this call.
+        let bytes = unsafe { core::slice::from_raw_parts(src.as_ptr() as *const u8, byte_len) };
         // SAFETY: `bytes.len() == count * 2`, `dst` is a valid non-overlapping `&mut [f32]`.
         unsafe {
             decode_f16_le_bytes_uninit(bytes, dst.as_mut_ptr(), count);
@@ -439,13 +438,14 @@ pub fn read_f16_u16_vec(data: &[u8], cursor: &mut usize, count: usize) -> Result
     }
     #[cfg(target_endian = "little")]
     {
-        // SAFETY: `view.as_bytes().len() == count * 2`, `out` has capacity for `count`
-        // `u16` values (`count * 2` bytes), buffers are disjoint, and all bit patterns are valid `u16`.
+        let byte_len = view.as_bytes().len();
+        // SAFETY: `byte_len == count * 2`, `out` has capacity for `count`
+        // `u16` values (`byte_len` bytes), buffers are disjoint, and all bit patterns are valid `u16`.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 view.as_bytes().as_ptr(),
                 out.as_mut_ptr() as *mut u8,
-                count * 2,
+                byte_len,
             );
             out.set_len(count);
         }

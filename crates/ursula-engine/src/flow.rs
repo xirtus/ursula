@@ -19,8 +19,8 @@ use std::path::Path;
 
 use crate::f16::{read_f16_vec, read_f32_vec, read_u32, write_f16_slice, write_f32_slice};
 use crate::g2p::{
-    default_phoneme_duration_s, is_pause_id, is_vowel_id, phoneme_to_id, word_to_syllables,
-    PH_BR, PH_SIL,
+    default_phoneme_duration_s, is_pause_id, is_vowel_id, lyric_to_phonemes_lang, phoneme_to_id,
+    phonemes_to_ursula_ids, word_to_syllables, PH_BR, PH_SIL,
 };
 use crate::nn::{silu_inplace, Conv1d, DilatedResBlock, Rng};
 
@@ -826,7 +826,72 @@ pub fn prosody_to_f0(
     (f0_hz, uv)
 }
 
-/// Build an aligned phoneme score from English lyrics + MIDI notes (`midi_csv`) + tempo (BPM).
+/// Detect lyric language automatically from Unicode script / diacritics:
+/// - Japanese Hiragana/Katakana (`U+3040..=U+30FF`) -> `"ja"`
+/// - Swedish diacritics (`å`, `ä`, `ö`, `Å`, `Ä`, `Ö`) -> `"sv"`
+/// - Otherwise -> `"en"`
+pub fn detect_lyric_lang(lyrics: &str) -> &'static str {
+    let mut has_sv = false;
+    for ch in lyrics.chars() {
+        if ('\u{3040}'..='\u{30FF}').contains(&ch) {
+            return "ja";
+        }
+        if matches!(ch, 'å' | 'ä' | 'ö' | 'Å' | 'Ä' | 'Ö') {
+            has_sv = true;
+        }
+    }
+    if has_sv {
+        "sv"
+    } else {
+        "en"
+    }
+}
+
+#[inline]
+fn normalize_align_lang(lang: &str) -> &'static str {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "ja" | "jp" | "japanese" => "ja",
+        "sv" | "se" | "swedish" => "sv",
+        "en" | "eng" | "english" | "" => "en",
+        _ => "en",
+    }
+}
+
+/// Split a phoneme ID sequence into syllable-sized chunks (maximal onset around each vowel nucleus).
+fn split_phoneme_ids_into_syllables(ids: Vec<usize>) -> Vec<Vec<usize>> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let vowel_positions: Vec<usize> = ids
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &id)| if is_vowel_id(id) { Some(i) } else { None })
+        .collect();
+    if vowel_positions.len() <= 1 {
+        return vec![ids];
+    }
+
+    let mut syllables = Vec::with_capacity(vowel_positions.len());
+    let mut start = 0usize;
+    for w in 0..vowel_positions.len() - 1 {
+        let v1 = vowel_positions[w];
+        let v2 = vowel_positions[w + 1];
+        let n_between = v2 - v1 - 1;
+        let split = if n_between == 0 {
+            v2
+        } else if n_between == 1 {
+            v1 + 1
+        } else {
+            v2 - 1
+        };
+        syllables.push(ids[start..split].to_vec());
+        start = split;
+    }
+    syllables.push(ids[start..].to_vec());
+    syllables
+}
+
+/// Build an aligned phoneme score from lyrics (auto-detecting EN/JA/SV) + MIDI notes (`midi_csv`) + tempo (BPM).
 ///
 /// `midi_csv` supports either:
 /// - Plain MIDI note list: `"60,62,64,65,67"` (1 beat per note at `tempo_bpm`), or
@@ -836,7 +901,23 @@ pub fn align_lyrics_and_midi(
     midi_csv: &str,
     tempo_bpm: f32,
 ) -> Result<Vec<ScorePhoneme>, String> {
+    align_lyrics_and_midi_lang(lyrics, midi_csv, tempo_bpm, None)
+}
+
+/// Build an aligned phoneme score from lyrics + MIDI notes (`midi_csv`) + tempo (BPM),
+/// with optional explicit language override (`"en"`, `"ja"`, `"sv"`). When `lang` is `None`,
+/// [`detect_lyric_lang`] selects Japanese for Hiragana/Katakana, Swedish for `å/ä/ö`, or English.
+pub fn align_lyrics_and_midi_lang(
+    lyrics: &str,
+    midi_csv: &str,
+    tempo_bpm: f32,
+    lang: Option<&str>,
+) -> Result<Vec<ScorePhoneme>, String> {
     let beat_s = 60.0 / tempo_bpm.max(20.0);
+    let effective_lang = match lang {
+        Some(l) if !l.trim().is_empty() => normalize_align_lang(l),
+        _ => detect_lyric_lang(lyrics),
+    };
 
     // Parse MIDI notes (midi, dur_s)
     let mut notes: Vec<(f32, f32)> = Vec::new();
@@ -873,13 +954,39 @@ pub fn align_lyrics_and_midi(
             || raw_word.ends_with(';')
             || raw_word.ends_with('.')
             || raw_word.ends_with('!')
-            || raw_word.ends_with('?');
-        let word_syls = word_to_syllables(raw_word);
-        let n_syls = word_syls.len();
-        for (idx, syl) in word_syls.into_iter().enumerate() {
-            let ids: Vec<usize> = syl.into_iter().filter_map(phoneme_to_id).collect();
-            if !ids.is_empty() {
-                syllables.push((ids, has_break && idx + 1 == n_syls));
+            || raw_word.ends_with('?')
+            || raw_word.ends_with('、')
+            || raw_word.ends_with('。')
+            || raw_word.ends_with('！')
+            || raw_word.ends_with('？');
+
+        if effective_lang == "en" {
+            let word_syls = word_to_syllables(raw_word);
+            let n_syls = word_syls.len();
+            for (idx, syl) in word_syls.into_iter().enumerate() {
+                let ids: Vec<usize> = syl.into_iter().filter_map(phoneme_to_id).collect();
+                if !ids.is_empty() {
+                    syllables.push((ids, has_break && idx + 1 == n_syls));
+                }
+            }
+        } else {
+            let trimmed = raw_word.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    ',' | ';' | '.' | '!' | '?' | '、' | '。' | '！' | '？' | '"' | '「' | '」'
+                )
+            });
+            if trimmed.is_empty() {
+                continue;
+            }
+            let g2p = lyric_to_phonemes_lang(trimmed, effective_lang, None, None);
+            let (ids, _warnings) = phonemes_to_ursula_ids(&g2p.phonemes);
+            let word_syls = split_phoneme_ids_into_syllables(ids);
+            let n_syls = word_syls.len();
+            for (idx, syl_ids) in word_syls.into_iter().enumerate() {
+                if !syl_ids.is_empty() {
+                    syllables.push((syl_ids, has_break && idx + 1 == n_syls));
+                }
             }
         }
     }
@@ -1038,4 +1145,83 @@ pub fn align_lyrics_and_midi(
     });
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::g2p::id_to_phoneme;
+
+    fn non_pause_phonemes(score: &[ScorePhoneme]) -> Vec<&'static str> {
+        score
+            .iter()
+            .filter(|sp| !is_pause_id(sp.ph_id))
+            .map(|sp| id_to_phoneme(sp.ph_id))
+            .collect()
+    }
+
+    #[test]
+    fn test_align_lyrics_and_midi_swedish_japanese_and_english_compat() {
+        assert_eq!(detect_lyric_lang("snälla"), "sv");
+        assert_eq!(detect_lyric_lang("ÅÄÖ"), "sv");
+        assert_eq!(detect_lyric_lang("ひびけ"), "ja");
+        assert_eq!(detect_lyric_lang("ラーメン"), "ja");
+        assert_eq!(detect_lyric_lang("she shines in the night"), "en");
+
+        // Swedish: "snälla" must preserve Swedish vowel `eh`/`ae` and NEVER strip `ä` -> "snlla".
+        let sv_score = align_lyrics_and_midi("snälla", "60,62", 120.0).expect("sv align");
+        let sv_phs = non_pause_phonemes(&sv_score);
+        assert_eq!(sv_phs, vec!["s", "n", "eh", "l", "aa"]);
+        assert!(sv_phs.contains(&"eh") || sv_phs.contains(&"ae"));
+
+        // Explicit language override works even for ASCII Swedish words without diacritics
+        // (`"jag"` -> Swedish `y aa g`, distinct from English `jh ae g`).
+        let sv_explicit =
+            align_lyrics_and_midi_lang("jag", "60", 120.0, Some("sv")).expect("sv explicit");
+        assert_eq!(non_pause_phonemes(&sv_explicit), vec!["y", "aa", "g"]);
+
+        // Japanese: "ひびけ" must produce `hh iy b iy k eh` (NEVER single "aa" fallback).
+        let ja_score = align_lyrics_and_midi("ひびけ", "60,62,64", 120.0).expect("ja align");
+        let ja_phs = non_pause_phonemes(&ja_score);
+        assert_eq!(ja_phs, vec!["hh", "iy", "b", "iy", "k", "eh"]);
+        assert!(
+            ja_phs != vec!["aa"] && !ja_phs.contains(&"aa"),
+            "Japanese kana must never fall back to 'aa': {:?}",
+            ja_phs
+        );
+
+        // Verify Japanese syllables split cleanly across the 3 MIDI notes (60, 62, 64).
+        let ja_notes: Vec<(f32, &'static str)> = ja_score
+            .iter()
+            .filter(|sp| !is_pause_id(sp.ph_id))
+            .map(|sp| (sp.midi, id_to_phoneme(sp.ph_id)))
+            .collect();
+        assert_eq!(
+            ja_notes,
+            vec![
+                (60.0, "hh"),
+                (60.0, "iy"),
+                (62.0, "b"),
+                (62.0, "iy"),
+                (64.0, "k"),
+                (64.0, "eh"),
+            ]
+        );
+
+        // English backward compatibility: auto and explicit `"en"` match exact `word_to_syllables` output.
+        let en_lyrics = "she shines in the night";
+        let en_auto = align_lyrics_and_midi(en_lyrics, "60,62,64,65,67", 120.0).expect("en auto");
+        let en_explicit =
+            align_lyrics_and_midi_lang(en_lyrics, "60,62,64,65,67", 120.0, Some("en"))
+                .expect("en explicit");
+        let expected_en: Vec<&'static str> = en_lyrics
+            .split_whitespace()
+            .flat_map(word_to_syllables)
+            .flatten()
+            .collect();
+        assert_eq!(non_pause_phonemes(&en_auto), expected_en);
+        assert_eq!(non_pause_phonemes(&en_explicit), expected_en);
+        assert_eq!(&expected_en[..2], &["sh", "iy"]);
+        assert_eq!(&expected_en[expected_en.len() - 3..], &["n", "ay", "t"]);
+    }
 }

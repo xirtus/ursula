@@ -1,9 +1,12 @@
 //! Zero-dependency OpenSing-compatible `verify` + Phase 0 quality metrics
 //! using a zero-alloc real-packed 4096-pt Wiener-Khinchin `MPM-FFT` pitch tracker.
 
+use std::borrow::Cow;
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
 use std::path::Path;
+
+use crate::json::{self, Value as JsonValue};
 
 /// Standard OpenSing preroll before beat 0 (seconds).
 pub const PREROLL_SEC: f64 = 1.0;
@@ -18,6 +21,7 @@ pub const DEFAULT_PITCH_TOL_CENTS: f64 = 45.0;
 const SILENT_DBFS_THRESHOLD: f64 = -48.0;
 const CLIPPING_RISK_DBFS: f64 = -0.3;
 const CLIPPING_SAMPLE_ABS: f32 = 0.999;
+const PCM_CLIPPING_SAMPLE_ABS: f32 = 0.9999;
 const MPM_CUTOFF_K: f64 = 0.93;
 const MPM_MIN_CONFIDENCE: f64 = 0.35;
 const MIN_ENERGY_FLOOR: f64 = 1e-7;
@@ -151,6 +155,25 @@ pub struct QualityMetrics {
     /// Native ECHOGRAM `E_ih` classification: `"CLEAN"`, `"VACUUM_VOID"`, `"WHITE_HISS_OVERSHOOT"`, or `"UNVOICED"`.
     pub e_ih_status: &'static str,
     pub bands_db: BandEnergyDb,
+}
+
+/// Compact in-RAM PCM acoustic quality metrics returned by [`verify_pcm_metrics`]
+/// and serialized by [`verify_pcm_to_json`] / `ursula_verify_pcm_json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PcmVerifyMetrics {
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub duration_sec: f64,
+    pub peak_linear: f64,
+    pub peak_dbfs: f64,
+    pub rms_dbfs: f64,
+    pub clipped_samples: usize,
+    pub median_f0_hz: f64,
+    pub echogram_e_ih_db: f64,
+    pub echogram_void_score: f64,
+    pub echogram_status: &'static str,
+    pub e_ih_flatness: Option<f64>,
+    pub e_ih_tilt_db_per_oct: Option<f64>,
 }
 
 /// Full verification report matching OpenSing `verify --json` (+ optional Phase 0 `quality`).
@@ -659,6 +682,16 @@ pub fn compute_quality_metrics(
     fmax_hz: f64,
     ref_mono: Option<&[f32]>,
 ) -> QualityMetrics {
+    compute_quality_metrics_with_void_db(mono, sample_rate, fmin_hz, fmax_hz, ref_mono).0
+}
+
+fn compute_quality_metrics_with_void_db(
+    mono: &[f32],
+    sample_rate: u32,
+    fmin_hz: f64,
+    fmax_hz: f64,
+    ref_mono: Option<&[f32]>,
+) -> (QualityMetrics, Option<f64>) {
     let (peak_dbfs, rms_dbfs, clipping_samples) = compute_peak_rms_dbfs(mono);
     let crest_db = if mono.is_empty() || peak_dbfs <= -239.0 {
         0.0
@@ -672,30 +705,33 @@ pub fn compute_quality_metrics(
     });
 
     if mono.is_empty() || sample_rate == 0 {
-        return QualityMetrics {
-            peak_dbfs: round_to(peak_dbfs, 2),
-            rms_dbfs: round_to(rms_dbfs, 2),
-            crest_db: round_to(crest_db, 2),
-            clipping_samples,
-            zcr_hz: round_to(zcr_hz, 1),
-            zcr_ratio_vs_ref,
-            hnr_voiced_db: None,
-            hnr_6_10k_db: None,
-            hnr_method: "boersma_window_corrected_autocorr_proxy",
-            spectral_tilt_db_per_oct: 0.0,
-            e_ih_flatness: None,
-            e_ih_tilt_db_per_oct: None,
-            e_ih_status: "UNVOICED",
-            bands_db: BandEnergyDb {
-                lt_200_hz: -120.0,
-                b_200_1k_hz: -120.0,
-                b_1k_3k_hz: -120.0,
-                b_3k_6k_hz: -120.0,
-                b_6k_10k_hz: -120.0,
-                b_10k_16k_hz: -120.0,
-                gt_16k_hz: -120.0,
+        return (
+            QualityMetrics {
+                peak_dbfs: round_to(peak_dbfs, 2),
+                rms_dbfs: round_to(rms_dbfs, 2),
+                crest_db: round_to(crest_db, 2),
+                clipping_samples,
+                zcr_hz: round_to(zcr_hz, 1),
+                zcr_ratio_vs_ref,
+                hnr_voiced_db: None,
+                hnr_6_10k_db: None,
+                hnr_method: "boersma_window_corrected_autocorr_proxy",
+                spectral_tilt_db_per_oct: 0.0,
+                e_ih_flatness: None,
+                e_ih_tilt_db_per_oct: None,
+                e_ih_status: "UNVOICED",
+                bands_db: BandEnergyDb {
+                    lt_200_hz: -120.0,
+                    b_200_1k_hz: -120.0,
+                    b_1k_3k_hz: -120.0,
+                    b_3k_6k_hz: -120.0,
+                    b_6k_10k_hz: -120.0,
+                    b_10k_16k_hz: -120.0,
+                    gt_16k_hz: -120.0,
+                },
             },
-        };
+            None,
+        );
     }
 
     let sr = sample_rate as f64;
@@ -750,6 +786,8 @@ pub fn compute_quality_metrics(
     let mut hnr_hf_vals = Vec::new();
     let mut void_psd_sum = vec![0.0f64; n_bins + 1];
     let mut void_psd_cnt = vec![0u32; n_bins + 1];
+    let mut void_energy_acc = 0.0f64;
+    let mut voiced_full_energy_acc = 0.0f64;
     let mut psd = vec![0.0f64; n_bins + 1];
 
     let slack = mono.len().saturating_sub(win_len);
@@ -874,12 +912,19 @@ pub fn compute_quality_metrics(
                         let max_void_hz = 12_000.0f64.min(nyq * 0.95);
                         let k_lo = ((1000.0 / bin_hz).ceil() as usize).max(1);
                         let k_hi = ((max_void_hz / bin_hz).floor() as usize).min(n_bins);
+                        let k_full_lo = ((80.0 / bin_hz).ceil() as usize).max(1);
+                        let k_full_hi = ((16_000.0f64.min(nyq * 0.95) / bin_hz).floor() as usize)
+                            .min(n_bins);
+                        for &pk in psd.iter().take(k_full_hi + 1).skip(k_full_lo) {
+                            voiced_full_energy_acc += pk;
+                        }
                         for (k, &pk) in psd.iter().enumerate().take(k_hi + 1).skip(k_lo) {
                             let freq = k as f64 * bin_hz;
                             let nearest_h = (freq / f0_hz).round().max(1.0);
                             if (freq - nearest_h * f0_hz).abs() > notch_hz {
                                 void_psd_sum[k] += pk;
                                 void_psd_cnt[k] += 1;
+                                void_energy_acc += pk;
                             }
                         }
                     }
@@ -1012,30 +1057,256 @@ pub fn compute_quality_metrics(
         _ => "CLEAN",
     };
 
-    QualityMetrics {
-        peak_dbfs: round_to(peak_dbfs, 2),
-        rms_dbfs: round_to(rms_dbfs, 2),
-        crest_db: round_to(crest_db, 2),
-        clipping_samples,
-        zcr_hz: round_to(zcr_hz, 1),
-        zcr_ratio_vs_ref,
-        hnr_voiced_db: mean_opt(&hnr_vals),
-        hnr_6_10k_db: mean_opt(&hnr_hf_vals),
-        hnr_method: "boersma_window_corrected_autocorr_proxy",
-        spectral_tilt_db_per_oct: round_to(spectral_tilt, 2),
-        e_ih_flatness,
-        e_ih_tilt_db_per_oct,
-        e_ih_status,
-        bands_db: BandEnergyDb {
-            lt_200_hz: round_to(bands_raw[0], 2),
-            b_200_1k_hz: round_to(bands_raw[1], 2),
-            b_1k_3k_hz: round_to(bands_raw[2], 2),
-            b_3k_6k_hz: round_to(bands_raw[3], 2),
-            b_6k_10k_hz: round_to(bands_raw[4], 2),
-            b_10k_16k_hz: round_to(bands_raw[5], 2),
-            gt_16k_hz: round_to(bands_raw[6], 2),
+    let e_ih_share_db = if v_n >= 8 && voiced_full_energy_acc > 1e-24 {
+        let ratio = (void_energy_acc / voiced_full_energy_acc).max(1e-12);
+        Some(round_to((10.0 * ratio.log10()).clamp(-120.0, 0.0), 2))
+    } else {
+        None
+    };
+
+    (
+        QualityMetrics {
+            peak_dbfs: round_to(peak_dbfs, 2),
+            rms_dbfs: round_to(rms_dbfs, 2),
+            crest_db: round_to(crest_db, 2),
+            clipping_samples,
+            zcr_hz: round_to(zcr_hz, 1),
+            zcr_ratio_vs_ref,
+            hnr_voiced_db: mean_opt(&hnr_vals),
+            hnr_6_10k_db: mean_opt(&hnr_hf_vals),
+            hnr_method: "boersma_window_corrected_autocorr_proxy",
+            spectral_tilt_db_per_oct: round_to(spectral_tilt, 2),
+            e_ih_flatness,
+            e_ih_tilt_db_per_oct,
+            e_ih_status,
+            bands_db: BandEnergyDb {
+                lt_200_hz: round_to(bands_raw[0], 2),
+                b_200_1k_hz: round_to(bands_raw[1], 2),
+                b_1k_3k_hz: round_to(bands_raw[2], 2),
+                b_3k_6k_hz: round_to(bands_raw[3], 2),
+                b_6k_10k_hz: round_to(bands_raw[4], 2),
+                b_10k_16k_hz: round_to(bands_raw[5], 2),
+                gt_16k_hz: round_to(bands_raw[6], 2),
+            },
         },
+        e_ih_share_db,
+    )
+}
+
+/// Pure-Rust in-RAM PCM acoustic quality verifier reusing the native ECHOGRAM Channel-1 (`E_ih`),
+/// Wiener-Khinchin `MPM-FFT` F0 tracker, and peak/RMS/clipping counters.
+///
+/// Accepts interleaved mono (`channels == 1`) or stereo (`channels == 2`) `f32` PCM buffers
+/// (mixing down to mono cleanly for pitch & spectral `E_ih` analysis while checking all raw
+/// channels for peak and clipping `|x| >= 0.9999`).
+pub fn verify_pcm_metrics(
+    samples: &[f32],
+    sample_rate: u32,
+    channels: u32,
+) -> Result<PcmVerifyMetrics, String> {
+    if sample_rate == 0 {
+        return Err("invalid sample_rate == 0".to_string());
     }
+    if channels != 1 && channels != 2 {
+        return Err(format!("invalid channels {channels} (expected 1 or 2)"));
+    }
+
+    let ch = channels as usize;
+    let frames = samples.len() / ch;
+    let valid_samples = &samples[..frames * ch];
+    let duration_sec = round_to(frames as f64 / sample_rate as f64, 4);
+
+    let (peak_linear, peak_dbfs, rms_dbfs, clipped_samples) = if valid_samples.is_empty() {
+        (0.0, -240.0, -240.0, 0usize)
+    } else {
+        let mut peak = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let mut clipped = 0usize;
+        for &s in valid_samples {
+            if !s.is_finite() {
+                clipped += 1;
+                continue;
+            }
+            let a = (s as f64).abs();
+            if a > peak {
+                peak = a;
+            }
+            if s.abs() >= PCM_CLIPPING_SAMPLE_ABS {
+                clipped += 1;
+            }
+            sum_sq += a * a;
+        }
+        let rms = (sum_sq / valid_samples.len() as f64).sqrt();
+        let pk_db = 20.0 * peak.max(1e-12).log10();
+        let rms_db = 20.0 * rms.max(1e-12).log10();
+        (
+            round_to(peak, 6),
+            round_to(pk_db, 2),
+            round_to(rms_db, 2),
+            clipped,
+        )
+    };
+
+    let mono: Cow<'_, [f32]> = if channels == 1 {
+        Cow::Borrowed(valid_samples)
+    } else {
+        let mut down = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let l = valid_samples[2 * i];
+            let r = valid_samples[2 * i + 1];
+            let lf = if l.is_finite() { l } else { 0.0 };
+            let rf = if r.is_finite() { r } else { 0.0 };
+            down.push(0.5 * (lf + rf));
+        }
+        Cow::Owned(down)
+    };
+
+    let median_f0_hz = if mono.len() >= MIN_SEGMENT_SAMPLES {
+        let mut estimator = PitchEstimator::new(sample_rate, DEFAULT_FMIN_HZ);
+        let win_target = (estimator.w_max + estimator.tau_max + 2).min(mono.len());
+        let slack = mono.len().saturating_sub(win_target);
+        let hop_step = (sample_rate as usize / 25).max(1); // ~40 ms hops
+        let n_hops = if slack < hop_step {
+            1
+        } else {
+            (slack / hop_step + 1).clamp(3, 48)
+        };
+        let mut f0s = Vec::with_capacity(n_hops);
+        if n_hops == 1 {
+            if let Some(f) =
+                estimator.estimate_mpm(&mono, sample_rate, DEFAULT_FMIN_HZ, DEFAULT_FMAX_HZ)
+            {
+                f0s.push(f);
+            }
+        } else {
+            for k in 0..n_hops {
+                let start = (k * slack) / (n_hops - 1);
+                let end = (start + win_target).min(mono.len());
+                if let Some(f) = estimator.estimate_mpm(
+                    &mono[start..end],
+                    sample_rate,
+                    DEFAULT_FMIN_HZ,
+                    DEFAULT_FMAX_HZ,
+                ) {
+                    f0s.push(f);
+                }
+            }
+        }
+        if f0s.is_empty() {
+            0.0
+        } else {
+            f0s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mid = f0s.len() / 2;
+            let med = if f0s.len() % 2 == 1 {
+                f0s[mid]
+            } else {
+                0.5 * (f0s[mid - 1] + f0s[mid])
+            };
+            round_to(med, 2)
+        }
+    } else {
+        0.0
+    };
+
+    let (quality, e_ih_share_db) = compute_quality_metrics_with_void_db(
+        &mono,
+        sample_rate,
+        DEFAULT_FMIN_HZ,
+        DEFAULT_FMAX_HZ,
+        None,
+    );
+    let echogram_status = quality.e_ih_status;
+    let echogram_e_ih_db = e_ih_share_db.unwrap_or(-120.0);
+    let echogram_void_score = match quality.e_ih_flatness {
+        None => 0.0,
+        Some(flat) => {
+            let pen_vacuum = if echogram_status == "VACUUM_VOID" {
+                22.0
+            } else {
+                0.0
+            };
+            let pen_hiss = if echogram_status == "WHITE_HISS_OVERSHOOT" {
+                20.0
+            } else {
+                0.0
+            };
+            let pen_clip = if clipped_samples > 0 { 5.0 } else { 0.0 };
+            let pen_flat = ((flat - 0.20).abs() * 55.0).min(28.0);
+            let pen_tilt = match quality.e_ih_tilt_db_per_oct {
+                Some(tilt) => ((tilt - (-5.5)).abs() * 2.0).min(25.0),
+                None => 10.0,
+            };
+            round_to(
+                (100.0 - pen_vacuum - pen_hiss - pen_clip - pen_flat - pen_tilt).clamp(0.0, 100.0),
+                2,
+            )
+        }
+    };
+
+    Ok(PcmVerifyMetrics {
+        sample_rate,
+        channels,
+        duration_sec,
+        peak_linear,
+        peak_dbfs,
+        rms_dbfs,
+        clipped_samples,
+        median_f0_hz,
+        echogram_e_ih_db,
+        echogram_void_score,
+        echogram_status,
+        e_ih_flatness: quality.e_ih_flatness,
+        e_ih_tilt_db_per_oct: quality.e_ih_tilt_db_per_oct,
+    })
+}
+
+/// Compute [`verify_pcm_metrics`] on an interleaved mono/stereo `f32` PCM buffer and emit
+/// strict RFC-8259 compact JSON via [`crate::json::to_string_compact`].
+pub fn verify_pcm_to_json(
+    samples: &[f32],
+    sample_rate: u32,
+    channels: u32,
+) -> Result<String, String> {
+    let m = verify_pcm_metrics(samples, sample_rate, channels)?;
+    let obj = JsonValue::Object(vec![
+        ("ok".to_string(), JsonValue::Bool(true)),
+        ("sample_rate".to_string(), JsonValue::Number(m.sample_rate as f64)),
+        ("channels".to_string(), JsonValue::Number(m.channels as f64)),
+        ("duration_sec".to_string(), JsonValue::Number(m.duration_sec)),
+        ("peak_linear".to_string(), JsonValue::Number(m.peak_linear)),
+        ("peak_dbfs".to_string(), JsonValue::Number(m.peak_dbfs)),
+        ("rms_dbfs".to_string(), JsonValue::Number(m.rms_dbfs)),
+        (
+            "clipped_samples".to_string(),
+            JsonValue::Number(m.clipped_samples as f64),
+        ),
+        ("median_f0_hz".to_string(), JsonValue::Number(m.median_f0_hz)),
+        (
+            "echogram_e_ih_db".to_string(),
+            JsonValue::Number(m.echogram_e_ih_db),
+        ),
+        (
+            "echogram_void_score".to_string(),
+            JsonValue::Number(m.echogram_void_score),
+        ),
+        (
+            "echogram_status".to_string(),
+            JsonValue::String(m.echogram_status.to_string()),
+        ),
+        (
+            "e_ih_flatness".to_string(),
+            m.e_ih_flatness
+                .map(JsonValue::Number)
+                .unwrap_or(JsonValue::Null),
+        ),
+        (
+            "e_ih_tilt_db_per_oct".to_string(),
+            m.e_ih_tilt_db_per_oct
+                .map(JsonValue::Number)
+                .unwrap_or(JsonValue::Null),
+        ),
+    ]);
+    Ok(json::to_string_compact(&obj))
 }
 
 /// Verify a mono audio buffer against target notes using `MPM-FFT` pitch tracking.
@@ -1802,5 +2073,98 @@ mod tests {
             q_clean
         );
         assert!(q_clean.e_ih_tilt_db_per_oct.unwrap() < -2.0);
+    }
+
+    #[test]
+    fn test_verify_pcm_metrics_and_json_mono_stereo_clipping_and_echogram() {
+        // Reject invalid sample_rate / channels cleanly.
+        assert!(verify_pcm_to_json(&[], 0, 1).is_err());
+        assert!(verify_pcm_to_json(&[], SR, 0).is_err());
+        assert!(verify_pcm_to_json(&[], SR, 3).is_err());
+
+        // Empty / silent buffer reports UNVOICED, 0.0 F0, 0.0 void score.
+        let silent = vec![0.0f32; SR as usize / 4];
+        let s_json = verify_pcm_to_json(&silent, SR, 1).expect("silent verify");
+        let s_val = json::parse(&s_json).expect("valid RFC-8259 JSON");
+        assert_eq!(s_val.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(s_val.get("sample_rate").and_then(JsonValue::as_u64), Some(SR as u64));
+        assert_eq!(s_val.get("channels").and_then(JsonValue::as_u64), Some(1));
+        assert_eq!(s_val.get("median_f0_hz").and_then(JsonValue::as_f64), Some(0.0));
+        assert_eq!(
+            s_val.get("echogram_status").and_then(JsonValue::as_str),
+            Some("UNVOICED")
+        );
+        assert_eq!(
+            s_val.get("echogram_void_score").and_then(JsonValue::as_f64),
+            Some(0.0)
+        );
+
+        // Voiced C4 harmonic comb + natural -6 dB/oct breath air -> CLEAN, high void_score, exact F0.
+        let n = SR as usize / 2;
+        let f0 = 261.6256f64;
+        let mut rng = TestRng(0xB4EA_7401);
+        let mut lp = 0.0f32;
+        let mut mono_clean = vec![0.0f32; n];
+        let mut mono_vac = vec![0.0f32; n];
+        for i in 0..n {
+            let t = i as f64 / SR as f64;
+            let mut s = 0.0;
+            for h in 1..=14 {
+                s += (TAU * f0 * h as f64 * t).sin() / (h as f64);
+            }
+            let h_val = (0.30 * s) as f32;
+            mono_vac[i] = h_val;
+            let w = rng.randn() as f32;
+            lp = 0.88 * lp + 0.12 * w;
+            mono_clean[i] = h_val + 0.03 * lp;
+        }
+
+        // Stereo interleave with 2 clipped samples on right channel (|x| >= 0.9999) + 1 non-clipping 0.9995.
+        let mut stereo = Vec::with_capacity(n * 2);
+        for &s in &mono_clean {
+            stereo.push(s);
+            stereo.push(s);
+        }
+        stereo[1] = 0.9999;
+        stereo[3] = -1.0;
+        stereo[5] = 0.9995; // strictly below 0.9999 threshold
+
+        let m_stereo = verify_pcm_metrics(&stereo, SR, 2).expect("stereo verify");
+        assert_eq!(m_stereo.channels, 2);
+        assert!((m_stereo.duration_sec - 0.5).abs() < 1e-3);
+        assert_eq!(m_stereo.clipped_samples, 2);
+        assert!((m_stereo.peak_linear - 1.0).abs() < 1e-5);
+        assert!((m_stereo.median_f0_hz - f0).abs() < 2.0, "got f0={}", m_stereo.median_f0_hz);
+        assert_eq!(m_stereo.echogram_status, "CLEAN");
+        assert!(
+            m_stereo.echogram_void_score > 75.0 && m_stereo.echogram_void_score <= 100.0,
+            "expected high clean void_score, got {}",
+            m_stereo.echogram_void_score
+        );
+
+        let m_vac = verify_pcm_metrics(&mono_vac, SR, 1).expect("vacuum verify");
+        assert_eq!(m_vac.echogram_status, "VACUUM_VOID");
+        assert!(
+            m_vac.echogram_void_score < m_stereo.echogram_void_score,
+            "VACUUM_VOID score ({}) must be below CLEAN score ({})",
+            m_vac.echogram_void_score,
+            m_stereo.echogram_void_score
+        );
+        assert!(
+            m_vac.echogram_e_ih_db < m_stereo.echogram_e_ih_db,
+            "VACUUM_VOID E_ih dB ({}) must be below CLEAN E_ih dB ({})",
+            m_vac.echogram_e_ih_db,
+            m_stereo.echogram_e_ih_db
+        );
+
+        // JSON round-trip check
+        let js = verify_pcm_to_json(&stereo, SR, 2).expect("stereo json");
+        let parsed = json::parse(&js).expect("strict RFC-8259 JSON parse");
+        assert_eq!(parsed.get("clipped_samples").and_then(JsonValue::as_u64), Some(2));
+        assert_eq!(
+            parsed.get("echogram_status").and_then(JsonValue::as_str),
+            Some("CLEAN")
+        );
+        assert!(!js.contains("NaN") && !js.contains("Infinity"));
     }
 }

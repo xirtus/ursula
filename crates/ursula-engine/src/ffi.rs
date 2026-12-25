@@ -22,14 +22,15 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use crate::expression::double_track_right_seed;
-use crate::flow::align_lyrics_and_midi;
-use crate::flow2::{build_play_note_score, Flow2Params, VoxFlow2Model};
+use crate::flow::align_lyrics_and_midi_lang;
+use crate::flow2::{build_play_note_score, parse_phonemes_score, Flow2Params, VoxFlow2Model};
 use crate::json::{self, Value as JsonValue};
 use crate::osing::sha256_hex;
 use crate::physics::{self, PhysicsSculptParams};
 use crate::presets::{self, PresetVault, SliderState};
 use crate::shell::{clone_shell_from_wav, load_shell};
-use crate::vocos::VoxVocosModel;
+use crate::verify::verify_pcm_to_json;
+use crate::vocos::{VocoderCarrierMode, VoxVocosModel, FLAG_PHASE_MOD_NOISE};
 use crate::wav::{write_wav_mono_format, write_wav_stereo_format, WavFormat};
 
 /// Success status code.
@@ -51,8 +52,114 @@ pub const URSULA_ERR_BUFFER_TOO_SMALL: i32 = -7;
 /// Internal Rust panic caught at the FFI boundary.
 pub const URSULA_ERR_PANIC: i32 = -99;
 
+/// `UrsulaSynthOptions::mode` for lyrics + MIDI CSV synthesis.
+pub const URSULA_MODE_SING_LYRICS: u32 = 0;
+/// `UrsulaSynthOptions::mode` for explicit phoneme score synthesis.
+pub const URSULA_MODE_SING_PHONEMES: u32 = 1;
+/// `UrsulaSynthOptions::mode` for single-note live audition.
+pub const URSULA_MODE_PLAY_NOTE: u32 = 2;
+
 const DEFAULT_PRESETS_REL_PATH: &str = "models/presets/ursula_presets_v1.json";
 const MAX_CACHED_LORA_VOCODERS: usize = 8;
+
+/// Versioned, zero-implicit-padding C-ABI synthesis options struct for
+/// [`ursula_engine_synthesize_pcm_v2`].
+///
+/// Callers MUST set `struct_size = sizeof(UrsulaSynthOptions)` and `_pad0 = 0` so ABI drift
+/// is caught deterministically with [`URSULA_ERR_INVALID_ARG`].
+#[repr(C)]
+pub struct UrsulaSynthOptions {
+    /// MUST equal `sizeof(UrsulaSynthOptions)` (`160` bytes on 64-bit platforms).
+    pub struct_size: usize,
+    /// `0` = sing (`lyrics` + `midi_csv`), `1` = sing (`phonemes_score`), `2` = play_note (`vowel` + `midi_note` + `dur_sec`).
+    pub mode: u32,
+    pub singer_id: u32,
+    /// Mode 0 lyrics string.
+    pub lyrics: *const c_char,
+    /// Mode 0 MIDI CSV string (e.g. `"60,62,64"` or `"60:1.0,62:0.5"`).
+    pub midi_csv: *const c_char,
+    /// Mode 1 explicit phoneme score string (e.g. `"sh ow 63 0.24; m iy 59 0.22"`).
+    pub phonemes_score: *const c_char,
+    /// Mode 2 optional vowel/syllable phoneme string (`NULL`/`""` defaults to `"aa"`).
+    pub vowel: *const c_char,
+    /// Optional language override (`NULL`/`""`/`"auto"` = auto-detect EN/JA/SV, or `"en"`/`"ja"`/`"sv"`).
+    pub lang: *const c_char,
+    /// Mode 0 tempo in BPM (`<= 0.0` defaults to `100.0`).
+    pub tempo: f32,
+    /// Mode 2 MIDI note number (clamped to `[36.0, 96.0]`).
+    pub midi_note: f32,
+    /// Mode 2 duration in seconds (clamped to `[0.08, 6.0]`).
+    pub dur_sec: f32,
+    /// Breathiness slider `[0.0, 1.0]`.
+    pub breath: f32,
+    /// Vocal tension slider `[-1.0, 1.0]`.
+    pub tension: f32,
+    /// Clean studio blend `[0.0, 1.0]`.
+    pub clean_studio: f32,
+    /// Chest weight slider `[-1.0, 1.0]`.
+    pub chest: f32,
+    /// High-frequency air slider `[0.0, 1.0]`.
+    pub air: f32,
+    /// Brightness tilt slider `[-1.0, 1.0]`.
+    pub brightness: f32,
+    /// Vocal fry slider `[0.0, 1.0]`.
+    pub fry: f32,
+    /// Deterministic PRNG seed.
+    pub seed: u64,
+    /// `0` = mono (unless widened by DSP), `!= 0` = parallel stereo double-track.
+    pub double_track: i32,
+    /// `< 0` = default (`0` or preset/shell value), `>= 0` = explicit refiner step count override.
+    pub refine_steps: i32,
+    /// `0` = model default, `!= 0` = force `FLAG_PHASE_MOD_NOISE`.
+    pub phase_mod_noise: i32,
+    /// Explicit alignment padding (MUST be `0`).
+    pub _pad0: i32,
+    /// Optional harmonic carrier override (`NULL`/`""`/`"default"` | `"flat"` | `"lf"` | `"brass"` | `"bowed"` | `"reed"`).
+    pub carrier_mode: *const c_char,
+    /// Optional post-synthesis in-place physical acoustics preset (`NULL`/`""`/`"neutral"` | `"vocal_silk"` | `"operatic_ring"` | `"breathy_intimate"`).
+    pub physics_preset: *const c_char,
+    /// Optional `.shell` path.
+    pub shell_path: *const c_char,
+    /// Optional preset vault id/name.
+    pub preset_id: *const c_char,
+    /// Optional natural-language modifier prompt.
+    pub prompt: *const c_char,
+}
+
+impl Default for UrsulaSynthOptions {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>(),
+            mode: URSULA_MODE_SING_LYRICS,
+            singer_id: 0,
+            lyrics: ptr::null(),
+            midi_csv: ptr::null(),
+            phonemes_score: ptr::null(),
+            vowel: ptr::null(),
+            lang: ptr::null(),
+            tempo: 100.0,
+            midi_note: 60.0,
+            dur_sec: 0.5,
+            breath: 0.2,
+            tension: 0.0,
+            clean_studio: 1.0,
+            chest: 0.0,
+            air: 0.25,
+            brightness: 0.0,
+            fry: 0.0,
+            seed: 42,
+            double_track: 0,
+            refine_steps: -1,
+            phase_mod_noise: 0,
+            _pad0: 0,
+            carrier_mode: ptr::null(),
+            physics_preset: ptr::null(),
+            shell_path: ptr::null(),
+            preset_id: ptr::null(),
+            prompt: ptr::null(),
+        }
+    }
+}
 
 /// Owned interleaved `f32` PCM buffer returned by [`ursula_engine_sing_pcm`] and
 /// [`ursula_engine_play_note_pcm`].
@@ -460,12 +567,33 @@ enum ScoreInput {
         lyrics: *const c_char,
         midi_csv: *const c_char,
         tempo: f32,
+        lang: *const c_char,
+        default_tempo_on_nonpositive: bool,
+    },
+    PhonemesScore {
+        phonemes_score: *const c_char,
     },
     PlayNote {
         vowel_ph: *const c_char,
         midi: f32,
         dur_s: f32,
     },
+}
+
+fn parse_optional_lang(lang: Option<&str>) -> Result<Option<&'static str>, (i32, String)> {
+    let Some(raw) = lang.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" => Ok(None),
+        "en" | "eng" | "english" => Ok(Some("en")),
+        "ja" | "jp" | "japanese" => Ok(Some("ja")),
+        "sv" | "se" | "swedish" => Ok(Some("sv")),
+        other => Err((
+            URSULA_ERR_INVALID_ARG,
+            format!("unknown lang {other:?} (expected auto|en|ja|sv)"),
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -481,6 +609,9 @@ fn synthesize_core(
     double_track: bool,
     default_refine_steps: u32,
     refine_steps_override: Option<u32>,
+    carrier_mode: VocoderCarrierMode,
+    vocoder_flag_mask: u32,
+    physics_preset: Option<PhysicsSculptParams>,
     shell_path: *const c_char,
     preset_id: *const c_char,
     prompt: *const c_char,
@@ -491,15 +622,61 @@ fn synthesize_core(
     // SAFETY: Checked non-null; caller guarantees handle is live for the duration of the call.
     let engine = unsafe { &*handle };
 
-    let (parsed_lyrics, parsed_play_note) = match score_input {
+    enum ParsedScoreInput<'a> {
+        Lyrics {
+            lyrics: &'a str,
+            midi_csv: &'a str,
+            tempo: f32,
+            lang: Option<&'static str>,
+        },
+        PhonemesScore(&'a str),
+        PlayNote {
+            vowel: &'a str,
+            midi: f32,
+            dur_s: f32,
+        },
+    }
+
+    let parsed_input = match score_input {
         ScoreInput::Lyrics {
             lyrics,
             midi_csv,
             tempo,
+            lang,
+            default_tempo_on_nonpositive,
         } => {
             let lyrics_str = read_required_cstr(lyrics, "lyrics")?;
             let midi_str = read_required_cstr(midi_csv, "midi_csv")?;
-            (Some((lyrics_str, midi_str, tempo)), None)
+            let lang_raw = read_optional_cstr(lang, "lang")?;
+            let lang_norm = parse_optional_lang(lang_raw)?;
+            if !tempo.is_finite() {
+                return Err((
+                    URSULA_ERR_INVALID_ARG,
+                    format!("tempo must be a finite float (got {tempo})"),
+                ));
+            }
+            let effective_tempo = if tempo <= 0.0 {
+                if default_tempo_on_nonpositive {
+                    100.0
+                } else {
+                    return Err((
+                        URSULA_ERR_INVALID_ARG,
+                        format!("tempo must be finite and > 0 (got {tempo})"),
+                    ));
+                }
+            } else {
+                tempo
+            };
+            ParsedScoreInput::Lyrics {
+                lyrics: lyrics_str,
+                midi_csv: midi_str,
+                tempo: effective_tempo,
+                lang: lang_norm,
+            }
+        }
+        ScoreInput::PhonemesScore { phonemes_score } => {
+            let ps_str = read_required_cstr(phonemes_score, "phonemes_score")?;
+            ParsedScoreInput::PhonemesScore(ps_str)
         }
         ScoreInput::PlayNote {
             vowel_ph,
@@ -511,7 +688,23 @@ fn synthesize_core(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("aa");
-            (None, Some((vowel_str, midi, dur_s)))
+            if !midi.is_finite() {
+                return Err((
+                    URSULA_ERR_INVALID_ARG,
+                    format!("midi must be a finite float (got {midi})"),
+                ));
+            }
+            if !dur_s.is_finite() {
+                return Err((
+                    URSULA_ERR_INVALID_ARG,
+                    format!("dur_s must be a finite float (got {dur_s})"),
+                ));
+            }
+            ParsedScoreInput::PlayNote {
+                vowel: vowel_str,
+                midi,
+                dur_s,
+            }
         }
     };
     let shell_opt = read_optional_cstr(shell_path, "shell_path")?;
@@ -528,28 +721,6 @@ fn synthesize_core(
             ),
         ));
     }
-    if let Some((_, _, tempo)) = parsed_lyrics {
-        if !tempo.is_finite() || tempo <= 0.0 {
-            return Err((
-                URSULA_ERR_INVALID_ARG,
-                format!("tempo must be finite and > 0 (got {tempo})"),
-            ));
-        }
-    }
-    if let Some((_, midi, dur_s)) = parsed_play_note {
-        if !midi.is_finite() {
-            return Err((
-                URSULA_ERR_INVALID_ARG,
-                format!("midi must be a finite float (got {midi})"),
-            ));
-        }
-        if !dur_s.is_finite() {
-            return Err((
-                URSULA_ERR_INVALID_ARG,
-                format!("dur_s must be a finite float (got {dur_s})"),
-            ));
-        }
-    }
     if !breath.is_finite() || !tension.is_finite() || !clean_studio.is_finite() {
         return Err((
             URSULA_ERR_INVALID_ARG,
@@ -565,18 +736,32 @@ fn synthesize_core(
         }
     }
 
-    let (score, use_duration_net) = if let Some((lyrics_str, midi_str, tempo)) = parsed_lyrics {
-        let sc = align_lyrics_and_midi(lyrics_str, midi_str, tempo.max(20.0))
-            .map_err(|e| (URSULA_ERR_INVALID_ARG, e))?;
-        (sc, true)
-    } else if let Some((vowel_str, midi, dur_s)) = parsed_play_note {
-        let clamped_midi = midi.clamp(36.0, 96.0);
-        let clamped_dur = dur_s.clamp(0.08, 6.0);
-        let sc = build_play_note_score(vowel_str, clamped_midi, clamped_dur)
-            .map_err(|e| (URSULA_ERR_INVALID_ARG, e))?;
-        (sc, false)
-    } else {
-        unreachable!("ScoreInput must be either Lyrics or PlayNote");
+    let (score, use_duration_net) = match parsed_input {
+        ParsedScoreInput::Lyrics {
+            lyrics: lyrics_str,
+            midi_csv: midi_str,
+            tempo,
+            lang,
+        } => {
+            let sc = align_lyrics_and_midi_lang(lyrics_str, midi_str, tempo.max(20.0), lang)
+                .map_err(|e| (URSULA_ERR_INVALID_ARG, e))?;
+            (sc, true)
+        }
+        ParsedScoreInput::PhonemesScore(ps_str) => {
+            let sc = parse_phonemes_score(ps_str).map_err(|e| (URSULA_ERR_INVALID_ARG, e))?;
+            (sc, false)
+        }
+        ParsedScoreInput::PlayNote {
+            vowel: vowel_str,
+            midi,
+            dur_s,
+        } => {
+            let clamped_midi = midi.clamp(36.0, 96.0);
+            let clamped_dur = dur_s.clamp(0.08, 6.0);
+            let sc = build_play_note_score(vowel_str, clamped_midi, clamped_dur)
+                .map_err(|e| (URSULA_ERR_INVALID_ARG, e))?;
+            (sc, false)
+        }
     };
 
     let loaded_shell = if let Some(sp) = shell_opt {
@@ -657,45 +842,118 @@ fn synthesize_core(
     };
 
     let sr = active_vocoder.header.sample_rate as u32;
-    let flow_l = engine
-        .flow
-        .infer_score(&score, &params)
-        .map_err(|e| (URSULA_ERR_SYNTH, e))?;
-    let wav_l = active_vocoder
-        .vocode(&flow_l.mel, &flow_l.f0_hz, params.seed)
-        .map_err(|e| (URSULA_ERR_SYNTH, e))?;
+    let hop = active_vocoder.header.hop_length;
+    let n_mels = active_vocoder.header.n_mels;
 
-    if double_track {
+    let (mut left, mut right) = if double_track {
         let seed_r = double_track_right_seed(seed);
         let params_r = Flow2Params {
             seed: seed_r,
-            ..params
+            ..params.clone()
         };
-        let flow_r = engine
-            .flow
-            .infer_score(&score, &params_r)
-            .map_err(|e| (URSULA_ERR_SYNTH, e))?;
-        let wav_r = active_vocoder
-            .vocode(&flow_r.mel, &flow_r.f0_hz, seed_r)
-            .map_err(|e| (URSULA_ERR_SYNTH, e))?;
+        let (res_l, res_r) = std::thread::scope(|s| {
+            let h_l = s.spawn(|| -> Result<Vec<f32>, (i32, String)> {
+                let mut flow_l = engine
+                    .flow
+                    .infer_score(&score, &params)
+                    .map_err(|e| (URSULA_ERR_SYNTH, e))?;
+                presets::apply_slider_expression_to_f0(&mut flow_l.f0_hz, hop, sr, &sliders);
+                presets::apply_formant_shift_to_mel(
+                    &mut flow_l.mel,
+                    n_mels,
+                    flow_l.n_frames,
+                    sliders.formant_shift_st,
+                );
+                active_vocoder
+                    .vocode_with_physics_options(
+                        &flow_l.mel,
+                        &flow_l.f0_hz,
+                        None,
+                        params.seed,
+                        carrier_mode,
+                        vocoder_flag_mask,
+                    )
+                    .map_err(|e| (URSULA_ERR_SYNTH, e))
+            });
+            let r = (|| -> Result<Vec<f32>, (i32, String)> {
+                let mut flow_r = engine
+                    .flow
+                    .infer_score(&score, &params_r)
+                    .map_err(|e| (URSULA_ERR_SYNTH, e))?;
+                presets::apply_slider_expression_to_f0(&mut flow_r.f0_hz, hop, sr, &sliders);
+                presets::apply_formant_shift_to_mel(
+                    &mut flow_r.mel,
+                    n_mels,
+                    flow_r.n_frames,
+                    sliders.formant_shift_st,
+                );
+                active_vocoder
+                    .vocode_with_physics_options(
+                        &flow_r.mel,
+                        &flow_r.f0_hz,
+                        None,
+                        seed_r,
+                        carrier_mode,
+                        vocoder_flag_mask,
+                    )
+                    .map_err(|e| (URSULA_ERR_SYNTH, e))
+            })();
+            let l = h_l
+                .join()
+                .unwrap_or_else(|_| Err((URSULA_ERR_PANIC, "left double_track worker panicked".to_string())));
+            (l, r)
+        });
+        let wav_l = res_l?;
+        let wav_r = res_r?;
 
         let mut per_ch = sliders;
         per_ch.double_width = 0.0;
         let (proc_l, _) = presets::apply_slider_dsp(&wav_l, sr, &per_ch);
         let (proc_r, _) = presets::apply_slider_dsp(&wav_r, sr, &per_ch);
-        Ok(SynthResult {
-            left: proc_l,
-            right: Some(proc_r),
-            sample_rate: sr,
-        })
+        (proc_l, Some(proc_r))
     } else {
-        let (proc_l, opt_r) = presets::apply_slider_dsp(&wav_l, sr, &sliders);
-        Ok(SynthResult {
-            left: proc_l,
-            right: opt_r,
-            sample_rate: sr,
-        })
+        let mut flow_l = engine
+            .flow
+            .infer_score(&score, &params)
+            .map_err(|e| (URSULA_ERR_SYNTH, e))?;
+        presets::apply_slider_expression_to_f0(&mut flow_l.f0_hz, hop, sr, &sliders);
+        presets::apply_formant_shift_to_mel(
+            &mut flow_l.mel,
+            n_mels,
+            flow_l.n_frames,
+            sliders.formant_shift_st,
+        );
+        let wav_l = active_vocoder
+            .vocode_with_physics_options(
+                &flow_l.mel,
+                &flow_l.f0_hz,
+                None,
+                params.seed,
+                carrier_mode,
+                vocoder_flag_mask,
+            )
+            .map_err(|e| (URSULA_ERR_SYNTH, e))?;
+        presets::apply_slider_dsp(&wav_l, sr, &sliders)
+    };
+
+    if let Some(phys) = physics_preset {
+        if !phys.bypass {
+            let mut phys_l = phys.clone();
+            phys_l.seed = seed;
+            physics::apply_physics_sculpt(&mut left, sr, &phys_l);
+            if let Some(ref mut proc_r) = right {
+                let mut phys_r = phys;
+                phys_r.seed = double_track_right_seed(seed);
+                physics::apply_physics_sculpt(proc_r, sr, &phys_r);
+            }
+        }
     }
+
+    Ok(SynthResult {
+        left,
+        right,
+        sample_rate: sr,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -725,6 +983,8 @@ fn sing_wav_inner(
             lyrics,
             midi_csv,
             tempo,
+            lang: ptr::null(),
+            default_tempo_on_nonpositive: false,
         },
         breath,
         tension,
@@ -733,6 +993,9 @@ fn sing_wav_inner(
         42,
         false,
         presets::REFINE_STEPS_DEFAULT,
+        None,
+        VocoderCarrierMode::ModelDefault,
+        0,
         None,
         shell_path,
         preset_id,
@@ -821,9 +1084,130 @@ fn sing_pcm_inner(
         double_track != 0,
         presets::REFINE_STEPS_DEFAULT,
         refine_override,
+        VocoderCarrierMode::ModelDefault,
+        0,
+        None,
         shell_path,
         preset_id,
         prompt,
+    )?;
+
+    pack_synth_result_to_pcm(res, out_pcm);
+    Ok(())
+}
+
+fn synthesize_pcm_v2_inner(
+    handle: *const UrsulaEngineHandle,
+    opts: *const UrsulaSynthOptions,
+    out_pcm: *mut UrsulaPcmBuffer,
+) -> Result<(), (i32, String)> {
+    if out_pcm.is_null() {
+        return Err((
+            URSULA_ERR_NULL_PTR,
+            "required pointer 'out_pcm' is NULL".to_string(),
+        ));
+    }
+    zero_pcm_buffer(out_pcm);
+
+    if handle.is_null() {
+        return Err((URSULA_ERR_NULL_PTR, "engine handle is NULL".to_string()));
+    }
+    if opts.is_null() {
+        return Err((
+            URSULA_ERR_NULL_PTR,
+            "required pointer 'opts' is NULL".to_string(),
+        ));
+    }
+    // SAFETY: Non-null caller-supplied `UrsulaSynthOptions` struct pointer.
+    let o = unsafe { &*opts };
+
+    let expected_size = std::mem::size_of::<UrsulaSynthOptions>();
+    if o.struct_size != expected_size {
+        return Err((
+            URSULA_ERR_INVALID_ARG,
+            format!(
+                "UrsulaSynthOptions.struct_size mismatch (got {}, expected {})",
+                o.struct_size, expected_size
+            ),
+        ));
+    }
+    if o._pad0 != 0 {
+        return Err((
+            URSULA_ERR_INVALID_ARG,
+            format!("UrsulaSynthOptions._pad0 must be 0 (got {})", o._pad0),
+        ));
+    }
+
+    let score_input = match o.mode {
+        URSULA_MODE_SING_LYRICS => ScoreInput::Lyrics {
+            lyrics: o.lyrics,
+            midi_csv: o.midi_csv,
+            tempo: o.tempo,
+            lang: o.lang,
+            default_tempo_on_nonpositive: true,
+        },
+        URSULA_MODE_SING_PHONEMES => ScoreInput::PhonemesScore {
+            phonemes_score: o.phonemes_score,
+        },
+        URSULA_MODE_PLAY_NOTE => ScoreInput::PlayNote {
+            vowel_ph: o.vowel,
+            midi: o.midi_note,
+            dur_s: o.dur_sec,
+        },
+        other => {
+            return Err((
+                URSULA_ERR_INVALID_ARG,
+                format!(
+                    "invalid UrsulaSynthOptions.mode {} (expected 0=sing, 1=phonemes_score, 2=play_note)",
+                    other
+                ),
+            ));
+        }
+    };
+
+    let carrier_mode = if let Some(cm_str) = read_optional_cstr(o.carrier_mode, "carrier_mode")? {
+        VocoderCarrierMode::parse(cm_str).map_err(|e| (URSULA_ERR_INVALID_ARG, e))?
+    } else {
+        VocoderCarrierMode::ModelDefault
+    };
+
+    let physics_preset = if let Some(pp_str) =
+        read_optional_cstr(o.physics_preset, "physics_preset")?
+    {
+        Some(PhysicsSculptParams::from_preset(pp_str).map_err(|e| (URSULA_ERR_INVALID_ARG, e))?)
+    } else {
+        None
+    };
+
+    let vocoder_flag_mask = if o.phase_mod_noise != 0 {
+        FLAG_PHASE_MOD_NOISE
+    } else {
+        0
+    };
+    let refine_override = if o.refine_steps < 0 {
+        None
+    } else {
+        Some((o.refine_steps as u32).min(presets::REFINE_STEPS_MAX))
+    };
+
+    let res = synthesize_core(
+        handle,
+        o.singer_id,
+        score_input,
+        o.breath,
+        o.tension,
+        Some((o.chest, o.air, o.brightness, o.fry)),
+        o.clean_studio,
+        o.seed,
+        o.double_track != 0,
+        presets::REFINE_STEPS_DEFAULT,
+        refine_override,
+        carrier_mode,
+        vocoder_flag_mask,
+        physics_preset,
+        o.shell_path,
+        o.preset_id,
+        o.prompt,
     )?;
 
     pack_synth_result_to_pcm(res, out_pcm);
@@ -1048,6 +1432,8 @@ pub extern "C" fn ursula_engine_sing_pcm(
                 lyrics,
                 midi_csv,
                 tempo,
+                lang: ptr::null(),
+                default_tempo_on_nonpositive: false,
             },
             breath,
             tension,
@@ -1155,6 +1541,140 @@ pub extern "C" fn ursula_engine_play_note_pcm(
                 err_buf,
                 err_cap,
                 "internal panic in ursula_engine_play_note_pcm",
+            );
+            URSULA_ERR_PANIC
+        }
+    }
+}
+
+/// Versioned, extensible in-RAM PCM synthesis entry point driven by [`UrsulaSynthOptions`].
+///
+/// Validates `opts != NULL`, `opts.struct_size == sizeof(UrsulaSynthOptions)`, and `opts._pad0 == 0`
+/// (returning [`URSULA_ERR_INVALID_ARG`] on mismatch), dispatches `mode 0` (lyrics + MIDI CSV with
+/// EN/JA/SV auto-detect or explicit `lang`), `mode 1` (`phonemes_score`), or `mode 2` (`play_note`),
+/// supports custom `carrier_mode`, `FLAG_PHASE_MOD_NOISE`, parallel stereo `double_track`, and
+/// optional in-place `physics_preset` sculpting BEFORE returning `out_pcm`.
+///
+/// Always release successful buffers with [`ursula_engine_free_pcm`].
+#[no_mangle]
+pub extern "C" fn ursula_engine_synthesize_pcm_v2(
+    handle: *const UrsulaEngineHandle,
+    opts: *const UrsulaSynthOptions,
+    out_pcm: *mut UrsulaPcmBuffer,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        clear_c_string(err_buf, err_cap);
+        synthesize_pcm_v2_inner(handle, opts, out_pcm)
+    }));
+
+    match result {
+        Ok(Ok(())) => URSULA_OK,
+        Ok(Err((code, msg))) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(err_buf, err_cap, &msg);
+            code
+        }
+        Err(_) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(
+                err_buf,
+                err_cap,
+                "internal panic in ursula_engine_synthesize_pcm_v2",
+            );
+            URSULA_ERR_PANIC
+        }
+    }
+}
+
+/// Pure-Rust in-RAM PCM acoustic quality verifier (ECHOGRAM `E_ih` + MPM-FFT median F0 +
+/// peak/RMS/clipping counters), writing strict RFC-8259 compact JSON into `out_json_buf`.
+///
+/// Always NUL-terminates `out_json_buf` on a valid UTF-8 boundary when `out_json_buf != NULL &&
+/// out_json_cap > 0`. Returns `URSULA_OK` (`0`) on success, `URSULA_ERR_BUFFER_TOO_SMALL` (`-7`)
+/// if safely truncated, or another negative error code on failure.
+#[no_mangle]
+pub extern "C" fn ursula_verify_pcm_json(
+    samples: *const f32,
+    sample_count: usize,
+    sample_rate: u32,
+    channels: u32,
+    out_json_buf: *mut c_char,
+    out_json_cap: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<i32, (i32, String)> {
+        if out_json_buf.is_null() {
+            return Err((
+                URSULA_ERR_NULL_PTR,
+                "required pointer 'out_json_buf' is NULL".to_string(),
+            ));
+        }
+        if out_json_cap == 0 {
+            return Err((
+                URSULA_ERR_BUFFER_TOO_SMALL,
+                "out_json_cap must be > 0".to_string(),
+            ));
+        }
+        clear_c_string(out_json_buf, out_json_cap);
+
+        if samples.is_null() {
+            return Err((
+                URSULA_ERR_NULL_PTR,
+                "required pointer 'samples' is NULL".to_string(),
+            ));
+        }
+        if sample_rate == 0 {
+            return Err((
+                URSULA_ERR_INVALID_ARG,
+                "sample_rate must be > 0".to_string(),
+            ));
+        }
+        if channels != 1 && channels != 2 {
+            return Err((
+                URSULA_ERR_INVALID_ARG,
+                format!("channels must be 1 or 2 (got {channels})"),
+            ));
+        }
+
+        let slice = if sample_count == 0 {
+            &[]
+        } else {
+            // SAFETY: `samples` is non-null, `sample_count > 0`, and caller guarantees valid
+            // readable storage for `sample_count` contiguous `f32` elements.
+            unsafe { std::slice::from_raw_parts(samples, sample_count) }
+        };
+
+        let json_str = verify_pcm_to_json(slice, sample_rate, channels)
+            .map_err(|e| (URSULA_ERR_INVALID_ARG, e))?;
+        if write_c_string(out_json_buf, out_json_cap, &json_str) {
+            Ok(URSULA_OK)
+        } else {
+            Ok(URSULA_ERR_BUFFER_TOO_SMALL)
+        }
+    }));
+
+    match result {
+        Ok(Ok(code)) => code,
+        Ok(Err((code, msg))) => {
+            if !out_json_buf.is_null() && out_json_cap > 0 {
+                let err_json = JsonValue::Object(vec![
+                    ("ok".to_string(), JsonValue::Bool(false)),
+                    ("error".to_string(), JsonValue::String(msg)),
+                ]);
+                let _ = write_c_string(
+                    out_json_buf,
+                    out_json_cap,
+                    &json::to_string_compact(&err_json),
+                );
+            }
+            code
+        }
+        Err(_) => {
+            let _ = write_c_string(
+                out_json_buf,
+                out_json_cap,
+                "{\"ok\":false,\"error\":\"internal panic in ursula_verify_pcm_json\"}",
             );
             URSULA_ERR_PANIC
         }
@@ -2376,5 +2896,411 @@ mod tests {
         assert_eq!(pcm_stereo.sample_count, 0);
         // Double-free safety.
         ursula_engine_free_pcm(&mut pcm_stereo);
+    }
+
+    #[test]
+    fn test_ffi_synth_options_abi_layout_and_offsets() {
+        use core::mem::{align_of, offset_of, size_of};
+
+        // Exact 64-bit C-ABI layout check (0 implicit padding bytes).
+        assert_eq!(align_of::<UrsulaSynthOptions>(), 8);
+        assert_eq!(size_of::<UrsulaSynthOptions>(), 160);
+
+        assert_eq!(offset_of!(UrsulaSynthOptions, struct_size), 0);
+        assert_eq!(offset_of!(UrsulaSynthOptions, mode), 8);
+        assert_eq!(offset_of!(UrsulaSynthOptions, singer_id), 12);
+        assert_eq!(offset_of!(UrsulaSynthOptions, lyrics), 16);
+        assert_eq!(offset_of!(UrsulaSynthOptions, midi_csv), 24);
+        assert_eq!(offset_of!(UrsulaSynthOptions, phonemes_score), 32);
+        assert_eq!(offset_of!(UrsulaSynthOptions, vowel), 40);
+        assert_eq!(offset_of!(UrsulaSynthOptions, lang), 48);
+        assert_eq!(offset_of!(UrsulaSynthOptions, tempo), 56);
+        assert_eq!(offset_of!(UrsulaSynthOptions, midi_note), 60);
+        assert_eq!(offset_of!(UrsulaSynthOptions, dur_sec), 64);
+        assert_eq!(offset_of!(UrsulaSynthOptions, breath), 68);
+        assert_eq!(offset_of!(UrsulaSynthOptions, tension), 72);
+        assert_eq!(offset_of!(UrsulaSynthOptions, clean_studio), 76);
+        assert_eq!(offset_of!(UrsulaSynthOptions, chest), 80);
+        assert_eq!(offset_of!(UrsulaSynthOptions, air), 84);
+        assert_eq!(offset_of!(UrsulaSynthOptions, brightness), 88);
+        assert_eq!(offset_of!(UrsulaSynthOptions, fry), 92);
+        assert_eq!(offset_of!(UrsulaSynthOptions, seed), 96);
+        assert_eq!(offset_of!(UrsulaSynthOptions, double_track), 104);
+        assert_eq!(offset_of!(UrsulaSynthOptions, refine_steps), 108);
+        assert_eq!(offset_of!(UrsulaSynthOptions, phase_mod_noise), 112);
+        assert_eq!(offset_of!(UrsulaSynthOptions, _pad0), 116);
+        assert_eq!(offset_of!(UrsulaSynthOptions, carrier_mode), 120);
+        assert_eq!(offset_of!(UrsulaSynthOptions, physics_preset), 128);
+        assert_eq!(offset_of!(UrsulaSynthOptions, shell_path), 136);
+        assert_eq!(offset_of!(UrsulaSynthOptions, preset_id), 144);
+        assert_eq!(offset_of!(UrsulaSynthOptions, prompt), 152);
+    }
+
+    #[test]
+    fn test_ffi_synthesize_pcm_v2_guards_modes_carrier_physics_and_lang() {
+        let engine = build_synthetic_engine_handle(None);
+        let mut err = vec![0 as c_char; 256];
+        let mut pcm = UrsulaPcmBuffer::empty();
+
+        // 1. NULL guards
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2(
+                &engine,
+                ptr::null(),
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        let base_opts = UrsulaSynthOptions::default();
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2(
+                &engine,
+                &base_opts,
+                ptr::null_mut(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2(
+                ptr::null(),
+                &base_opts,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+
+        // 2. Reject bad struct_size, non-zero _pad0, unknown mode, unknown carrier, unknown physics_preset, unknown lang.
+        let bad_size = UrsulaSynthOptions {
+            struct_size: std::mem::size_of::<UrsulaSynthOptions>() - 8,
+            ..UrsulaSynthOptions::default()
+        };
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2(
+                &engine,
+                &bad_size,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert!(buf_to_string(&err).contains("struct_size"));
+
+        let bad_pad = UrsulaSynthOptions {
+            _pad0: 1,
+            ..UrsulaSynthOptions::default()
+        };
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2(
+                &engine,
+                &bad_pad,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert!(buf_to_string(&err).contains("_pad0"));
+
+        let bad_mode = UrsulaSynthOptions {
+            mode: 99,
+            ..UrsulaSynthOptions::default()
+        };
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2(
+                &engine,
+                &bad_mode,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+
+        let lyrics_en = CString::new("la la").unwrap();
+        let midi_csv = CString::new("60,62").unwrap();
+        let bad_carrier = CString::new("kazoo").unwrap();
+        let opts_bad_carrier = UrsulaSynthOptions {
+            lyrics: lyrics_en.as_ptr(),
+            midi_csv: midi_csv.as_ptr(),
+            carrier_mode: bad_carrier.as_ptr(),
+            ..UrsulaSynthOptions::default()
+        };
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2(
+                &engine,
+                &opts_bad_carrier,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+
+        let bad_phys = CString::new("invalid_preset").unwrap();
+        let opts_bad_phys = UrsulaSynthOptions {
+            lyrics: lyrics_en.as_ptr(),
+            midi_csv: midi_csv.as_ptr(),
+            physics_preset: bad_phys.as_ptr(),
+            ..UrsulaSynthOptions::default()
+        };
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2(
+                &engine,
+                &opts_bad_phys,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+
+        let bad_lang = CString::new("zz").unwrap();
+        let opts_bad_lang = UrsulaSynthOptions {
+            lyrics: lyrics_en.as_ptr(),
+            midi_csv: midi_csv.as_ptr(),
+            lang: bad_lang.as_ptr(),
+            ..UrsulaSynthOptions::default()
+        };
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2(
+                &engine,
+                &opts_bad_lang,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+
+        // 3. Mode 0: Japanese lyrics + explicit lang="ja" + tempo<=0 (defaults to 100 BPM)
+        //    + carrier_mode="brass" + phase_mod_noise=1 + physics_preset="operatic_ring".
+        let lyrics_ja = CString::new("さくら さくら").unwrap();
+        let lang_ja = CString::new("ja").unwrap();
+        let carrier_brass = CString::new("brass").unwrap();
+        let phys_ring = CString::new("operatic_ring").unwrap();
+        let opts_m0 = UrsulaSynthOptions {
+            mode: URSULA_MODE_SING_LYRICS,
+            lyrics: lyrics_ja.as_ptr(),
+            midi_csv: midi_csv.as_ptr(),
+            lang: lang_ja.as_ptr(),
+            tempo: 0.0, // <=0 -> defaults to 100.0 BPM
+            phase_mod_noise: 1,
+            carrier_mode: carrier_brass.as_ptr(),
+            physics_preset: phys_ring.as_ptr(),
+            ..UrsulaSynthOptions::default()
+        };
+        let mut pcm_m0 = UrsulaPcmBuffer::empty();
+        let rc_m0 = ursula_engine_synthesize_pcm_v2(
+            &engine,
+            &opts_m0,
+            &mut pcm_m0,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_m0, URSULA_OK, "mode 0 err={}", buf_to_string(&err));
+        assert_eq!(pcm_m0.channels, 1);
+        assert_eq!(pcm_m0.sample_rate, 48_000);
+        assert!(pcm_m0.sample_count > 0 && !pcm_m0.samples.is_null());
+
+        // Compare against neutral physics preset to confirm physics_preset was applied in-place!
+        let opts_m0_neutral = UrsulaSynthOptions {
+            physics_preset: ptr::null(),
+            ..opts_m0
+        };
+        let mut pcm_m0_neutral = UrsulaPcmBuffer::empty();
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2(
+                &engine,
+                &opts_m0_neutral,
+                &mut pcm_m0_neutral,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_OK
+        );
+        assert_eq!(pcm_m0.sample_count, pcm_m0_neutral.sample_count);
+        let s_ring = unsafe { std::slice::from_raw_parts(pcm_m0.samples, pcm_m0.sample_count) };
+        let s_neu = unsafe {
+            std::slice::from_raw_parts(pcm_m0_neutral.samples, pcm_m0_neutral.sample_count)
+        };
+        assert!(s_ring.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+        let max_diff = s_ring
+            .iter()
+            .zip(s_neu.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-6,
+            "operatic_ring physics_preset must alter v2 PCM output (max_diff={max_diff})"
+        );
+
+        // Pipe synthesized PCM directly into ursula_verify_pcm_json!
+        let mut verify_buf = vec![0 as c_char; 2048];
+        let rc_ver = ursula_verify_pcm_json(
+            pcm_m0.samples,
+            pcm_m0.sample_count,
+            pcm_m0.sample_rate,
+            pcm_m0.channels,
+            verify_buf.as_mut_ptr(),
+            verify_buf.len(),
+        );
+        assert_eq!(rc_ver, URSULA_OK);
+        let ver_parsed = json::parse(&buf_to_string(&verify_buf)).expect("valid verify JSON");
+        assert_eq!(ver_parsed.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            ver_parsed.get("sample_rate").and_then(JsonValue::as_u64),
+            Some(48_000)
+        );
+        assert!(ver_parsed.get("echogram_status").and_then(JsonValue::as_str).is_some());
+
+        ursula_engine_free_pcm(&mut pcm_m0);
+        ursula_engine_free_pcm(&mut pcm_m0_neutral);
+
+        // 4. Mode 1: explicit phonemes_score + double_track stereo + phase_mod_noise.
+        let pscore = CString::new("sh ow 63 0.24; m iy 59 0.22").unwrap();
+        let opts_m1 = UrsulaSynthOptions {
+            mode: URSULA_MODE_SING_PHONEMES,
+            phonemes_score: pscore.as_ptr(),
+            double_track: 1,
+            phase_mod_noise: 1,
+            physics_preset: phys_ring.as_ptr(),
+            ..UrsulaSynthOptions::default()
+        };
+        let mut pcm_m1 = UrsulaPcmBuffer::empty();
+        let rc_m1 = ursula_engine_synthesize_pcm_v2(
+            &engine,
+            &opts_m1,
+            &mut pcm_m1,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_m1, URSULA_OK, "mode 1 err={}", buf_to_string(&err));
+        assert_eq!(pcm_m1.channels, 2);
+        assert!(pcm_m1.sample_count > 0 && pcm_m1.sample_count % 2 == 0);
+        ursula_engine_free_pcm(&mut pcm_m1);
+
+        // 5. Mode 2: play_note with vowel + carrier_mode="brass" + refine_steps=1.
+        let vowel_aa = CString::new("aa").unwrap();
+        let opts_m2 = UrsulaSynthOptions {
+            mode: URSULA_MODE_PLAY_NOTE,
+            vowel: vowel_aa.as_ptr(),
+            midi_note: 64.0,
+            dur_sec: 0.20,
+            refine_steps: 1,
+            carrier_mode: carrier_brass.as_ptr(),
+            ..UrsulaSynthOptions::default()
+        };
+        let mut pcm_m2 = UrsulaPcmBuffer::empty();
+        let rc_m2 = ursula_engine_synthesize_pcm_v2(
+            &engine,
+            &opts_m2,
+            &mut pcm_m2,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_m2, URSULA_OK, "mode 2 err={}", buf_to_string(&err));
+        assert_eq!(pcm_m2.channels, 1);
+        assert!(pcm_m2.sample_count > 0 && !pcm_m2.samples.is_null());
+        ursula_engine_free_pcm(&mut pcm_m2);
+    }
+
+    #[test]
+    fn test_ffi_verify_pcm_json_guards_truncation_and_metrics() {
+        let sr = 48_000u32;
+        let mut out = vec![0 as c_char; 2048];
+        let dummy = [0.0f32; 16];
+
+        // 1. NULL guards & zero-cap truncation safety
+        assert_eq!(
+            ursula_verify_pcm_json(dummy.as_ptr(), dummy.len(), sr, 1, ptr::null_mut(), 256),
+            URSULA_ERR_NULL_PTR
+        );
+        let mut sentinel = [0x7Fi8 as c_char; 4];
+        assert_eq!(
+            ursula_verify_pcm_json(dummy.as_ptr(), dummy.len(), sr, 1, sentinel.as_mut_ptr(), 0),
+            URSULA_ERR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(sentinel, [0x7Fi8 as c_char; 4]);
+
+        assert_eq!(
+            ursula_verify_pcm_json(ptr::null(), 16, sr, 1, out.as_mut_ptr(), out.len()),
+            URSULA_ERR_NULL_PTR
+        );
+        assert!(buf_to_string(&out).contains("NULL"));
+
+        assert_eq!(
+            ursula_verify_pcm_json(dummy.as_ptr(), dummy.len(), 0, 1, out.as_mut_ptr(), out.len()),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ursula_verify_pcm_json(dummy.as_ptr(), dummy.len(), sr, 3, out.as_mut_ptr(), out.len()),
+            URSULA_ERR_INVALID_ARG
+        );
+
+        // 2. Truncation returns URSULA_ERR_BUFFER_TOO_SMALL and NUL-terminates cleanly
+        let mut tiny = vec![0x55i8 as c_char; 24];
+        let rc_trunc = ursula_verify_pcm_json(
+            dummy.as_ptr(),
+            dummy.len(),
+            sr,
+            1,
+            tiny.as_mut_ptr(),
+            tiny.len(),
+        );
+        assert_eq!(rc_trunc, URSULA_ERR_BUFFER_TOO_SMALL);
+        assert_eq!(tiny[23], 0);
+        assert_eq!(buf_to_string(&tiny).len(), 23);
+
+        // 3. Full voiced stereo signal check
+        let n = (sr / 2) as usize;
+        let f0 = 220.0f64;
+        let mut stereo = Vec::with_capacity(n * 2);
+        let mut rng = crate::nn::Rng::new(0xB4EA_7401);
+        let mut lp = 0.0f32;
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            let mut s = 0.0;
+            for h in 1..=12 {
+                s += (std::f64::consts::TAU * f0 * h as f64 * t).sin() / (h as f64);
+            }
+            let w = rng.randn();
+            lp = 0.88 * lp + 0.12 * w;
+            let sample = (0.3 * s) as f32 + 0.03 * lp;
+            stereo.push(sample);
+            stereo.push(sample);
+        }
+        stereo[0] = 0.99995;
+
+        let rc_ok = ursula_verify_pcm_json(
+            stereo.as_ptr(),
+            stereo.len(),
+            sr,
+            2,
+            out.as_mut_ptr(),
+            out.len(),
+        );
+        assert_eq!(rc_ok, URSULA_OK);
+        let parsed = json::parse(&buf_to_string(&out)).expect("strict RFC-8259 JSON");
+        assert_eq!(parsed.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(parsed.get("channels").and_then(JsonValue::as_u64), Some(2));
+        assert_eq!(parsed.get("clipped_samples").and_then(JsonValue::as_u64), Some(1));
+        let med_f0 = parsed.get("median_f0_hz").and_then(JsonValue::as_f64).unwrap();
+        assert!((med_f0 - f0).abs() < 2.0, "expected ~220 Hz, got {med_f0}");
+        assert_eq!(
+            parsed.get("echogram_status").and_then(JsonValue::as_str),
+            Some("CLEAN")
+        );
+        let void_score = parsed
+            .get("echogram_void_score")
+            .and_then(JsonValue::as_f64)
+            .unwrap();
+        assert!((0.0..=100.0).contains(&void_score) && void_score > 70.0);
     }
 }

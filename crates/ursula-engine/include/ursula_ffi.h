@@ -11,13 +11,57 @@ extern "C" {
 /** Opaque handle holding preloaded VOXFLOW2 + VOXVOC01/VOXVOC02 weights and caches in RAM. */
 typedef struct UrsulaEngineHandle UrsulaEngineHandle;
 
-/** Owned interleaved f32 PCM audio buffer returned by ursula_engine_sing_pcm() / ursula_engine_play_note_pcm(). */
+/** Owned interleaved f32 PCM audio buffer returned by ursula_engine_sing_pcm() / ursula_engine_play_note_pcm() / ursula_engine_synthesize_pcm_v2(). */
 typedef struct {
     float* samples;       /* interleaved f32 PCM in [-1.0, 1.0] */
     size_t sample_count;  /* total f32 elements (frames * channels) */
     uint32_t sample_rate; /* 48000 */
     uint32_t channels;    /* 1 (mono) or 2 (stereo double_track / double_width) */
 } UrsulaPcmBuffer;
+
+/** Synthesis mode constants for UrsulaSynthOptions.mode. */
+enum {
+    URSULA_MODE_SING_LYRICS   = 0,
+    URSULA_MODE_SING_PHONEMES = 1,
+    URSULA_MODE_PLAY_NOTE     = 2
+};
+
+/**
+ * Versioned, zero-implicit-padding C-ABI synthesis options struct for
+ * ursula_engine_synthesize_pcm_v2().
+ *
+ * Callers MUST set struct_size = sizeof(UrsulaSynthOptions) and _pad0 = 0.
+ */
+typedef struct {
+    size_t struct_size;           /* MUST equal sizeof(UrsulaSynthOptions) */
+    uint32_t mode;                /* 0 = sing (lyrics+midi_csv), 1 = sing (phonemes_score), 2 = play_note (vowel+midi_note+dur_sec) */
+    uint32_t singer_id;
+    const char* lyrics;           /* mode 0 */
+    const char* midi_csv;         /* mode 0 */
+    const char* phonemes_score;   /* mode 1 */
+    const char* vowel;            /* mode 2 */
+    const char* lang;             /* NULL/"" = auto-detect EN/JA/SV, or "en"|"ja"|"sv" */
+    float tempo;                  /* mode 0 (BPM, <=0 -> 100.0) */
+    float midi_note;              /* mode 2 */
+    float dur_sec;                /* mode 2 */
+    float breath;                 /* [0, 1] */
+    float tension;                /* [-1, 1] */
+    float clean_studio;           /* [0, 1] */
+    float chest;                  /* [-1, 1] */
+    float air;                    /* [0, 1] */
+    float brightness;             /* [-1, 1] */
+    float fry;                    /* [0, 1] */
+    uint64_t seed;
+    int32_t double_track;         /* 0 = mono, !=0 = parallel stereo double_track */
+    int32_t refine_steps;         /* <0 = default (0), >=0 = override */
+    int32_t phase_mod_noise;      /* 0 = model default, !=0 = enable FLAG_PHASE_MOD_NOISE */
+    int32_t _pad0;                /* explicit alignment padding (must be 0) */
+    const char* carrier_mode;     /* NULL/""/"default" | "flat" | "lf" | "brass" | "bowed" | "reed" */
+    const char* physics_preset;   /* NULL/""/"neutral" | "vocal_silk" | "operatic_ring" | "breathy_intimate" */
+    const char* shell_path;       /* optional .shell path */
+    const char* preset_id;        /* optional preset id */
+    const char* prompt;           /* optional modifier prompt */
+} UrsulaSynthOptions;
 
 /** Return status codes for Ursula C-ABI functions. */
 enum {
@@ -191,11 +235,50 @@ int32_t ursula_engine_play_note_pcm(
 );
 
 /**
- * Releases an UrsulaPcmBuffer populated by ursula_engine_sing_pcm() or
- * ursula_engine_play_note_pcm() and zeroes all fields.
+ * Releases an UrsulaPcmBuffer populated by ursula_engine_sing_pcm(),
+ * ursula_engine_play_note_pcm(), or ursula_engine_synthesize_pcm_v2() and zeroes all fields.
  * Passing NULL or calling twice is a safe no-op.
  */
 void ursula_engine_free_pcm(UrsulaPcmBuffer* pcm);
+
+/**
+ * Versioned, extensible in-RAM PCM synthesis entry point driven by UrsulaSynthOptions.
+ *
+ * Validates opts != NULL, opts->struct_size == sizeof(UrsulaSynthOptions), and
+ * opts->_pad0 == 0 (returning URSULA_ERR_INVALID_ARG on mismatch). Dispatches mode 0
+ * (lyrics + midi_csv with auto EN/JA/SV or explicit lang), mode 1 (phonemes_score),
+ * or mode 2 (play_note), supporting custom carrier_mode, FLAG_PHASE_MOD_NOISE,
+ * parallel stereo double_track, and optional in-place physics_preset sculpting before
+ * returning out_pcm.
+ *
+ * Always release successful buffers with ursula_engine_free_pcm().
+ *
+ * Returns URSULA_OK (0) on success, or a negative error code with details in err_buf.
+ */
+int32_t ursula_engine_synthesize_pcm_v2(
+    const UrsulaEngineHandle* handle,
+    const UrsulaSynthOptions* opts,
+    UrsulaPcmBuffer* out_pcm,
+    char* err_buf,
+    size_t err_cap
+);
+
+/**
+ * Pure-Rust in-RAM PCM acoustic quality verifier (ECHOGRAM E_ih, MPM-FFT median F0,
+ * peak/RMS dBFS, and clipping count), writing strict RFC-8259 compact JSON into
+ * out_json_buf (always NUL-terminated when out_json_buf != NULL && out_json_cap > 0).
+ *
+ * Returns URSULA_OK (0) on success, URSULA_ERR_BUFFER_TOO_SMALL (-7) if truncated,
+ * or another negative error code on failure.
+ */
+int32_t ursula_verify_pcm_json(
+    const float* samples,
+    size_t sample_count,
+    uint32_t sample_rate,
+    uint32_t channels,
+    char* out_json_buf,
+    size_t out_json_cap
+);
 
 /**
  * Applies zero-disk in-place physical acoustics sculpting (Dang-Honda piriform fossa

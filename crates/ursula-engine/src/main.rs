@@ -27,11 +27,12 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
+use ursula_engine::bench::{run_bench_from_paths, BenchConfig};
 use ursula_engine::expression::{generate_note_f0_curve_seeded, track_seed, SplitMix64};
 use ursula_engine::f16::{read_f32_vec, write_f32_slice};
 use ursula_engine::flow::{
-    align_lyrics_and_midi, resolve_singer_id, FlowOutput, FlowParams, ScorePhoneme, VoxFlowModel,
-    SINGERS, VOXFLOW1_MAGIC,
+    align_lyrics_and_midi_lang, resolve_singer_id, FlowOutput, FlowParams, ScorePhoneme,
+    VoxFlowModel, SINGERS, VOXFLOW1_MAGIC,
 };
 use ursula_engine::flow2::{
     build_play_note_score, parse_phonemes_score, transpose_frame_to_channel, Flow2Params,
@@ -41,6 +42,10 @@ use ursula_engine::g2p::{
     is_pause_id, lyric_to_phonemes_lang, phonemes_to_ursula_ids, G2pOverrides, PH_BR, PH_SIL,
 };
 use ursula_engine::json::{self, Value as JsonValue};
+use ursula_engine::mcp::run_mcp_stdio;
+use ursula_engine::midi::{
+    parse_midi_file, score_from_midi_and_lyrics, summary_to_json, write_midi_bytes, MidiNote,
+};
 use ursula_engine::nsf::{VoxNsfModel, VOXNSF01_MAGIC};
 use ursula_engine::oscore::{
     is_vowel, midi_to_hz as midi_to_hz_f64, note_name_to_midi, parse_oscore_bytes, plan_timeline,
@@ -52,12 +57,15 @@ use ursula_engine::osing::{
 };
 use ursula_engine::physics::{apply_physics_sculpt_with_stats, PhysicsSculptParams};
 use ursula_engine::presets::{
-    self, apply_slider_dsp, compile_prompt_to_sliders, PresetVault, SliderState,
+    self, apply_formant_shift_to_mel, apply_slider_dsp, apply_slider_expression_to_f0,
+    compile_prompt_to_sliders, PresetVault, SliderState,
 };
 use ursula_engine::shell::{clone_shell_from_wav, load_shell};
 use ursula_engine::synth_dsp::{synth_track_dsp, DspDefaults, DspNote, DspProfile, DspTrackParams};
 use ursula_engine::verify::{verify_wav_file, VerifyConfig, VerifyNote};
-use ursula_engine::vocos::{VoxVocosModel, VOXVOC01_MAGIC, VOXVOC02_MAGIC};
+use ursula_engine::vocos::{
+    VocoderCarrierMode, VoxVocosModel, FLAG_PHASE_MOD_NOISE, VOXVOC01_MAGIC, VOXVOC02_MAGIC,
+};
 use ursula_engine::wav::{
     read_wav_all, write_wav_format, write_wav_mono, write_wav_mono_format, write_wav_stereo_format,
     WavFormat,
@@ -248,6 +256,34 @@ impl Vocoder {
         }
     }
 
+    fn vocode_with_physics_options(
+        &self,
+        mel: &[f32],
+        f0_hz: &[f32],
+        seed: u64,
+        carrier_mode: VocoderCarrierMode,
+        flag_or_mask: u32,
+    ) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Nsf(m) => {
+                if carrier_mode != VocoderCarrierMode::ModelDefault || flag_or_mask != 0 {
+                    return Err(
+                        "--carrier and --phase-mod-noise require a VOXVOC01/VOXVOC02 vocoder (not VOXNSF01)"
+                            .to_string(),
+                    );
+                }
+                m.vocode(mel, f0_hz, seed)
+            }
+            Self::Vocos(m) => {
+                if carrier_mode == VocoderCarrierMode::ModelDefault && flag_or_mask == 0 {
+                    m.vocode(mel, f0_hz, seed)
+                } else {
+                    m.vocode_with_physics_options(mel, f0_hz, None, seed, carrier_mode, flag_or_mask)
+                }
+            }
+        }
+    }
+
     fn with_urslora1_blocks(&self, lora_blocks: &[String]) -> Result<Self, String> {
         match self {
             Self::Vocos(m) => Ok(Self::Vocos(m.with_urslora1_entries(lora_blocks)?)),
@@ -300,26 +336,70 @@ fn render_and_write_wav(
     double_track: bool,
     slider_dsp: Option<&SliderState>,
     physics_sculpt: Option<&PhysicsSculptParams>,
+    carrier_mode: VocoderCarrierMode,
+    vocoder_flag_mask: u32,
     wav_format: WavFormat,
     out_wav: &str,
     t0: Instant,
 ) -> Result<(), String> {
     let sr = vocoder.sample_rate() as u32;
-    let flow_l = acoustic.infer_score(score, opts)?;
-    let wav_l = vocoder.vocode(&flow_l.mel, &flow_l.f0_hz, opts.seed)?;
+    let hop = vocoder.hop_length();
+    let n_mels = vocoder.n_mels();
 
     if double_track {
-        // Independent second retake with distinct seed for organic zero-chorus stereo width
-        let seed_r = opts
-            .seed
-            .wrapping_add(1337)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        // Independent parallel stereo retakes using distinct deterministic seeds.
+        let seed_r = ursula_engine::expression::double_track_right_seed(opts.seed);
         let opts_r = AcousticSynthOpts {
             seed: seed_r,
             ..opts.clone()
         };
-        let flow_r = acoustic.infer_score(score, &opts_r)?;
-        let wav_r = vocoder.vocode(&flow_r.mel, &flow_r.f0_hz, seed_r)?;
+        let (res_l, res_r) = std::thread::scope(|s| {
+            let h_l = s.spawn(|| -> Result<(usize, Vec<f32>), String> {
+                let mut flow_l = acoustic.infer_score(score, opts)?;
+                if let Some(sliders) = slider_dsp {
+                    apply_slider_expression_to_f0(&mut flow_l.f0_hz, hop, sr, sliders);
+                    apply_formant_shift_to_mel(
+                        &mut flow_l.mel,
+                        n_mels,
+                        flow_l.n_frames,
+                        sliders.formant_shift_st,
+                    );
+                }
+                let w = vocoder.vocode_with_physics_options(
+                    &flow_l.mel,
+                    &flow_l.f0_hz,
+                    opts.seed,
+                    carrier_mode,
+                    vocoder_flag_mask,
+                )?;
+                Ok((flow_l.n_frames, w))
+            });
+            let r = (|| -> Result<Vec<f32>, String> {
+                let mut flow_r = acoustic.infer_score(score, &opts_r)?;
+                if let Some(sliders) = slider_dsp {
+                    apply_slider_expression_to_f0(&mut flow_r.f0_hz, hop, sr, sliders);
+                    apply_formant_shift_to_mel(
+                        &mut flow_r.mel,
+                        n_mels,
+                        flow_r.n_frames,
+                        sliders.formant_shift_st,
+                    );
+                }
+                vocoder.vocode_with_physics_options(
+                    &flow_r.mel,
+                    &flow_r.f0_hz,
+                    seed_r,
+                    carrier_mode,
+                    vocoder_flag_mask,
+                )
+            })();
+            let l = h_l
+                .join()
+                .unwrap_or_else(|_| Err("left double-track worker panicked".to_string()));
+            (l, r)
+        });
+        let (n_frames_l, wav_l) = res_l?;
+        let wav_r = res_r?;
         let (mut out_l, mut out_r, len_max) = if let Some(sliders) = slider_dsp {
             // Neural dual-retake already provides true stereo width; apply tonal/dynamics DSP cleanly.
             let mut per_ch = sliders.clone();
@@ -351,10 +431,31 @@ fn render_and_write_wav(
             out_wav,
             dur_s,
             sr,
-            flow_l.n_frames,
+            n_frames_l,
             elapsed / dur_s.max(1e-6)
         );
-    } else if let Some(sliders) = slider_dsp {
+        return Ok(());
+    }
+
+    let mut flow_l = acoustic.infer_score(score, opts)?;
+    if let Some(sliders) = slider_dsp {
+        apply_slider_expression_to_f0(&mut flow_l.f0_hz, hop, sr, sliders);
+        apply_formant_shift_to_mel(
+            &mut flow_l.mel,
+            n_mels,
+            flow_l.n_frames,
+            sliders.formant_shift_st,
+        );
+    }
+    let wav_l = vocoder.vocode_with_physics_options(
+        &flow_l.mel,
+        &flow_l.f0_hz,
+        opts.seed,
+        carrier_mode,
+        vocoder_flag_mask,
+    )?;
+
+    if let Some(sliders) = slider_dsp {
         let (mut proc_l, opt_r) = apply_slider_dsp(&wav_l, sr, sliders);
         if let Some(mut proc_r) = opt_r {
             if let Some(phys) = physics_sculpt {
@@ -483,6 +584,12 @@ fn print_usage() {
                Validate SHA-256 integrity and inspect an URSHELL1 .shell file.\n\
            ursula physics-sculpt <in.wav> <out.wav> [--preset vocal_silk|operatic_ring|breathy_intimate|neutral] [--piriform-db -6.0] [--piriform-hz 4650] [--lip-air 0.0] [--wav-format pcm16|pcm24|f32] [--json]\n\
                Apply pure-Rust Dang-Honda piriform notch, Levine-Schwinger lip presence, catch-breath air floor & soft limiter.\n\
+           ursula bench --flow <vox_flow2.bin> --vocoder <vox_vocoder.bin> [--iters 7] [--warmup 2] [--dur 0.65] [--refine-steps 0] [--double-track] [--physics operatic_ring] [--phrase] [--json]\n\
+               Run reproducible --release per-stage benchmark (flow2, vocos, physics_sculpt, E2E min/p50/p99, RTF, GFLOP/s).\n\
+           ursula midi-inspect <song.mid> [--json]\n\
+               Parse a Standard MIDI File (SMF 0/1) and emit tempo, track count, duration, and melody notes.\n\
+           ursula --mcp | ursula mcp\n\
+               Start the built-in zero-dependency JSON-RPC 2.0 MCP stdio server (7 live Ursula tools).\n\
          \n\
          LEGACY USAGE:\n\
            ursula sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> \"<lyrics>\" <midi_csv> <out.wav> [OPTIONS]\n\
@@ -494,21 +601,30 @@ fn print_usage() {
                --double-track            Render stereo double-tracked takes using 2 distinct retake seeds\n\
                --breath 0..1             Breathiness control in [0, 1] (default: 0.2)\n\
                --tension -1..1           Vocal tension control in [-1, 1] (default: 0.0)\n\
+               --chest -1..1             Chest-weight low-shelf warmth in [-1, 1]\n\
+               --air 0..1                High-frequency airiness control in [0, 1]\n\
+               --brightness -1..1        Presence/brightness control in [-1, 1]\n\
+               --fry 0..1                Sub-harmonic vocal fry texture in [0, 1]\n\
                --tempo BPM               Score tempo in BPM (default: 100.0)\n\
+               --lang en|ja|sv           Lyric G2P language override (default: auto-detect EN/JA/SV)\n\
                --clean-studio 0..1       VOXFLOW2 studio cleanliness control (default: 1.0)\n\
-               --refine-steps N          VOXFLOW2 RK2 shallow-flow steps (default: 8; 0 = base_mel only)\n\
+               --refine-steps N          VOXFLOW2 RK2 shallow-flow steps (default: 0 = base_mel only)\n\
                --refine-sigma F          VOXFLOW2 shallow-flow init noise sigma (default: 0.08)\n\
                --preset <id>             Load preset defaults & DSP post-chain (id, name, or voice_slug)\n\
                --presets-file <path>     Custom preset vault JSON path (default: models/presets/ursula_presets_v1.json)\n\
                --prompt \"<modifiers>\"    Stack deterministic prompt-to-slider modifiers on active state\n\
                --shell <file.shell>      Load verified URSHELL1 voice shell (speaker blend + auto-calibrated sliders)\n\
                --physics <preset>        Optional physical acoustics sculpt (vocal_silk|operatic_ring|breathy_intimate|neutral)\n\
+               --carrier <mode>          VOXVOC02 harmonic carrier (default|flat|lf|brass|bowed|reed)\n\
+               --phase-mod-noise         Enable VOXVOC02 glottal open-phase synchronous noise modulation\n\
                --wav-format FMT          Output WAV format: pcm16|pcm24|f32 (default: pcm16)\n\
                --phonemes-score \"<...>\"  Explicit phoneme score ('ph1 ph2 ... <midi> <dur_s>; ...')\n\
+               --midi <song.mid>         Drive melody pitches & note durations directly from a Standard MIDI File (SMF 0/1)\n\
+               --export-mid <out.mid>    Export the synthesized vocal melody as a Standard MIDI File (SMF 0)\n\
          \n\
            ursula play-note <vox_flow.bin> <vox_vocoder.bin> <singer> <vowel_ph> <midi> <dur_s> <out.wav> [OPTIONS]\n\
                Playable sustained vocal note ('aa', 'iy', 'uw', 'm', 'sh aa', 's iy', etc.).\n\
-               --breath F --tension F --seed N --double-track --clean-studio F --refine-steps N --refine-sigma F --preset <id> --presets-file <path> --prompt \"<modifiers>\" --shell <file.shell> --physics <preset> --wav-format pcm16|pcm24|f32\n\
+               --breath F --tension F --chest F --air F --brightness F --fry F --seed N --double-track --clean-studio F --refine-steps N --refine-sigma F --preset <id> --presets-file <path> --prompt \"<modifiers>\" --shell <file.shell> --physics <preset> --carrier <mode> --phase-mod-noise --wav-format pcm16|pcm24|f32\n\
          \n\
            ursula verify-flow2 <vox_flow2.bin> <frame_feats_f32.bin> <score_f0_f32.bin> <x0_f32.bin> <n_frames> <out_mel_f32.bin> <out_pros_f32.bin> [OPTIONS]\n\
                Deterministic PyTorch-vs-Rust VOXFLOW2 parity harness (frame_feats is [cond_in_dim, n_frames] channel-major).\n\
@@ -2973,7 +3089,7 @@ fn resolve_cli_synth_controls(
                 breath: breath_arg.unwrap_or(default_breath),
                 tension: tension_arg.unwrap_or(0.0),
                 clean_studio: clean_arg.unwrap_or(1.0),
-                refine_steps: refine_steps_arg.unwrap_or(8),
+                refine_steps: refine_steps_arg.unwrap_or(presets::REFINE_STEPS_DEFAULT as usize),
                 refine_sigma: refine_sigma_arg.unwrap_or(0.08),
                 use_duration_net: false,
             },
@@ -3011,7 +3127,7 @@ fn resolve_cli_synth_controls(
             breath: default_breath,
             tension: 0.0,
             clean_studio: 1.0,
-            refine_steps: 8,
+            refine_steps: presets::REFINE_STEPS_DEFAULT,
             refine_sigma: 0.08,
             ..SliderState::default()
         }
@@ -3072,12 +3188,17 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
     let mut prompt_opt: Option<&str> = None;
     let mut shell_opt: Option<&str> = None;
     let mut physics_opt: Option<&str> = None;
+    let mut carrier_mode = VocoderCarrierMode::ModelDefault;
+    let mut vocoder_flag_mask: u32 = 0;
+    let mut lang_opt: Option<&str> = None;
     let mut chest_arg: Option<f32> = None;
     let mut air_arg: Option<f32> = None;
     let mut brightness_arg: Option<f32> = None;
     let mut fry_arg: Option<f32> = None;
     let mut wav_format = WavFormat::Pcm16;
     let mut phonemes_score: Option<&str> = None;
+    let mut midi_file_opt: Option<&str> = None;
+    let mut export_mid_opt: Option<&str> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -3231,6 +3352,33 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
                     .ok_or("--phonemes-score requires a score string")?;
                 phonemes_score = Some(v.as_str());
             }
+            "--carrier" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--carrier requires default|flat|lf|brass|bowed|reed")?;
+                carrier_mode = VocoderCarrierMode::parse(v)?;
+            }
+            "--phase-mod-noise" => {
+                vocoder_flag_mask |= FLAG_PHASE_MOD_NOISE;
+            }
+            "--lang" => {
+                i += 1;
+                let v = args.get(i).ok_or("--lang requires en|ja|sv")?;
+                lang_opt = Some(v.as_str());
+            }
+            "--midi" => {
+                i += 1;
+                let v = args.get(i).ok_or("--midi requires a .mid file path")?;
+                midi_file_opt = Some(v.as_str());
+            }
+            "--export-mid" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--export-mid requires an output .mid file path")?;
+                export_mid_opt = Some(v.as_str());
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown option '{}'", other));
             }
@@ -3255,6 +3403,32 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
             };
             let sc = parse_phonemes_score(ps_str)?;
             (fp, vp, sg, ow, sc, false)
+        } else if let Some(mid_path) = midi_file_opt {
+            let (fp, vp, sg, lyrics_arg, ow) = match positional.len() {
+                5 => (
+                    positional[0],
+                    positional[1],
+                    positional[2],
+                    positional[3],
+                    positional[4],
+                ),
+                6 => (
+                    positional[0],
+                    positional[1],
+                    positional[2],
+                    positional[3],
+                    positional[5],
+                ),
+                _ => {
+                    return Err(
+                        "sing with --midi expects 5 positional args (<flow> <vocoder> <singer> \"<lyrics>\" <out.wav>) or 6"
+                            .to_string(),
+                    );
+                }
+            };
+            let summary = parse_midi_file(Path::new(mid_path))?;
+            let sc = score_from_midi_and_lyrics(&summary, lyrics_arg, lang_opt)?;
+            (fp, vp, sg, ow, sc, false)
         } else {
             if positional.len() != 6 {
                 return Err(
@@ -3262,7 +3436,7 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
                         .to_string(),
                 );
             }
-            let sc = align_lyrics_and_midi(positional[3], positional[4], tempo_bpm)?;
+            let sc = align_lyrics_and_midi_lang(positional[3], positional[4], tempo_bpm, lang_opt)?;
             (
                 positional[0],
                 positional[1],
@@ -3272,6 +3446,51 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
                 true,
             )
         };
+
+    if let Some(export_path) = export_mid_opt {
+        let mut t_sec = 0.0f64;
+        let mut mid_notes: Vec<MidiNote> = Vec::new();
+        let mut last_note_index: Option<usize> = None;
+        for sp in &score {
+            let d = (sp.base_dur_s as f64).max(0.0);
+            if sp.midi > 0.0 && !is_pause_id(sp.ph_id) {
+                let m = sp.midi.round().clamp(0.0, 127.0) as u8;
+                let same_note = last_note_index == Some(sp.note_index);
+                if same_note {
+                    if let Some(last) = mid_notes.last_mut() {
+                        if last.midi == m && (t_sec - (last.start_sec + last.dur_sec)).abs() < 1e-4 {
+                            last.dur_sec += d;
+                        } else {
+                            mid_notes.push(MidiNote {
+                                start_sec: t_sec,
+                                dur_sec: d,
+                                midi: m,
+                                velocity: 96,
+                                channel: 0,
+                                track: 0,
+                            });
+                        }
+                    }
+                } else {
+                    mid_notes.push(MidiNote {
+                        start_sec: t_sec,
+                        dur_sec: d,
+                        midi: m,
+                        velocity: 96,
+                        channel: 0,
+                        track: 0,
+                    });
+                }
+                last_note_index = Some(sp.note_index);
+            } else {
+                last_note_index = None;
+            }
+            t_sec += d;
+        }
+        let bytes = write_midi_bytes(&mid_notes, tempo_bpm as f64)?;
+        fs::write(export_path, &bytes)
+            .map_err(|e| format!("failed to write MIDI file '{}': {}", export_path, e))?;
+    }
 
     let t0 = Instant::now();
     let singer_id = resolve_singer_id(singer_arg)?;
@@ -3328,6 +3547,8 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
         double_track,
         slider_dsp.as_ref(),
         physics_sculpt.as_ref(),
+        carrier_mode,
+        vocoder_flag_mask,
         wav_format,
         out_wav,
         t0,
@@ -3349,6 +3570,8 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
     let mut prompt_opt: Option<&str> = None;
     let mut shell_opt: Option<&str> = None;
     let mut physics_opt: Option<&str> = None;
+    let mut carrier_mode = VocoderCarrierMode::ModelDefault;
+    let mut vocoder_flag_mask: u32 = 0;
     let mut chest_arg: Option<f32> = None;
     let mut air_arg: Option<f32> = None;
     let mut brightness_arg: Option<f32> = None;
@@ -3492,6 +3715,16 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
                     .ok_or("--wav-format requires pcm16|pcm24|f32")?;
                 wav_format = WavFormat::from_str_name(v)?;
             }
+            "--carrier" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--carrier requires default|flat|lf|brass|bowed|reed")?;
+                carrier_mode = VocoderCarrierMode::parse(v)?;
+            }
+            "--phase-mod-noise" => {
+                vocoder_flag_mask |= FLAG_PHASE_MOD_NOISE;
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown option '{}'", other));
             }
@@ -3577,10 +3810,121 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
         double_track,
         slider_dsp.as_ref(),
         physics_sculpt.as_ref(),
+        carrier_mode,
+        vocoder_flag_mask,
         wav_format,
         out_wav,
         t0,
     )?;
+    Ok(0)
+}
+
+fn cmd_midi_inspect(args: &[String]) -> Result<i32, String> {
+    let mut mid_path: Option<&str> = None;
+    let mut json_out = false;
+    for a in args {
+        if a == "--json" {
+            json_out = true;
+        } else if a.starts_with("--") {
+            return Err(format!("unknown option '{a}' for midi-inspect"));
+        } else if mid_path.is_none() {
+            mid_path = Some(a.as_str());
+        } else {
+            return Err(format!("unexpected argument '{a}' for midi-inspect"));
+        }
+    }
+    let path = mid_path.ok_or("midi-inspect requires <song.mid>")?;
+    let summary = parse_midi_file(Path::new(path))?;
+    if json_out {
+        println!("{}", summary_to_json(&summary));
+    } else {
+        println!(
+            "MIDI SMF format={} tracks={} tpq={} tempo={:.2} BPM notes={} duration={:.3}s",
+            summary.format,
+            summary.track_count,
+            summary.ticks_per_quarter,
+            summary.tempo_bpm,
+            summary.notes.len(),
+            summary.duration_sec
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_bench(args: &[String]) -> Result<i32, String> {
+    let mut flow_path: Option<String> = None;
+    let mut vocoder_path: Option<String> = None;
+    let mut cfg = BenchConfig::default();
+    let mut json_out = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--flow" => {
+                i += 1;
+                flow_path = Some(args.get(i).ok_or("--flow requires a path")?.clone());
+            }
+            "--vocoder" => {
+                i += 1;
+                vocoder_path = Some(args.get(i).ok_or("--vocoder requires a path")?.clone());
+            }
+            "--iters" => {
+                i += 1;
+                let v = args.get(i).ok_or("--iters requires an integer")?;
+                cfg.iters = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --iters '{v}'"))?;
+            }
+            "--warmup" => {
+                i += 1;
+                let v = args.get(i).ok_or("--warmup requires an integer")?;
+                cfg.warmup = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --warmup '{v}'"))?;
+            }
+            "--dur" => {
+                i += 1;
+                let v = args.get(i).ok_or("--dur requires a float seconds value")?;
+                cfg.note_dur_sec = v
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --dur '{v}'"))?;
+            }
+            "--refine-steps" => {
+                i += 1;
+                let v = args.get(i).ok_or("--refine-steps requires an integer")?;
+                cfg.refine_steps = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --refine-steps '{v}'"))?;
+            }
+            "--double-track" => {
+                cfg.double_track = true;
+            }
+            "--phrase" | "--sing" => {
+                cfg.phrase_mode = true;
+            }
+            "--physics" => {
+                i += 1;
+                cfg.physics_preset = args
+                    .get(i)
+                    .ok_or("--physics requires a preset name")?
+                    .clone();
+            }
+            "--json" => {
+                json_out = true;
+            }
+            other => return Err(format!("unknown option '{other}' for bench")),
+        }
+        i += 1;
+    }
+
+    let fp = flow_path.unwrap_or_else(|| "models/ursula_flow2_29.bin".to_string());
+    let vp = vocoder_path.unwrap_or_else(|| "models/ursula_vocos_v2_48k.bin".to_string());
+    let report = run_bench_from_paths(&fp, &vp, &cfg)?;
+    if json_out {
+        println!("{}", report.to_json());
+    } else {
+        println!("{}", report.to_human_table());
+    }
     Ok(0)
 }
 
@@ -3840,9 +4184,15 @@ fn cmd_vocode_vocos(args: &[String]) -> Result<i32, String> {
 
     let dur_s = (wav.len() as f64) / (sr as f64);
     let elapsed = t0.elapsed().as_secs_f64();
+    let voc_tag = if vocos.header.is_v2() {
+        "VOXVOC02"
+    } else {
+        "VOXVOC01"
+    };
     println!(
-        "Vocoded {} frames [VOXVOC01] -> {} ({:.2}s @ {} Hz, {} samples, RTF={:.3}x)",
+        "Vocoded {} frames [{}] -> {} ({:.2}s @ {} Hz, {} samples, RTF={:.3}x)",
         n_frames,
+        voc_tag,
         out_wav,
         dur_s,
         sr,
@@ -3872,6 +4222,9 @@ fn main() {
         "clone-shell" => cmd_clone_shell(&args[2..]),
         "inspect-shell" => cmd_inspect_shell(&args[2..]),
         "physics-sculpt" => cmd_physics_sculpt(&args[2..]),
+        "bench" => cmd_bench(&args[2..]),
+        "midi-inspect" => cmd_midi_inspect(&args[2..]),
+        "mcp" | "--mcp" => run_mcp_stdio(),
         "sing" => {
             if args[2..].iter().any(|a| a == "--voice") {
                 cmd_sing_take(&args[2..])

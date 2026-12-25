@@ -485,14 +485,14 @@ struct ContentView: View {
             // Hero Vocalist Stage
             VocalistStageView(
                 audioLevel: bridge.audioLevel,
-                isPlaying: bridge.isPlaying,
+                isPlaying: bridge.isPlaying || bridge.activeVoiceCount > 0,
                 isSynthesizing: bridge.isSynthesizing,
                 sliders: bridge.sliders,
                 activeTitle: bridge.selectedPreset?.name ?? "Ursula Voice",
                 activeSubtitle: activeSubtitle,
                 activeShell: bridge.activeShell
             )
-            .frame(minHeight: 185, maxHeight: .infinity)
+            .frame(minHeight: 175, maxHeight: .infinity)
 
             // Error Banner (only when needed)
             if let err = bridge.errorBanner {
@@ -539,7 +539,9 @@ struct ContentView: View {
                             .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.white.opacity(0.11), lineWidth: 1))
                     }
-                    .frame(width: 240)
+                    .frame(width: 210)
+
+                    tempoControl
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text("STEREO")
@@ -683,6 +685,8 @@ struct ContentView: View {
                         .lineLimit(1)
                 }
 
+                carrierControlRow
+
                 LazyVGrid(
                     columns: [
                         GridItem(.flexible(), spacing: 12),
@@ -741,9 +745,9 @@ struct ContentView: View {
             // Bottom Action & Transport Bar
             transportBar
 
-            // Interactive 2-Octave Glass Piano + Live CoreMIDI Audition Strip
-            PianoKeyboardView { midi, vowel in
-                bridge.playLiveNote(midi: midi, vowel: vowel)
+            // Interactive 2-Octave Glass Piano + Live CoreMIDI 8-Voice Polyphonic Audition Strip
+            PianoKeyboardView { midi, vowel, velocity in
+                bridge.playLiveNote(midi: midi, vowel: vowel, velocity: velocity, prompt: promptText)
             }
         }
     }
@@ -757,163 +761,170 @@ struct ContentView: View {
     // MARK: - Synthesize & Transport Bar
 
     private var transportBar: some View {
-        HStack(spacing: 14) {
-            // Primary Synthesize & Play (⌘↵)
-            Button {
-                Task {
-                    await bridge.synthesize(
-                        lyrics: lyrics,
-                        midiCSV: midiCSV,
-                        prompt: promptText,
-                        doubleTrack: doubleTrack
-                    )
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    if bridge.isSynthesizing {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(.white)
-                    } else {
-                        Image(systemName: "waveform.path.ecg")
-                            .font(.system(size: 14, weight: .bold))
-                    }
-                    Text(bridge.isSynthesizing ? "Synthesizing…" : "Synthesize & Play")
-                        .font(.system(size: 13.5, weight: .bold, design: .rounded))
-                    Text("⌘↵")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 10)
-                .background(
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.18, green: 0.72, blue: 0.96),
-                            Color(red: 0.48, green: 0.36, blue: 0.96)
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    ),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(.white.opacity(0.32), lineWidth: 1)
-                )
-                .shadow(color: Color.cyan.opacity(0.35), radius: 12, x: 0, y: 4)
-            }
-            .buttonStyle(.plain)
-            .disabled(bridge.isSynthesizing)
-            .keyboardShortcut(.return, modifiers: .command)
-
-            // Play / Pause & Stop
-            HStack(spacing: 6) {
+        VStack(spacing: 8) {
+            HStack(spacing: 14) {
+                // Primary Synthesize & Play (⌘↵)
                 Button {
-                    bridge.togglePlayPause()
-                } label: {
-                    Image(systemName: bridge.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 34, height: 34)
-                        .background(.white.opacity(0.08), in: Circle())
-                        .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .disabled(!bridge.hasPlayableAudio)
-
-                Button {
-                    bridge.stopPlayback()
-                } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 34, height: 34)
-                        .background(.white.opacity(0.08), in: Circle())
-                        .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .disabled(!bridge.hasPlayableAudio)
-            }
-
-            // Scrubber + Timecode
-            VStack(spacing: 4) {
-                GeometryReader { geo in
-                    let fraction = bridge.duration > 0 ? min(max(bridge.currentTime / bridge.duration, 0), 1) : 0
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(.white.opacity(0.10))
-                            .frame(height: 6)
-                        Capsule()
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color(red: 0.34, green: 0.94, blue: 1.0), Color(red: 0.62, green: 0.46, blue: 1.0)],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                            .frame(width: max(6, geo.size.width * fraction), height: 6)
-                    }
-                    .frame(maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                let f = value.location.x / max(geo.size.width, 1)
-                                bridge.seek(to: f)
-                            }
-                    )
-                }
-                .frame(height: 16)
-
-                HStack {
-                    Text(formatTime(bridge.currentTime))
-                    Spacer()
-                    Text(formatTime(bridge.duration))
-                }
-                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.50))
-            }
-
-            // Live 60 Hz mini level meter
-            HStack(spacing: 3) {
-                ForEach(0..<10, id: \.self) { idx in
-                    let threshold = Double(idx + 1) / 10.0
-                    let active = bridge.audioLevel >= threshold * 0.88
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(
-                            active
-                                ? (idx >= 8 ? Color.orange : Color(red: 0.34, green: 0.94, blue: 1.0))
-                                : Color.white.opacity(0.10)
+                    Task {
+                        await bridge.synthesize(
+                            lyrics: lyrics,
+                            midiCSV: midiCSV,
+                            prompt: promptText,
+                            doubleTrack: doubleTrack
                         )
-                        .frame(width: 4, height: CGFloat(10 + idx * 2))
-                }
-            }
-            .padding(.horizontal, 8)
-
-            if let wav = bridge.lastRenderedWAV {
-                Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([wav])
+                    }
                 } label: {
-                    Image(systemName: "folder")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.8))
-                        .frame(width: 34, height: 34)
-                        .background(.white.opacity(0.08), in: Circle())
-                        .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                    HStack(spacing: 8) {
+                        if bridge.isSynthesizing {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "waveform.path.ecg")
+                                .font(.system(size: 14, weight: .bold))
+                        }
+                        Text(bridge.isSynthesizing ? "Synthesizing…" : "Synthesize & Play")
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                        Text("⌘↵")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.18, green: 0.72, blue: 0.96),
+                                Color(red: 0.48, green: 0.36, blue: 0.96)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(.white.opacity(0.32), lineWidth: 1)
+                    )
+                    .shadow(color: Color.cyan.opacity(0.35), radius: 12, x: 0, y: 4)
                 }
                 .buttonStyle(.plain)
-                .help("Reveal rendered 48 kHz WAV in Finder")
-            } else if bridge.isDiskFreePCM {
-                Text("RAM PCM")
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundStyle(Color(red: 0.36, green: 0.96, blue: 0.84))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(Color(red: 0.14, green: 0.42, blue: 0.40).opacity(0.32), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color(red: 0.36, green: 0.96, blue: 0.84).opacity(0.45), lineWidth: 1))
-                    .help("Zero-disk in-RAM PCM streaming via AVAudioEngine")
+                .disabled(bridge.isSynthesizing)
+                .keyboardShortcut(.return, modifiers: .command)
+
+                // Play / Pause & Stop
+                HStack(spacing: 6) {
+                    Button {
+                        bridge.togglePlayPause()
+                    } label: {
+                        Image(systemName: bridge.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .background(.white.opacity(0.08), in: Circle())
+                            .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!bridge.hasPlayableAudio)
+
+                    Button {
+                        bridge.stopPlayback()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .background(.white.opacity(0.08), in: Circle())
+                            .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!bridge.hasPlayableAudio && bridge.activeVoiceCount == 0)
+                }
+
+                // Scrubber + Timecode
+                VStack(spacing: 4) {
+                    GeometryReader { geo in
+                        let fraction = bridge.duration > 0 ? min(max(bridge.currentTime / bridge.duration, 0), 1) : 0
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(.white.opacity(0.10))
+                                .frame(height: 6)
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color(red: 0.34, green: 0.94, blue: 1.0), Color(red: 0.62, green: 0.46, blue: 1.0)],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                                .frame(width: max(6, geo.size.width * fraction), height: 6)
+                        }
+                        .frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    let f = value.location.x / max(geo.size.width, 1)
+                                    bridge.seek(to: f)
+                                }
+                        )
+                    }
+                    .frame(height: 16)
+
+                    HStack {
+                        Text(formatTime(bridge.currentTime))
+                        Spacer()
+                        Text(formatTime(bridge.duration))
+                    }
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.50))
+                }
+
+                // Live 60 Hz mini level meter
+                HStack(spacing: 3) {
+                    ForEach(0..<10, id: \.self) { idx in
+                        let threshold = Double(idx + 1) / 10.0
+                        let active = bridge.audioLevel >= threshold * 0.88
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(
+                                active
+                                    ? (idx >= 8 ? Color.orange : Color(red: 0.34, green: 0.94, blue: 1.0))
+                                    : Color.white.opacity(0.10)
+                            )
+                            .frame(width: 4, height: CGFloat(10 + idx * 2))
+                    }
+                }
+                .padding(.horizontal, 8)
+
+                if let wav = bridge.lastRenderedWAV {
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([wav])
+                    } label: {
+                        Image(systemName: "folder")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.8))
+                            .frame(width: 34, height: 34)
+                            .background(.white.opacity(0.08), in: Circle())
+                            .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Reveal rendered 48 kHz WAV in Finder")
+                } else if bridge.isDiskFreePCM {
+                    Text("RAM PCM")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Color(red: 0.36, green: 0.96, blue: 0.84))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color(red: 0.14, green: 0.42, blue: 0.40).opacity(0.32), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color(red: 0.36, green: 0.96, blue: 0.84).opacity(0.45), lineWidth: 1))
+                        .help("Zero-disk in-RAM PCM streaming via AVAudioEngine")
+                }
+            }
+
+            // Live ECHOGRAM Quality Badge + Active 8-Voice Polyphony Telemetry Strip
+            if bridge.lastQuality != nil || bridge.activeVoiceCount > 0 {
+                qualityTelemetryRow
             }
         }
         .padding(.horizontal, 14)
@@ -921,7 +932,288 @@ struct ContentView: View {
         .glassPanel(cornerRadius: 16)
     }
 
+    private var tempoControl: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("TEMPO")
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.52))
+            HStack(spacing: 4) {
+                Button {
+                    bridge.tempo = max(40.0, (bridge.tempo - 2.0).rounded())
+                } label: {
+                    Image(systemName: "minus")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .frame(width: 20, height: 22)
+                        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                TextField(
+                    "120",
+                    value: Binding<Double>(
+                        get: { bridge.tempo },
+                        set: { bridge.tempo = min(max($0.rounded(), 40.0), 220.0) }
+                    ),
+                    format: .number.precision(.fractionLength(0))
+                )
+                .textFieldStyle(.plain)
+                .multilineTextAlignment(.center)
+                .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(Color(red: 0.45, green: 0.94, blue: 1.0))
+                .frame(width: 38)
+
+                Text("BPM")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.45))
+
+                Button {
+                    bridge.tempo = min(220.0, (bridge.tempo + 2.0).rounded())
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .frame(width: 20, height: 22)
+                        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.white.opacity(0.11), lineWidth: 1))
+        }
+        .help("Phrase synthesis tempo (40–220 BPM; auto-filled from .oscore import)")
+    }
+
+    private var carrierControlRow: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 3) {
+                Text("CARRIER")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.42))
+                    .padding(.leading, 6)
+                    .padding(.trailing, 3)
+
+                ForEach(CarrierMode.uiPills) { mode in
+                    carrierPillButton(mode)
+                }
+            }
+            .padding(2.5)
+            .background(.black.opacity(0.30), in: Capsule())
+            .overlay(Capsule().strokeBorder(.white.opacity(0.11), lineWidth: 1))
+
+            phaseModTogglePill
+
+            Spacer(minLength: 4)
+
+            Text(String(format: "%.0f BPM · %@", bridge.tempo, bridge.selectedCarrier.pillLabel))
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.46))
+                .lineLimit(1)
+        }
+    }
+
+    private func carrierPillButton(_ mode: CarrierMode) -> some View {
+        let isSelected = bridge.selectedCarrier == mode
+        let accent = carrierAccent(for: mode)
+        return Button {
+            withAnimation(.snappy(duration: 0.16)) {
+                bridge.selectedCarrier = mode
+            }
+        } label: {
+            Text(mode.pillLabel)
+                .font(.system(size: 9.5, weight: isSelected ? .bold : .medium, design: .monospaced))
+                .foregroundStyle(isSelected ? .white : .white.opacity(0.58))
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(
+                    Group {
+                        if isSelected {
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [
+                                            accent.opacity(0.52),
+                                            Color(red: 0.44, green: 0.30, blue: 0.88).opacity(0.45)
+                                        ],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                                .overlay(Capsule().strokeBorder(accent.opacity(0.80), lineWidth: 0.9))
+                                .shadow(color: accent.opacity(0.32), radius: 5)
+                        } else {
+                            Capsule().fill(.clear)
+                        }
+                    }
+                )
+        }
+        .buttonStyle(.plain)
+        .help("Physical excitation carrier: \(mode.displayLabel)")
+    }
+
+    private var phaseModTogglePill: some View {
+        let active = bridge.phaseModNoise
+        return Button {
+            withAnimation(.snappy(duration: 0.16)) {
+                bridge.phaseModNoise.toggle()
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(active ? Color(red: 0.34, green: 0.96, blue: 0.84) : .white.opacity(0.28))
+                    .frame(width: 6, height: 6)
+                    .shadow(color: active ? Color.cyan.opacity(0.85) : .clear, radius: 4)
+                Text("PHASE-MOD")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(active ? Color(red: 0.48, green: 0.98, blue: 0.90) : .white.opacity(0.56))
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4.5)
+            .background(
+                Capsule()
+                    .fill(
+                        active
+                            ? Color(red: 0.14, green: 0.44, blue: 0.44).opacity(0.45)
+                            : .black.opacity(0.28)
+                    )
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    active
+                        ? Color(red: 0.38, green: 0.96, blue: 0.86).opacity(0.75)
+                        : .white.opacity(0.12),
+                    lineWidth: 1
+                )
+            )
+            .shadow(color: active ? Color.cyan.opacity(0.28) : .clear, radius: 6)
+        }
+        .buttonStyle(.plain)
+        .help("Toggle FLAG_PHASE_MOD_NOISE in ursula_engine_synthesize_pcm_v2")
+    }
+
+    private var qualityTelemetryRow: some View {
+        HStack(spacing: 10) {
+            if let q = bridge.lastQuality {
+                echogramBadge(q)
+            }
+
+            Spacer(minLength: 6)
+
+            if bridge.activeVoiceCount > 0 {
+                polyVoiceBadge(count: bridge.activeVoiceCount)
+            }
+        }
+    }
+
+    private func echogramBadge(_ q: PCMQualityReport) -> some View {
+        let tint = echogramTint(for: q.echogramStatus)
+        let f0Text = q.medianF0Hz > 1.0 ? String(format: "%.0f Hz", q.medianF0Hz) : "— Hz"
+        let label = String(
+            format: "E_ih %@ · %.0f/100 · %.1f dBFS · %@",
+            q.echogramStatus,
+            q.echogramVoidScore,
+            q.peakDbfs,
+            f0Text
+        )
+        let tooltip = String(
+            format: "Live ursula_verify_pcm_json: RMS %.1f dBFS · E_ih %.1f dB · %.2fs @ %d Hz (%dch)",
+            q.rmsDbfs,
+            q.echogramEIhDb,
+            q.durationSec,
+            q.sampleRate,
+            q.channels
+        )
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(tint)
+                .frame(width: 7, height: 7)
+                .shadow(color: tint.opacity(0.8), radius: 4)
+            Text(label)
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(tint.opacity(0.96))
+
+            if q.clippedSamples > 0 {
+                Text("CLIP \(q.clippedSamples)")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Color.orange.opacity(0.18), in: Capsule())
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(tint.opacity(0.12), in: Capsule())
+        .overlay(Capsule().strokeBorder(tint.opacity(0.38), lineWidth: 0.9))
+        .help(tooltip)
+    }
+
+    private func polyVoiceBadge(count: Int) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 2.5) {
+                ForEach(0..<8, id: \.self) { idx in
+                    Circle()
+                        .fill(
+                            idx < count
+                                ? Color(red: 0.38, green: 0.96, blue: 1.0)
+                                : .white.opacity(0.16)
+                        )
+                        .frame(width: 4.5, height: 4.5)
+                }
+            }
+            Text("POLY \(count)/8")
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(Color(red: 0.45, green: 0.96, blue: 1.0))
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(
+            LinearGradient(
+                colors: [
+                    Color(red: 0.16, green: 0.46, blue: 0.64).opacity(0.40),
+                    Color(red: 0.36, green: 0.24, blue: 0.66).opacity(0.36)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            ),
+            in: Capsule()
+        )
+        .overlay(Capsule().strokeBorder(Color(red: 0.42, green: 0.94, blue: 1.0).opacity(0.55), lineWidth: 0.9))
+        .shadow(color: Color.cyan.opacity(0.28), radius: 6)
+    }
+
     // MARK: - Helpers
+
+    private func carrierAccent(for mode: CarrierMode) -> Color {
+        switch mode {
+        case .modelDefault:
+            return Color(red: 0.34, green: 0.86, blue: 1.0)
+        case .lf:
+            return Color(red: 0.36, green: 0.96, blue: 0.80)
+        case .brass:
+            return Color(red: 0.98, green: 0.74, blue: 0.34)
+        case .bowed:
+            return Color(red: 0.84, green: 0.50, blue: 1.0)
+        case .reed:
+            return Color(red: 0.96, green: 0.52, blue: 0.64)
+        case .flat:
+            return Color(red: 0.70, green: 0.80, blue: 0.92)
+        }
+    }
+
+    private func echogramTint(for status: String) -> Color {
+        switch status {
+        case "CLEAN":
+            return Color(red: 0.34, green: 0.96, blue: 0.72)
+        case "UNVOICED":
+            return Color(red: 0.56, green: 0.84, blue: 1.0)
+        default:
+            return Color(red: 1.0, green: 0.62, blue: 0.32)
+        }
+    }
 
     private func physicsAccent(for preset: PhysicsPreset) -> Color {
         switch preset {
@@ -955,6 +1247,9 @@ struct ContentView: View {
             if let imported = try? bridge.importOscoreFile(url: url) {
                 lyrics = imported.lyrics
                 midiCSV = imported.midiCSV
+                if let bpm = imported.bpm {
+                    bridge.tempo = min(max(bpm.rounded(), 40.0), 220.0)
+                }
             }
         }
     }

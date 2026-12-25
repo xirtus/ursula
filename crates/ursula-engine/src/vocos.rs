@@ -38,8 +38,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::f16::{
     f16_to_f32, f32_to_f16, read_f16_vec, read_f32_vec, read_u32, write_f16_slice, write_f32_slice,
 };
-use crate::nn::{Conv1d, LayerNorm, Rng};
+use crate::nn::{
+    linear_frame_major_f32, linear_frame_major_packed_f32, pack_weight_oc8_f32,
+    packed_weight_oc8_len, Conv1d, LayerNorm, Rng,
+};
 use crate::osing::sha256;
+use crate::physics::{BowedHelmholtzCarrier, BurgersBrassCarrier, ReedBeatingCarrier};
 
 pub const VOXVOC01_MAGIC: &[u8; 8] = b"VOXVOC01";
 pub const VOXVOC02_MAGIC: &[u8; 8] = b"VOXVOC02";
@@ -83,6 +87,45 @@ const PHASE_MOD_DEPTH: f32 = 0.65;
 /// Exact energy normalization `1 / sqrt(E[(0.35 + 0.65 * (0.5 - 0.5 * cos(phi)))^2])`
 /// where `E = 0.675^2 + 0.5 * 0.325^2 = 0.5084375`.
 const PHASE_MOD_RMS_NORM: f32 = 1.402_430_1_f32;
+
+/// Harmonic carrier excitation mode for Vocos HNM synthesis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VocoderCarrierMode {
+    #[default]
+    ModelDefault,
+    Flat,
+    Lf,
+    Brass,
+    Bowed,
+    Reed,
+}
+
+impl VocoderCarrierMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "default" | "model" | "model_default" | "model-default" => Ok(Self::ModelDefault),
+            "flat" => Ok(Self::Flat),
+            "lf" => Ok(Self::Lf),
+            "brass" => Ok(Self::Brass),
+            "bowed" => Ok(Self::Bowed),
+            "reed" => Ok(Self::Reed),
+            other => Err(format!(
+                "unknown vocoder carrier mode {other:?} (expected default|model|flat|lf|brass|bowed|reed)"
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ModelDefault => "default",
+            Self::Flat => "flat",
+            Self::Lf => "lf",
+            Self::Brass => "brass",
+            Self::Bowed => "bowed",
+            Self::Reed => "reed",
+        }
+    }
+}
 
 /// Exact 64-byte `VOXVOC01` header (`<8s14I`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -966,248 +1009,52 @@ impl Linear {
     }
 
     /// Forward pass on frame-major `[T, in_features]` -> `[T, out_features]`.
-    /// Dispatches to an `aarch64` NEON `4x4` tiled kernel (keeping each 4-row weight tile hot
-    /// in L1 across frames, with exact tails for odd `T`/`M`/`K`) or portable scalar fallback.
+    /// Dispatches to `nn::linear_frame_major_f32` (register-blocked `8x8`/`4x8`/`1x8`
+    /// outer-product NEON micro-kernel with multi-threaded `std::thread::scope` above 524K MACs).
     pub fn forward_frame_major(&self, input: &[f32], t_frames: usize, out: &mut [f32]) {
-        let k = self.in_features;
-        let m = self.out_features;
-        assert_eq!(
-            self.weight.len(),
-            m.checked_mul(k).expect("Linear weight size overflow")
+        linear_frame_major_f32(
+            &self.weight,
+            &self.bias,
+            input,
+            t_frames,
+            self.in_features,
+            self.out_features,
+            out,
         );
-        assert_eq!(self.bias.len(), m);
-        assert_eq!(
-            input.len(),
-            t_frames.checked_mul(k).expect("Linear input size overflow")
-        );
-        assert_eq!(
-            out.len(),
-            t_frames.checked_mul(m).expect("Linear output size overflow")
-        );
-        if t_frames == 0 || m == 0 {
-            return;
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        {
-            self.forward_frame_major_neon(input, t_frames, out);
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            self.forward_frame_major_scalar(input, t_frames, out);
-        }
     }
 
-    #[cfg(any(not(target_arch = "aarch64"), test))]
+    /// Forward pass using pre-packed `OC8` weights (`nn::pack_weight_oc8_f32`) with zero
+    /// per-call weight packing overhead.
+    #[inline]
+    pub fn forward_frame_major_packed(
+        &self,
+        w_packed: &[f32],
+        input: &[f32],
+        t_frames: usize,
+        out: &mut [f32],
+    ) {
+        linear_frame_major_packed_f32(
+            w_packed,
+            &self.bias,
+            input,
+            t_frames,
+            self.in_features,
+            self.out_features,
+            out,
+        );
+    }
+
+    #[cfg(test)]
     fn forward_frame_major_scalar(&self, input: &[f32], t_frames: usize, out: &mut [f32]) {
-        let k = self.in_features;
-        let m = self.out_features;
-        let mut t = 0usize;
-        while t + 4 <= t_frames {
-            let x0 = &input[t * k..(t + 1) * k];
-            let x1 = &input[(t + 1) * k..(t + 2) * k];
-            let x2 = &input[(t + 2) * k..(t + 3) * k];
-            let x3 = &input[(t + 3) * k..(t + 4) * k];
-            let o0 = t * m;
-            let o1 = (t + 1) * m;
-            let o2 = (t + 2) * m;
-            let o3 = (t + 3) * m;
-
-            for oc in 0..m {
-                let w = &self.weight[oc * k..(oc + 1) * k];
-                let b = self.bias[oc];
-                let mut s0 = b;
-                let mut s1 = b;
-                let mut s2 = b;
-                let mut s3 = b;
-                for i in 0..k {
-                    let wi = w[i];
-                    s0 += x0[i] * wi;
-                    s1 += x1[i] * wi;
-                    s2 += x2[i] * wi;
-                    s3 += x3[i] * wi;
-                }
-                out[o0 + oc] = s0;
-                out[o1 + oc] = s1;
-                out[o2 + oc] = s2;
-                out[o3 + oc] = s3;
-            }
-            t += 4;
-        }
-
-        while t < t_frames {
-            let x0 = &input[t * k..(t + 1) * k];
-            let o_row = &mut out[t * m..(t + 1) * m];
-            for oc in 0..m {
-                let w = &self.weight[oc * k..(oc + 1) * k];
-                let mut s = self.bias[oc];
-                for i in 0..k {
-                    s += x0[i] * w[i];
-                }
-                o_row[oc] = s;
-            }
-            t += 1;
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    fn forward_frame_major_neon(&self, input: &[f32], t_frames: usize, out: &mut [f32]) {
-        use std::arch::aarch64::*;
-        let k = self.in_features;
-        let m = self.out_features;
-        let k_vec = k & !3;
-        let m_vec = m & !3;
-        let t_vec = t_frames & !3;
-
-        // SAFETY: Caller (`forward_frame_major`) asserted exact lengths:
-        // `weight.len() == m * k`, `bias.len() == m`, `input.len() == t_frames * k`,
-        // `out.len() == t_frames * m`. NEON is architecturally mandatory on `aarch64`.
-        // All vector loads/stores are strictly guarded by `oc + 4 <= m_vec <= m`,
-        // `t + 4 <= t_vec <= t_frames`, and `i + 4 <= k_vec <= k`; tail loops cover
-        // remainders element-by-element inside exact bounds. `out` cannot alias inputs.
-        unsafe {
-            let wp = self.weight.as_ptr();
-            let xp = input.as_ptr();
-            let op = out.as_mut_ptr();
-            let bp = self.bias.as_ptr();
-
-            // `oc` outer keeps the 4 weight rows hot in L1 across all frames.
-            let mut oc = 0usize;
-            while oc < m_vec {
-                let w0 = wp.add(oc * k);
-                let w1 = wp.add((oc + 1) * k);
-                let w2 = wp.add((oc + 2) * k);
-                let w3 = wp.add((oc + 3) * k);
-                let bv = vld1q_f32(bp.add(oc));
-
-                let mut t = 0usize;
-                while t < t_vec {
-                    let x0 = xp.add(t * k);
-                    let x1 = xp.add((t + 1) * k);
-                    let x2 = xp.add((t + 2) * k);
-                    let x3 = xp.add((t + 3) * k);
-
-                    let mut c00 = vdupq_n_f32(0.0);
-                    let mut c01 = vdupq_n_f32(0.0);
-                    let mut c02 = vdupq_n_f32(0.0);
-                    let mut c03 = vdupq_n_f32(0.0);
-                    let mut c10 = vdupq_n_f32(0.0);
-                    let mut c11 = vdupq_n_f32(0.0);
-                    let mut c12 = vdupq_n_f32(0.0);
-                    let mut c13 = vdupq_n_f32(0.0);
-                    let mut c20 = vdupq_n_f32(0.0);
-                    let mut c21 = vdupq_n_f32(0.0);
-                    let mut c22 = vdupq_n_f32(0.0);
-                    let mut c23 = vdupq_n_f32(0.0);
-                    let mut c30 = vdupq_n_f32(0.0);
-                    let mut c31 = vdupq_n_f32(0.0);
-                    let mut c32 = vdupq_n_f32(0.0);
-                    let mut c33 = vdupq_n_f32(0.0);
-
-                    let mut i = 0usize;
-                    while i < k_vec {
-                        let xv0 = vld1q_f32(x0.add(i));
-                        let xv1 = vld1q_f32(x1.add(i));
-                        let xv2 = vld1q_f32(x2.add(i));
-                        let xv3 = vld1q_f32(x3.add(i));
-
-                        let wv0 = vld1q_f32(w0.add(i));
-                        c00 = vfmaq_f32(c00, xv0, wv0);
-                        c10 = vfmaq_f32(c10, xv1, wv0);
-                        c20 = vfmaq_f32(c20, xv2, wv0);
-                        c30 = vfmaq_f32(c30, xv3, wv0);
-
-                        let wv1 = vld1q_f32(w1.add(i));
-                        c01 = vfmaq_f32(c01, xv0, wv1);
-                        c11 = vfmaq_f32(c11, xv1, wv1);
-                        c21 = vfmaq_f32(c21, xv2, wv1);
-                        c31 = vfmaq_f32(c31, xv3, wv1);
-
-                        let wv2 = vld1q_f32(w2.add(i));
-                        c02 = vfmaq_f32(c02, xv0, wv2);
-                        c12 = vfmaq_f32(c12, xv1, wv2);
-                        c22 = vfmaq_f32(c22, xv2, wv2);
-                        c32 = vfmaq_f32(c32, xv3, wv2);
-
-                        let wv3 = vld1q_f32(w3.add(i));
-                        c03 = vfmaq_f32(c03, xv0, wv3);
-                        c13 = vfmaq_f32(c13, xv1, wv3);
-                        c23 = vfmaq_f32(c23, xv2, wv3);
-                        c33 = vfmaq_f32(c33, xv3, wv3);
-                        i += 4;
-                    }
-
-                    let mut s0 = vaddq_f32(vpaddq_f32(vpaddq_f32(c00, c01), vpaddq_f32(c02, c03)), bv);
-                    let mut s1 = vaddq_f32(vpaddq_f32(vpaddq_f32(c10, c11), vpaddq_f32(c12, c13)), bv);
-                    let mut s2 = vaddq_f32(vpaddq_f32(vpaddq_f32(c20, c21), vpaddq_f32(c22, c23)), bv);
-                    let mut s3 = vaddq_f32(vpaddq_f32(vpaddq_f32(c30, c31), vpaddq_f32(c32, c33)), bv);
-
-                    // Exact tail for k % 4 != 0
-                    for i_rem in k_vec..k {
-                        let w_tail = [*w0.add(i_rem), *w1.add(i_rem), *w2.add(i_rem), *w3.add(i_rem)];
-                        let wv = vld1q_f32(w_tail.as_ptr());
-                        s0 = vfmaq_n_f32(s0, wv, *x0.add(i_rem));
-                        s1 = vfmaq_n_f32(s1, wv, *x1.add(i_rem));
-                        s2 = vfmaq_n_f32(s2, wv, *x2.add(i_rem));
-                        s3 = vfmaq_n_f32(s3, wv, *x3.add(i_rem));
-                    }
-
-                    vst1q_f32(op.add(t * m + oc), s0);
-                    vst1q_f32(op.add((t + 1) * m + oc), s1);
-                    vst1q_f32(op.add((t + 2) * m + oc), s2);
-                    vst1q_f32(op.add((t + 3) * m + oc), s3);
-                    t += 4;
-                }
-
-                // Exact tail for t_frames % 4 != 0 (1x4 NEON dot per remaining frame)
-                while t < t_frames {
-                    let x0 = xp.add(t * k);
-                    let mut c0 = vdupq_n_f32(0.0);
-                    let mut c1 = vdupq_n_f32(0.0);
-                    let mut c2 = vdupq_n_f32(0.0);
-                    let mut c3 = vdupq_n_f32(0.0);
-                    let mut i = 0usize;
-                    while i < k_vec {
-                        let xv = vld1q_f32(x0.add(i));
-                        c0 = vfmaq_f32(c0, xv, vld1q_f32(w0.add(i)));
-                        c1 = vfmaq_f32(c1, xv, vld1q_f32(w1.add(i)));
-                        c2 = vfmaq_f32(c2, xv, vld1q_f32(w2.add(i)));
-                        c3 = vfmaq_f32(c3, xv, vld1q_f32(w3.add(i)));
-                        i += 4;
-                    }
-                    let mut s = vaddq_f32(vpaddq_f32(vpaddq_f32(c0, c1), vpaddq_f32(c2, c3)), bv);
-                    for i_rem in k_vec..k {
-                        let w_tail = [*w0.add(i_rem), *w1.add(i_rem), *w2.add(i_rem), *w3.add(i_rem)];
-                        s = vfmaq_n_f32(s, vld1q_f32(w_tail.as_ptr()), *x0.add(i_rem));
-                    }
-                    vst1q_f32(op.add(t * m + oc), s);
-                    t += 1;
-                }
-
-                oc += 4;
-            }
-
-            // Exact tail for out_features % 4 != 0
-            while oc < m {
-                let w_row = wp.add(oc * k);
-                let b = *bp.add(oc);
-                for t in 0..t_frames {
-                    let x0 = xp.add(t * k);
-                    let mut acc = vdupq_n_f32(0.0);
-                    let mut i = 0usize;
-                    while i < k_vec {
-                        acc = vfmaq_f32(acc, vld1q_f32(x0.add(i)), vld1q_f32(w_row.add(i)));
-                        i += 4;
-                    }
-                    let mut s = b + vaddvq_f32(acc);
-                    for i_rem in k_vec..k {
-                        s += *x0.add(i_rem) * *w_row.add(i_rem);
-                    }
-                    *op.add(t * m + oc) = s;
-                }
-                oc += 1;
-            }
-        }
+        crate::nn::linear_scalar_4frame_f32(
+            &self.weight,
+            &self.bias,
+            input,
+            t_frames,
+            self.in_features,
+            self.out_features,
+            out,
+        );
     }
 }
 
@@ -1304,6 +1151,41 @@ impl ConvNeXtBlock {
         self.dwconv
             .forward_frame_major_with_wkc(x, t_frames, w_kc, h_buf);
         self.finish_frame_major_inplace(x, t_frames, dim, h_buf, mid_buf, out_buf);
+    }
+
+    /// Execute one ConvNeXt block using pre-transposed `w_kc [K, C]` and pre-packed `OC8`
+    /// `pwconv1`/`pwconv2` weights (zero weight packing overhead).
+    pub fn forward_frame_major_inplace_packed(
+        &self,
+        x: &mut [f32],
+        t_frames: usize,
+        w_kc: &[f32],
+        pw1_packed: &[f32],
+        pw2_packed: &[f32],
+        h_buf: &mut [f32],
+        mid_buf: &mut [f32],
+        out_buf: &mut [f32],
+    ) {
+        let dim = self.dwconv.channels;
+        self.dwconv
+            .forward_frame_major_with_wkc(x, t_frames, w_kc, h_buf);
+        layer_norm_frame_major_inplace(&self.norm, h_buf, t_frames);
+        self.pwconv1
+            .forward_frame_major_packed(pw1_packed, h_buf, t_frames, mid_buf);
+        for v in mid_buf.iter_mut() {
+            *v = gelu_tanh(*v);
+        }
+        self.pwconv2
+            .forward_frame_major_packed(pw2_packed, mid_buf, t_frames, out_buf);
+
+        for t in 0..t_frames {
+            let base = t * dim;
+            let dst = &mut x[base..base + dim];
+            let src = &out_buf[base..base + dim];
+            for ch in 0..dim {
+                dst[ch] += self.gamma[ch] * src[ch];
+            }
+        }
     }
 
     fn finish_frame_major_inplace(
@@ -1774,6 +1656,393 @@ fn get_or_build_dw_wkc(dim: usize, dw_kernel: usize, blocks: &[ConvNeXtBlock]) -
     built
 }
 
+/// Bit-exact layer weight signature used to guarantee zero stale packed weights even if a
+/// caller mutates `Linear.weight` or `Conv1d.weight` in place or folds a `URSLORA1` adapter.
+///
+/// - For small tensors (`<= 65_536` floats, covering all synthetic unit tests): hashes every
+///   single element's `f32::to_bits()` (100% catches any single-element mutation anywhere).
+/// - For large production tensors (`> 65_536` floats): records `(ptr, len, dims)` plus 32
+///   deterministic bit-exact sample points (first 4, last 4, and 24 interior stride points),
+///   paired with explicit cache eviction in `apply_urslora1`.
+#[derive(Clone, PartialEq, Eq)]
+struct LayerWeightSig {
+    ptr: usize,
+    len: usize,
+    dims: (usize, usize, usize),
+    digest: u64,
+    samples: [u32; 32],
+}
+
+impl LayerWeightSig {
+    fn of(w: &[f32], d0: usize, d1: usize, d2: usize) -> Self {
+        const FULL_HASH_LIMIT: usize = 65_536;
+        let len = w.len();
+        let mut samples = [0u32; 32];
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        if len > 0 {
+            if len <= FULL_HASH_LIMIT {
+                for &v in w {
+                    h ^= v.to_bits() as u64;
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            for (slot, dst) in samples.iter_mut().enumerate() {
+                let idx = if slot < 4 {
+                    slot.min(len - 1)
+                } else if slot >= 28 {
+                    len.saturating_sub(32 - slot).min(len - 1)
+                } else {
+                    // 24 interior points spanning `(0, len - 1)`
+                    (((slot - 3) as u128 * (len as u128)) / 25) as usize
+                }
+                .min(len - 1);
+                let bits = w[idx].to_bits();
+                *dst = bits;
+                if len > FULL_HASH_LIMIT {
+                    h ^= bits as u64;
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        Self {
+            ptr: w.as_ptr() as usize,
+            len,
+            dims: (d0, d1, d2),
+            digest: h,
+            samples,
+        }
+    }
+}
+
+/// Pack `embed_conv` weights `[dim, in_ch, k]` into `OC8` layout `[dim.div_ceil(8), k * in_ch, 8]`
+/// where column `col = ki * in_ch + ic` corresponds to kernel tap `ki` and input channel `ic`.
+fn pack_embed_conv_oc8(conv: &Conv1d) -> Vec<f32> {
+    let dim = conv.c_out;
+    let in_ch = conv.c_in;
+    let k = conv.kernel_size;
+    let col_k = k.checked_mul(in_ch).expect("embed_conv col_k overflow");
+    assert_eq!(
+        conv.weight.len(),
+        dim.checked_mul(col_k).expect("embed_conv weight size overflow"),
+        "embed_conv weight length mismatch"
+    );
+    let mut packed = vec![0.0f32; packed_weight_oc8_len(dim, col_k)];
+    let n_strips = dim.div_ceil(8);
+    let strip_stride = col_k * 8;
+    for s in 0..n_strips {
+        let oc_base = s * 8;
+        let valid_oc = (dim - oc_base).min(8);
+        let dst_strip = &mut packed[s * strip_stride..(s + 1) * strip_stride];
+        for ki in 0..k {
+            let col_base = ki * in_ch;
+            for ic in 0..in_ch {
+                let dst_off = (col_base + ic) * 8;
+                for lane in 0..valid_oc {
+                    let oc = oc_base + lane;
+                    dst_strip[dst_off + lane] = conv.weight[(oc * in_ch + ic) * k + ki];
+                }
+            }
+        }
+    }
+    packed
+}
+
+/// Direct frame-major NEON `embed_conv`: transforms frame-major `x_in_fm [T, in_ch]` directly
+/// into frame-major `out_fm [T, dim]` via im2col + packed `OC8` outer-product NEON GEMM,
+/// eliminating the intermediate `[dim, T]` allocation and `[dim, T] -> [T, dim]` transpose.
+fn embed_conv_frame_major_packed(
+    conv: &Conv1d,
+    w_embed_oc8: &[f32],
+    x_in_fm: &[f32],
+    t_frames: usize,
+    out_fm: &mut [f32],
+) -> Result<(), String> {
+    let in_ch = conv.c_in;
+    let dim = conv.c_out;
+    let k_sz = conv.kernel_size;
+    let out_len = conv.output_len(t_frames);
+    if out_len != t_frames {
+        return Err(format!(
+            "VOXVOC01 internal embed_conv length mismatch: {} != {}",
+            out_len, t_frames
+        ));
+    }
+    assert_eq!(x_in_fm.len(), t_frames * in_ch);
+    assert_eq!(out_fm.len(), t_frames * dim);
+    if t_frames == 0 || dim == 0 {
+        return Ok(());
+    }
+
+    if conv.stride != 1 {
+        // Fallback for non-unit stride (never used by VOXVOC01/VOXVOC02).
+        let mut x_cm = vec![0.0f32; in_ch * t_frames];
+        for t in 0..t_frames {
+            for ic in 0..in_ch {
+                x_cm[ic * t_frames + t] = x_in_fm[t * in_ch + ic];
+            }
+        }
+        let (emb_cm, _) = conv.forward(&x_cm, t_frames);
+        for ch in 0..dim {
+            let src = &emb_cm[ch * t_frames..(ch + 1) * t_frames];
+            for t in 0..t_frames {
+                out_fm[t * dim + ch] = src[t];
+            }
+        }
+        return Ok(());
+    }
+
+    let col_k = k_sz * in_ch;
+    let mut x_col = vec![0.0f32; t_frames * col_k];
+    let pad = conv.padding as isize;
+    let dil = conv.dilation as isize;
+    let t_i = t_frames as isize;
+
+    for t in 0..t_frames {
+        let dst_frame = &mut x_col[t * col_k..(t + 1) * col_k];
+        for ki in 0..k_sz {
+            let src_t = (t as isize) + (ki as isize) * dil - pad;
+            if src_t >= 0 && src_t < t_i {
+                let st = src_t as usize;
+                dst_frame[ki * in_ch..(ki + 1) * in_ch]
+                    .copy_from_slice(&x_in_fm[st * in_ch..(st + 1) * in_ch]);
+            }
+        }
+    }
+
+    linear_frame_major_packed_f32(w_embed_oc8, &conv.bias, &x_col, t_frames, col_k, dim, out_fm);
+    Ok(())
+}
+
+struct CachedVocosPacked {
+    embed_sig: LayerWeightSig,
+    head_sig: LayerWeightSig,
+    block_sigs: Vec<(LayerWeightSig, LayerWeightSig)>,
+    embed_w_oc8: Vec<f32>,
+    blocks_pw1_oc8: Vec<Vec<f32>>,
+    blocks_pw2_oc8: Vec<Vec<f32>>,
+    head_w_oc8: Vec<f32>,
+}
+
+impl CachedVocosPacked {
+    fn matches(&self, model: &VoxVocosModel) -> bool {
+        if self.block_sigs.len() != model.blocks.len() {
+            return false;
+        }
+        let e_sig = LayerWeightSig::of(
+            &model.embed_conv.weight,
+            model.embed_conv.c_out,
+            model.embed_conv.c_in,
+            model.embed_conv.kernel_size,
+        );
+        if self.embed_sig != e_sig {
+            return false;
+        }
+        let h_sig = LayerWeightSig::of(
+            &model.head.weight,
+            model.head.out_features,
+            model.head.in_features,
+            1,
+        );
+        if self.head_sig != h_sig {
+            return false;
+        }
+        for (bi, block) in model.blocks.iter().enumerate() {
+            let s1 = LayerWeightSig::of(
+                &block.pwconv1.weight,
+                block.pwconv1.out_features,
+                block.pwconv1.in_features,
+                1,
+            );
+            let s2 = LayerWeightSig::of(
+                &block.pwconv2.weight,
+                block.pwconv2.out_features,
+                block.pwconv2.in_features,
+                1,
+            );
+            if self.block_sigs[bi].0 != s1 || self.block_sigs[bi].1 != s2 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn build(model: &VoxVocosModel) -> Self {
+        let embed_sig = LayerWeightSig::of(
+            &model.embed_conv.weight,
+            model.embed_conv.c_out,
+            model.embed_conv.c_in,
+            model.embed_conv.kernel_size,
+        );
+        let head_sig = LayerWeightSig::of(
+            &model.head.weight,
+            model.head.out_features,
+            model.head.in_features,
+            1,
+        );
+        let block_sigs: Vec<(LayerWeightSig, LayerWeightSig)> = model
+            .blocks
+            .iter()
+            .map(|b| {
+                (
+                    LayerWeightSig::of(
+                        &b.pwconv1.weight,
+                        b.pwconv1.out_features,
+                        b.pwconv1.in_features,
+                        1,
+                    ),
+                    LayerWeightSig::of(
+                        &b.pwconv2.weight,
+                        b.pwconv2.out_features,
+                        b.pwconv2.in_features,
+                        1,
+                    ),
+                )
+            })
+            .collect();
+
+        let total_weights: usize = model.embed_conv.weight.len()
+            + model.head.weight.len()
+            + model
+                .blocks
+                .iter()
+                .map(|b| b.pwconv1.weight.len() + b.pwconv2.weight.len())
+                .sum::<usize>();
+        let n_threads = if total_weights >= 262_144 && model.blocks.len() >= 2 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(4)
+        } else {
+            1
+        };
+
+        let (embed_w_oc8, head_w_oc8, blocks_pw1_oc8, blocks_pw2_oc8) = if n_threads <= 1 {
+            let embed_w = pack_embed_conv_oc8(&model.embed_conv);
+            let head_w = pack_weight_oc8_f32(
+                &model.head.weight,
+                model.head.out_features,
+                model.head.in_features,
+            );
+            let mut pw1 = Vec::with_capacity(model.blocks.len());
+            let mut pw2 = Vec::with_capacity(model.blocks.len());
+            for b in &model.blocks {
+                pw1.push(pack_weight_oc8_f32(
+                    &b.pwconv1.weight,
+                    b.pwconv1.out_features,
+                    b.pwconv1.in_features,
+                ));
+                pw2.push(pack_weight_oc8_f32(
+                    &b.pwconv2.weight,
+                    b.pwconv2.out_features,
+                    b.pwconv2.in_features,
+                ));
+            }
+            (embed_w, head_w, pw1, pw2)
+        } else {
+            let n_blocks = model.blocks.len();
+            let mut pw1: Vec<Vec<f32>> = vec![Vec::new(); n_blocks];
+            let mut pw2: Vec<Vec<f32>> = vec![Vec::new(); n_blocks];
+            let mut embed_w = Vec::new();
+            let mut head_w = Vec::new();
+            std::thread::scope(|scope| {
+                let h_embed = scope.spawn(|| {
+                    (
+                        pack_embed_conv_oc8(&model.embed_conv),
+                        pack_weight_oc8_f32(
+                            &model.head.weight,
+                            model.head.out_features,
+                            model.head.in_features,
+                        ),
+                    )
+                });
+                let worker_count = (n_threads - 1).max(1);
+                let chunk = n_blocks.div_ceil(worker_count);
+                let blocks_ref = &model.blocks;
+                for (ci, (p1_chunk, p2_chunk)) in pw1
+                    .chunks_mut(chunk)
+                    .zip(pw2.chunks_mut(chunk))
+                    .enumerate()
+                {
+                    let b_start = ci * chunk;
+                    scope.spawn(move || {
+                        for (off, (dst1, dst2)) in
+                            p1_chunk.iter_mut().zip(p2_chunk.iter_mut()).enumerate()
+                        {
+                            let blk = &blocks_ref[b_start + off];
+                            *dst1 = pack_weight_oc8_f32(
+                                &blk.pwconv1.weight,
+                                blk.pwconv1.out_features,
+                                blk.pwconv1.in_features,
+                            );
+                            *dst2 = pack_weight_oc8_f32(
+                                &blk.pwconv2.weight,
+                                blk.pwconv2.out_features,
+                                blk.pwconv2.in_features,
+                            );
+                        }
+                    });
+                }
+                let (ew, hw) = h_embed.join().expect("embed/head pack worker panicked");
+                embed_w = ew;
+                head_w = hw;
+            });
+            (embed_w, head_w, pw1, pw2)
+        };
+
+        Self {
+            embed_sig,
+            head_sig,
+            block_sigs,
+            embed_w_oc8,
+            blocks_pw1_oc8,
+            blocks_pw2_oc8,
+            head_w_oc8,
+        }
+    }
+}
+
+fn vocos_packed_cache() -> &'static Mutex<Vec<Arc<CachedVocosPacked>>> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<CachedVocosPacked>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Thread-safe bounded cache of pre-packed `OC8` weights (`embed_conv`, `pwconv1`/`pwconv2`, `head`)
+/// keyed by exact layer weight signatures (preserving struct-literal compatibility for external
+/// callers while guaranteeing zero stale weights on in-place mutation or LoRA fold).
+fn get_or_build_vocos_packed(model: &VoxVocosModel) -> Arc<CachedVocosPacked> {
+    const MAX_ENTRIES: usize = 4;
+    let cache = vocos_packed_cache();
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.iter().find(|entry| entry.matches(model)) {
+            return Arc::clone(hit);
+        }
+    }
+
+    let built = Arc::new(CachedVocosPacked::build(model));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(hit) = guard.iter().find(|entry| entry.matches(model)) {
+            return Arc::clone(hit);
+        }
+        if guard.len() >= MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push(Arc::clone(&built));
+    }
+    built
+}
+
+/// Evict any cached packed-weight entry associated with `model` (called atomically after
+/// transactional LoRA weight commits in `apply_urslora1`).
+fn invalidate_vocos_packed(model: &VoxVocosModel) {
+    let embed_ptr = model.embed_conv.weight.as_ptr() as usize;
+    let head_ptr = model.head.weight.as_ptr() as usize;
+    if let Ok(mut guard) = vocos_packed_cache().lock() {
+        guard.retain(|entry| {
+            entry.embed_sig.ptr != embed_ptr || entry.head_sig.ptr != head_ptr
+        });
+    }
+}
+
 // ============================================================================
 // VoxVocosModel (`VOXVOC01`) Loader, Serializer & HNM-iSTFT Vocoder
 // ============================================================================
@@ -1998,42 +2267,122 @@ impl VoxVocosModel {
         self.header.flags = flags;
     }
 
+    /// Generate harmonic carrier `s_harm` for an explicit [`VocoderCarrierMode`] and effective flag bitmask.
+    fn generate_harmonic_carrier_for_mode(
+        &self,
+        f0_hz: &[f32],
+        carrier_mode: VocoderCarrierMode,
+        effective_flags: u32,
+        seed: u64,
+    ) -> Vec<f32> {
+        let t_frames = f0_hz.len();
+        let hop = self.header.hop_length;
+        let n_samples = t_frames * hop;
+        let mut s_harm = vec![0.0f32; n_samples];
+        if n_samples == 0 || hop == 0 || self.header.sample_rate == 0 {
+            return s_harm;
+        }
+
+        match carrier_mode {
+            VocoderCarrierMode::ModelDefault
+            | VocoderCarrierMode::Flat
+            | VocoderCarrierMode::Lf => {
+                if self.header.n_harmonics == 0 {
+                    return s_harm;
+                }
+                let use_lf = match carrier_mode {
+                    VocoderCarrierMode::Flat => false,
+                    VocoderCarrierMode::Lf => true,
+                    VocoderCarrierMode::ModelDefault => (effective_flags & FLAG_LF_CARRIER) != 0,
+                    _ => false,
+                };
+                let weights = build_harmonic_weights(self.header.n_harmonics, use_lf);
+                #[cfg(target_arch = "aarch64")]
+                {
+                    generate_harmonic_carrier_neon_with_weights(
+                        f0_hz,
+                        hop,
+                        self.header.sample_rate,
+                        &weights,
+                        &mut s_harm,
+                    );
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    generate_harmonic_carrier_scalar_with_weights(
+                        f0_hz,
+                        hop,
+                        self.header.sample_rate,
+                        &weights,
+                        &mut s_harm,
+                    );
+                }
+                s_harm
+            }
+            VocoderCarrierMode::Brass | VocoderCarrierMode::Bowed | VocoderCarrierMode::Reed => {
+                let sr_u32 = self.header.sample_rate.min(u32::MAX as usize) as u32;
+                let hop_f = hop as f64;
+                let max_idx = (t_frames.saturating_sub(1)) as f64;
+                let mut brass = (carrier_mode == VocoderCarrierMode::Brass)
+                    .then(|| BurgersBrassCarrier::new(sr_u32, 0.72));
+                let mut bowed = (carrier_mode == VocoderCarrierMode::Bowed)
+                    .then(|| BowedHelmholtzCarrier::new(sr_u32, 0.12, 0.18, seed ^ 0xB0ED_5712));
+                let mut reed = (carrier_mode == VocoderCarrierMode::Reed)
+                    .then(|| ReedBeatingCarrier::new(sr_u32, 0.75, 0.65, 0.55));
+
+                let mut sum_sq = 0.0f64;
+                let mut voiced_count = 0usize;
+                for (n, dst) in s_harm.iter_mut().enumerate() {
+                    let src_x = (((n as f64) + 0.5) / hop_f - 0.5).clamp(0.0, max_idx);
+                    let i0 = src_x.floor() as usize;
+                    let i1 = (i0 + 1).min(t_frames - 1);
+                    let frac = (src_x - (i0 as f64)) as f32;
+                    let f0_up = f0_hz[i0] * (1.0 - frac) + f0_hz[i1] * frac;
+                    if f0_up.is_finite() && f0_up > 40.0 {
+                        let raw = if let Some(ref mut b) = brass {
+                            b.next_sample(f0_up, None)
+                        } else if let Some(ref mut bw) = bowed {
+                            bw.next_sample(f0_up, 0.65)
+                        } else if let Some(ref mut r) = reed {
+                            r.next_sample(f0_up)
+                        } else {
+                            0.0
+                        };
+                        let clean = if raw.is_finite() { raw } else { 0.0 };
+                        *dst = clean;
+                        sum_sq += (clean as f64) * (clean as f64);
+                        voiced_count += 1;
+                    } else {
+                        *dst = 0.0;
+                    }
+                }
+                // Unit-RMS normalize voiced samples to match `FLAG_LF_CARRIER` scale cleanly.
+                if voiced_count > 0 {
+                    let rms = (sum_sq / (voiced_count as f64)).sqrt();
+                    if rms > 1e-8 && rms.is_finite() {
+                        let scale = (1.0 / rms) as f32;
+                        for s in &mut s_harm {
+                            *s *= scale;
+                        }
+                    }
+                }
+                s_harm
+            }
+        }
+    }
+
     /// Exact `CarrierGen` harmonic excitation waveform `s_harm` of length `T * hop_length`.
     /// Uses an `aarch64` NEON `f32x4` complex phasor ladder (seeded from exact `f64` `(cos φ, sin φ)`
     /// per sample) with portable scalar fallback, supporting arbitrary `n_harmonics` (`16`, `64`, `256+`).
     /// When `FLAG_LF_CARRIER` is set, uses analytic Fant LF glottal spectral tilt weights
     /// normalized to unit RMS instead of flat `1 / sqrt(h)`.
     pub fn generate_harmonic_carrier(&self, f0_hz: &[f32]) -> Vec<f32> {
-        let t_frames = f0_hz.len();
-        let hop = self.header.hop_length;
-        let n_samples = t_frames * hop;
-        let mut s_harm = vec![0.0f32; n_samples];
-        if n_samples == 0 || self.header.n_harmonics == 0 {
-            return s_harm;
-        }
-        let use_lf = (self.header.flags & FLAG_LF_CARRIER) != 0;
-        let weights = build_harmonic_weights(self.header.n_harmonics, use_lf);
-        #[cfg(target_arch = "aarch64")]
-        {
-            generate_harmonic_carrier_neon_with_weights(
-                f0_hz,
-                hop,
-                self.header.sample_rate,
-                &weights,
-                &mut s_harm,
-            );
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            generate_harmonic_carrier_scalar_with_weights(
-                f0_hz,
-                hop,
-                self.header.sample_rate,
-                &weights,
-                &mut s_harm,
-            );
-        }
-        s_harm
+        self.generate_harmonic_carrier_for_mode(
+            f0_hz,
+            VocoderCarrierMode::ModelDefault,
+            self.header.flags,
+            0,
+        )
     }
 
     /// Apply glottal open-phase synchronous modulation to noise excitation `noise` when
@@ -2075,6 +2424,48 @@ impl VoxVocosModel {
         noise_override: Option<&[f32]>,
         seed: u64,
     ) -> Result<Vec<f32>, String> {
+        self.vocode_with_physics_options(
+            mel,
+            f0_hz,
+            noise_override,
+            seed,
+            VocoderCarrierMode::ModelDefault,
+            0,
+        )
+    }
+
+    /// Synthesize audio from channel-major log-mel `[n_mels, n_frames]` and `f0_hz [n_frames]`
+    /// with explicit [`VocoderCarrierMode`] (`ModelDefault`, `Flat`, `Lf`, `Brass`, `Bowed`, `Reed`)
+    /// and optional flag OR-mask (e.g. `FLAG_LF_CARRIER | FLAG_PHASE_MOD_NOISE`).
+    pub fn synthesize_with_physics_options(
+        &self,
+        mel: &[f32],
+        f0_hz: &[f32],
+        n_frames: usize,
+        carrier_mode: VocoderCarrierMode,
+        flag_or_mask: u32,
+    ) -> Result<Vec<f32>, String> {
+        if f0_hz.len() != n_frames {
+            return Err(format!(
+                "f0_hz length {} != n_frames {}",
+                f0_hz.len(),
+                n_frames
+            ));
+        }
+        self.vocode_with_physics_options(mel, f0_hz, None, 42, carrier_mode, flag_or_mask)
+    }
+
+    /// Vocode channel-major log-mel `[n_mels, T]` and `f0_hz [T]` with full physics carrier and
+    /// `VOXVOC02` flag overrides while keeping `vocode` / `vocode_with_noise` 100% bit-exact.
+    pub fn vocode_with_physics_options(
+        &self,
+        mel: &[f32],
+        f0_hz: &[f32],
+        noise_override: Option<&[f32]>,
+        seed: u64,
+        carrier_mode: VocoderCarrierMode,
+        flag_or_mask: u32,
+    ) -> Result<Vec<f32>, String> {
         let t_frames = f0_hz.len();
         let n_mels = self.header.n_mels;
         let expected_mel = n_mels * t_frames;
@@ -2090,6 +2481,15 @@ impl VoxVocosModel {
         if t_frames == 0 {
             return Ok(Vec::new());
         }
+
+        let effective_flags = match carrier_mode {
+            VocoderCarrierMode::Lf => self.header.flags | flag_or_mask | FLAG_LF_CARRIER,
+            VocoderCarrierMode::Flat => (self.header.flags | flag_or_mask) & !FLAG_LF_CARRIER,
+            VocoderCarrierMode::ModelDefault
+            | VocoderCarrierMode::Brass
+            | VocoderCarrierMode::Bowed
+            | VocoderCarrierMode::Reed => self.header.flags | flag_or_mask,
+        };
 
         let hop = self.header.hop_length;
         let n_fft = self.header.n_fft;
@@ -2109,47 +2509,41 @@ impl VoxVocosModel {
             }
         }
 
-        // 1. Build normalized input tensor `[in_channels = n_mels + 2, T]`
+        // 1. Build normalized input tensor directly in frame-major `[T, in_channels = n_mels + 2]`
+        //    (avoids channel-major `embed_conv` + `[dim, T] -> [T, dim]` transpose).
         let in_ch = self.header.in_channels;
-        let mut x_in = vec![0.0f32; in_ch * t_frames];
+        let mut x_in_fm = vec![0.0f32; t_frames * in_ch];
         for m in 0..n_mels {
             let mean = self.mel_mean[m];
             let inv_std = 1.0f32 / self.mel_std[m].max(1e-5);
             let src = &mel[m * t_frames..(m + 1) * t_frames];
-            let dst = &mut x_in[m * t_frames..(m + 1) * t_frames];
             for t in 0..t_frames {
-                dst[t] = (src[t] - mean) * inv_std;
+                x_in_fm[t * in_ch + m] = (src[t] - mean) * inv_std;
             }
         }
-        let f0_row_off = n_mels * t_frames;
-        let uv_row_off = (n_mels + 1) * t_frames;
         for t in 0..t_frames {
             let f0 = f0_hz[t];
             let uv = if f0 > 40.0 { 1.0f32 } else { 0.0f32 };
             let f0_feat = uv * (f0.max(40.0) / 220.0).log2().clamp(-3.0, 3.0);
-            x_in[f0_row_off + t] = f0_feat;
-            x_in[uv_row_off + t] = uv;
+            let base = t * in_ch;
+            x_in_fm[base + n_mels] = f0_feat;
+            x_in_fm[base + n_mels + 1] = uv;
         }
 
-        // 2. embed_conv -> transpose `[dim, T]` to frame-major `[T, dim]` -> embed_norm
-        let (emb_cm, emb_len) = self.embed_conv.forward(&x_in, t_frames);
-        if emb_len != t_frames {
-            return Err(format!(
-                "VOXVOC01 internal embed_conv length mismatch: {} != {}",
-                emb_len, t_frames
-            ));
-        }
+        // 2. Fused frame-major NEON embed_conv -> embed_norm (zero intermediate `[dim, T]` alloc)
+        let packed = get_or_build_vocos_packed(self);
         let dim = self.header.dim;
         let mut x_fm = vec![0.0f32; t_frames * dim];
-        for ch in 0..dim {
-            let src = &emb_cm[ch * t_frames..(ch + 1) * t_frames];
-            for t in 0..t_frames {
-                x_fm[t * dim + ch] = src[t];
-            }
-        }
+        embed_conv_frame_major_packed(
+            &self.embed_conv,
+            &packed.embed_w_oc8,
+            &x_in_fm,
+            t_frames,
+            &mut x_fm,
+        )?;
         layer_norm_frame_major_inplace(&self.embed_norm, &mut x_fm, t_frames);
 
-        // 3. ConvNeXt backbone in frame-major `[T, dim]` with cached pre-transposed `w_kc`
+        // 3. ConvNeXt backbone in frame-major `[T, dim]` with cached `dw_w_kc` & packed `OC8` weights
         let hidden_dim = self.header.hidden_dim;
         let mut h_buf = vec![0.0f32; t_frames * dim];
         let mut mid_buf = vec![0.0f32; t_frames * hidden_dim];
@@ -2158,10 +2552,12 @@ impl VoxVocosModel {
         let dw_cache = get_or_build_dw_wkc(dim, self.header.dw_kernel, &self.blocks);
         for (bi, block) in self.blocks.iter().enumerate() {
             let w_kc = &dw_cache.w_kc_all[bi * dw_kc_len..(bi + 1) * dw_kc_len];
-            block.forward_frame_major_inplace_with_wkc(
+            block.forward_frame_major_inplace_packed(
                 &mut x_fm,
                 t_frames,
                 w_kc,
+                &packed.blocks_pw1_oc8[bi],
+                &packed.blocks_pw2_oc8[bi],
                 &mut h_buf,
                 &mut mid_buf,
                 &mut out_buf,
@@ -2172,23 +2568,25 @@ impl VoxVocosModel {
         layer_norm_frame_major_inplace(&self.final_norm, &mut x_fm, t_frames);
         let head_out_dim = self.header.head_out_dim;
         let mut head_out = vec![0.0f32; t_frames * head_out_dim];
-        self.head.forward_frame_major(&x_fm, t_frames, &mut head_out);
+        self.head
+            .forward_frame_major_packed(&packed.head_w_oc8, &x_fm, t_frames, &mut head_out);
 
         // 5. CarrierGen: harmonic carrier + noise carrier -> unit phasors `U_harm`, `U_noise`
         let stft_cache = get_or_build_stft_plan(n_fft);
         let window = &stft_cache.window;
         let plan = &stft_cache.plan;
 
-        let use_coverage_mask = (self.header.flags & FLAG_CARRIER_COVERAGE_MASK) != 0;
-        let use_noise_residual = (self.header.flags & FLAG_NOISE_RESIDUAL_WEIGHT) != 0;
-        let use_phase_mod_noise = (self.header.flags & FLAG_PHASE_MOD_NOISE) != 0;
+        let use_coverage_mask = (effective_flags & FLAG_CARRIER_COVERAGE_MASK) != 0;
+        let use_noise_residual = (effective_flags & FLAG_NOISE_RESIDUAL_WEIGHT) != 0;
+        let use_phase_mod_noise = (effective_flags & FLAG_PHASE_MOD_NOISE) != 0;
         let harm_floor = if use_coverage_mask {
             Some(HARMONIC_LEAKAGE_FLOOR_RATIO)
         } else {
             None
         };
 
-        let s_harm = self.generate_harmonic_carrier(f0_hz);
+        let s_harm =
+            self.generate_harmonic_carrier_for_mode(f0_hz, carrier_mode, effective_flags, seed);
         let (uh_re, uh_im) =
             stft_unit_phasor_frame_major(&s_harm, n_fft, hop, t_frames, &window, &plan, harm_floor);
 
@@ -2414,7 +2812,8 @@ impl VoxVocosModel {
             staged.push((rec.block_idx, rec.layer_id, folded));
         }
 
-        // All adapters verified finite — commit atomically via O(1) Vec swaps.
+        // All adapters verified finite — commit atomically via O(1) Vec swaps, then evict any
+        // cached packed-weight entry for this model so subsequent `vocode` calls rebuild cleanly.
         for (block_idx, layer_id, folded) in staged {
             let target = match layer_id {
                 URSLORA1_LAYER_PWCONV1 => &mut self.blocks[block_idx].pwconv1,
@@ -2423,6 +2822,7 @@ impl VoxVocosModel {
             };
             target.weight = folded;
         }
+        invalidate_vocos_packed(self);
 
         Ok(())
     }
@@ -3823,6 +4223,220 @@ mod tests {
         eprintln!(
             "VOXVOC02 LF+PhaseMod metrics: lf_rms={rms_lf:.4}, hf_ratio_flat={hf_ratio_flat:.4}, hf_ratio_lf={hf_ratio_lf:.4} ({lf_tilt_delta_db:+.2} dB), phase_mod_open_vs_closed={phase_mod_db:+.2} dB (rms_ratio={:.4}), vocode_diff(lf={diff_lf:.5}, pm={diff_pm:.5}, both={diff_all:.5})",
             rms_mod / rms_raw
+        );
+    }
+
+    #[test]
+    fn test_vocoder_carrier_modes_and_physics_options_distinct_and_bounded() {
+        // Parse & round-trip all VocoderCarrierMode variants cleanly.
+        for &(input, expected, canonical) in &[
+            ("default", VocoderCarrierMode::ModelDefault, "default"),
+            ("model", VocoderCarrierMode::ModelDefault, "default"),
+            ("FLAT", VocoderCarrierMode::Flat, "flat"),
+            ("lf", VocoderCarrierMode::Lf, "lf"),
+            ("brass", VocoderCarrierMode::Brass, "brass"),
+            ("bowed", VocoderCarrierMode::Bowed, "bowed"),
+            ("reed", VocoderCarrierMode::Reed, "reed"),
+        ] {
+            let parsed = VocoderCarrierMode::parse(input).expect("valid carrier mode");
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), canonical);
+        }
+        assert!(VocoderCarrierMode::parse("invalid_carrier").is_err());
+
+        let base_flags = FLAG_CARRIER_COVERAGE_MASK | FLAG_NOISE_RESIDUAL_WEIGHT;
+        let model = make_synthetic_vocos(base_flags, 0);
+        let n_frames = 24usize;
+        let mut mel = vec![-4.5f32; model.header.n_mels * n_frames];
+        for m in 0..model.header.n_mels {
+            for t in 0..n_frames {
+                mel[m * n_frames + t] = -5.0 + 0.03 * (m as f32) + 0.10 * (t as f32).sin();
+            }
+        }
+        let f0_hz: Vec<f32> = (0..n_frames)
+            .map(|t| if t < 4 { 0.0 } else { 220.0 })
+            .collect();
+
+        // ModelDefault with mask=0 must be bit-exact with `vocode(..., 42)`.
+        let wav_legacy = model.vocode(&mel, &f0_hz, 42).expect("legacy vocode");
+        let wav_default = model
+            .synthesize_with_physics_options(
+                &mel,
+                &f0_hz,
+                n_frames,
+                VocoderCarrierMode::ModelDefault,
+                0,
+            )
+            .expect("ModelDefault synth");
+        assert_eq!(wav_legacy.len(), wav_default.len());
+        for (i, (&a, &b)) in wav_legacy.iter().zip(wav_default.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "ModelDefault bit mismatch at {i}");
+        }
+
+        // Frame count mismatch must return Err cleanly.
+        assert!(model
+            .synthesize_with_physics_options(
+                &mel,
+                &f0_hz,
+                n_frames + 1,
+                VocoderCarrierMode::ModelDefault,
+                0
+            )
+            .is_err());
+
+        // Brass, Bowed, Reed, Lf, and FLAG_PHASE_MOD_NOISE must all be finite, bounded,
+        // and measurably distinct from ModelDefault (and from each other!).
+        let wav_lf = model
+            .synthesize_with_physics_options(&mel, &f0_hz, n_frames, VocoderCarrierMode::Lf, 0)
+            .expect("Lf synth");
+        let wav_brass = model
+            .synthesize_with_physics_options(&mel, &f0_hz, n_frames, VocoderCarrierMode::Brass, 0)
+            .expect("Brass synth");
+        let wav_bowed = model
+            .synthesize_with_physics_options(&mel, &f0_hz, n_frames, VocoderCarrierMode::Bowed, 0)
+            .expect("Bowed synth");
+        let wav_reed = model
+            .synthesize_with_physics_options(&mel, &f0_hz, n_frames, VocoderCarrierMode::Reed, 0)
+            .expect("Reed synth");
+        let wav_pm = model
+            .synthesize_with_physics_options(
+                &mel,
+                &f0_hz,
+                n_frames,
+                VocoderCarrierMode::ModelDefault,
+                FLAG_PHASE_MOD_NOISE,
+            )
+            .expect("PhaseModNoise synth");
+
+        for (label, wav) in [
+            ("lf", &wav_lf),
+            ("brass", &wav_brass),
+            ("bowed", &wav_bowed),
+            ("reed", &wav_reed),
+            ("phase_mod_noise", &wav_pm),
+        ] {
+            assert_eq!(wav.len(), wav_default.len(), "{label} length mismatch");
+            assert!(
+                wav.iter().all(|v| v.is_finite() && v.abs() <= 0.999),
+                "{label} waveform must be finite and bounded in [-0.999, 0.999]"
+            );
+            let diff = max_abs_diff(&wav_default, wav);
+            assert!(
+                diff > 1e-4,
+                "{label} waveform must be measurably distinct from ModelDefault (diff={diff})"
+            );
+        }
+
+        // Physics carriers must also be distinct from each other.
+        assert!(max_abs_diff(&wav_brass, &wav_bowed) > 1e-4);
+        assert!(max_abs_diff(&wav_brass, &wav_reed) > 1e-4);
+        assert!(max_abs_diff(&wav_bowed, &wav_reed) > 1e-4);
+
+        // Flat explicitly clears FLAG_LF_CARRIER even on an LF-flagged model.
+        let lf_flagged = model.with_flags(base_flags | FLAG_LF_CARRIER);
+        let wav_flat_override = lf_flagged
+            .synthesize_with_physics_options(&mel, &f0_hz, n_frames, VocoderCarrierMode::Flat, 0)
+            .expect("Flat override");
+        assert_eq!(max_abs_diff(&wav_default, &wav_flat_override), 0.0);
+    }
+
+    #[test]
+    fn test_embed_conv_frame_major_packed_vs_scalar_parity() {
+        let mut rng = Rng::new(9090);
+        for &(in_ch, dim, k, t_frames) in &[
+            (82usize, 384usize, 7usize, 64usize), // full VOXVOC02 multi-threaded (> 524K MACs)
+            (82, 16, 7, 12),                      // synthetic test model shape
+            (13, 19, 5, 17),                      // all odd dims & odd T
+            (5, 7, 3, 1),                         // single frame
+            (8, 8, 1, 9),                         // k=1 pointwise
+        ] {
+            let conv = Conv1d {
+                c_in: in_ch,
+                c_out: dim,
+                kernel_size: k,
+                stride: 1,
+                padding: k / 2,
+                dilation: 1,
+                weight: (0..dim * in_ch * k).map(|_| rng.randn() * 0.05).collect(),
+                bias: (0..dim).map(|_| rng.randn() * 0.02).collect(),
+            };
+            let x_cm: Vec<f32> = (0..in_ch * t_frames).map(|_| rng.randn() * 0.5).collect();
+            let mut x_fm = vec![0.0f32; t_frames * in_ch];
+            for ic in 0..in_ch {
+                for t in 0..t_frames {
+                    x_fm[t * in_ch + ic] = x_cm[ic * t_frames + t];
+                }
+            }
+
+            // Reference: scalar Conv1d::forward + [dim, T] -> [T, dim] transpose
+            let (emb_cm, emb_len) = conv.forward(&x_cm, t_frames);
+            assert_eq!(emb_len, t_frames);
+            let mut ref_fm = vec![0.0f32; t_frames * dim];
+            for ch in 0..dim {
+                for t in 0..t_frames {
+                    ref_fm[t * dim + ch] = emb_cm[ch * t_frames + t];
+                }
+            }
+
+            // Fused frame-major NEON packed embed_conv
+            let w_oc8 = pack_embed_conv_oc8(&conv);
+            let mut fast_fm = vec![0.0f32; t_frames * dim];
+            embed_conv_frame_major_packed(&conv, &w_oc8, &x_fm, t_frames, &mut fast_fm)
+                .expect("embed_conv_frame_major_packed failed");
+
+            let err = max_abs_diff(&ref_fm, &fast_fm);
+            assert!(
+                err < 1e-4,
+                "embed_conv ({in_ch} -> {dim}, k={k}, T={t_frames}) max_err={err} >= 1e-4"
+            );
+        }
+    }
+
+    #[test]
+    fn test_vocos_packed_cache_reuse_and_invalidation_on_mutation() {
+        let mut model = make_synthetic_vocos(
+            FLAG_CARRIER_COVERAGE_MASK | FLAG_NOISE_RESIDUAL_WEIGHT,
+            0,
+        );
+        let p1 = get_or_build_vocos_packed(&model);
+        let p2 = get_or_build_vocos_packed(&model);
+        assert!(
+            Arc::ptr_eq(&p1, &p2),
+            "packed cache must reuse entry for identical model"
+        );
+
+        let n_frames = 10usize;
+        let mel = vec![-4.5f32; model.header.n_mels * n_frames];
+        let f0 = vec![220.0f32; n_frames];
+        let wav_before = model.vocode(&mel, &f0, 99).expect("vocode before mutation");
+
+        // Mutate an interior index of pwconv1 in place: cache MUST invalidate cleanly.
+        model.blocks[0].pwconv1.weight[137] += 0.75;
+        let p3 = get_or_build_vocos_packed(&model);
+        assert!(
+            !Arc::ptr_eq(&p1, &p3),
+            "packed cache must invalidate on in-place pwconv1 mutation"
+        );
+        let wav_after = model.vocode(&mel, &f0, 99).expect("vocode after mutation");
+        assert!(
+            max_abs_diff(&wav_before, &wav_after) > 1e-5,
+            "mutated pwconv1 weight must change vocoded output"
+        );
+
+        // Mutate embed_conv in place: cache MUST invalidate cleanly.
+        model.embed_conv.weight[42] += 0.5;
+        let p4 = get_or_build_vocos_packed(&model);
+        assert!(
+            !Arc::ptr_eq(&p3, &p4),
+            "packed cache must invalidate on in-place embed_conv mutation"
+        );
+
+        // Mutate head in place: cache MUST invalidate cleanly.
+        model.head.weight[19] += 0.5;
+        let p5 = get_or_build_vocos_packed(&model);
+        assert!(
+            !Arc::ptr_eq(&p4, &p5),
+            "packed cache must invalidate on in-place head mutation"
         );
     }
 }

@@ -266,6 +266,7 @@ impl ConformerBlock {
     /// Forward pass in-place on frame-major `h [T, d_model]`.
     fn forward_inplace(
         &self,
+        packed: &PackedConformerBlock,
         h: &mut [f32],
         t_frames: usize,
         n_heads: usize,
@@ -283,13 +284,11 @@ impl ConformerBlock {
         // 1. Pre-LN RoPE Multi-Head Self-Attention + Residual
         // --------------------------------------------------------------------
         layer_norm_frame_major_into(&self.attn_norm, h, t_frames, &mut scratch.norm_buf);
-        linear_frame_major_f32(
-            &self.qkv_proj.weight,
+        linear_frame_major_packed_parallel(
+            &packed.qkv_proj,
             &self.qkv_proj.bias,
             &scratch.norm_buf,
             t_frames,
-            self.qkv_proj.in_features,
-            self.qkv_proj.out_features,
             &mut scratch.qkv,
         );
 
@@ -332,58 +331,25 @@ impl ConformerBlock {
             }
         }
 
-        // Scaled dot-product attention per head, writing directly into frame-major ctx [T, d_model]
-        for head in 0..n_heads {
-            let h_base = head * t_frames * head_dim;
-            let q_h = &scratch.q_heads[h_base..h_base + t_frames * head_dim];
-            let k_h = &scratch.k_heads[h_base..h_base + t_frames * head_dim];
-            let v_h = &scratch.v_heads[h_base..h_base + t_frames * head_dim];
-            let dst_h_off = head * head_dim;
+        // NEON-vectorized, multi-head parallel scaled dot-product attention -> frame-major ctx [T, d_model]
+        multi_head_attention_into(
+            &scratch.q_heads,
+            &scratch.k_heads,
+            &scratch.v_heads,
+            n_heads,
+            t_frames,
+            head_dim,
+            scale,
+            &mut scratch.scores,
+            &mut scratch.ctx_heads,
+            &mut scratch.ctx,
+        );
 
-            for t in 0..t_frames {
-                let q_row = &q_h[t * head_dim..(t + 1) * head_dim];
-                let mut max_score = f32::NEG_INFINITY;
-                for s in 0..t_frames {
-                    let k_row = &k_h[s * head_dim..(s + 1) * head_dim];
-                    let mut dot = 0.0f32;
-                    for d in 0..head_dim {
-                        dot += q_row[d] * k_row[d];
-                    }
-                    let sc = dot * scale;
-                    scratch.scores[s] = sc;
-                    if sc > max_score {
-                        max_score = sc;
-                    }
-                }
-
-                let mut sum_exp = 0.0f32;
-                for s in 0..t_frames {
-                    let w = (scratch.scores[s] - max_score).exp();
-                    scratch.scores[s] = w;
-                    sum_exp += w;
-                }
-                let inv_sum = 1.0f32 / sum_exp.max(1e-20);
-
-                let ctx_dst = &mut scratch.ctx[t * d_model + dst_h_off
-                    ..t * d_model + dst_h_off + head_dim];
-                ctx_dst.fill(0.0);
-                for s in 0..t_frames {
-                    let w = scratch.scores[s] * inv_sum;
-                    let v_row = &v_h[s * head_dim..(s + 1) * head_dim];
-                    for d in 0..head_dim {
-                        ctx_dst[d] += w * v_row[d];
-                    }
-                }
-            }
-        }
-
-        linear_frame_major_f32(
-            &self.out_proj.weight,
+        linear_frame_major_packed_parallel(
+            &packed.out_proj,
             &self.out_proj.bias,
             &scratch.ctx,
             t_frames,
-            self.out_proj.in_features,
-            self.out_proj.out_features,
             &mut scratch.proj_out,
         );
         for i in 0..h.len() {
@@ -394,13 +360,11 @@ impl ConformerBlock {
         // 2. Pre-LN GLU Depthwise Convolution + Residual
         // --------------------------------------------------------------------
         layer_norm_frame_major_into(&self.conv_norm, h, t_frames, &mut scratch.norm_buf);
-        linear_frame_major_f32(
-            &self.conv_pw1.weight,
+        linear_frame_major_packed_parallel(
+            &packed.conv_pw1,
             &self.conv_pw1.bias,
             &scratch.norm_buf,
             t_frames,
-            self.conv_pw1.in_features,
-            self.conv_pw1.out_features,
             &mut scratch.pw1_out,
         );
 
@@ -417,13 +381,11 @@ impl ConformerBlock {
             .forward_frame_major(&scratch.glu_out, t_frames, &mut scratch.dw_out);
         layer_norm_frame_major_inplace(&self.conv_ln, &mut scratch.dw_out, t_frames);
         silu_inplace(&mut scratch.dw_out);
-        linear_frame_major_f32(
-            &self.conv_pw2.weight,
+        linear_frame_major_packed_parallel(
+            &packed.conv_pw2,
             &self.conv_pw2.bias,
             &scratch.dw_out,
             t_frames,
-            self.conv_pw2.in_features,
-            self.conv_pw2.out_features,
             &mut scratch.proj_out,
         );
         for i in 0..h.len() {
@@ -434,25 +396,21 @@ impl ConformerBlock {
         // 3. Pre-LN GELU-tanh FFN + Residual
         // --------------------------------------------------------------------
         layer_norm_frame_major_into(&self.ffn_norm, h, t_frames, &mut scratch.norm_buf);
-        linear_frame_major_f32(
-            &self.ffn_w1.weight,
+        linear_frame_major_packed_parallel(
+            &packed.ffn_w1,
             &self.ffn_w1.bias,
             &scratch.norm_buf,
             t_frames,
-            self.ffn_w1.in_features,
-            self.ffn_w1.out_features,
             &mut scratch.ffn_hidden,
         );
         for v in scratch.ffn_hidden[..t_frames * ff_dim].iter_mut() {
             *v = gelu_tanh(*v);
         }
-        linear_frame_major_f32(
-            &self.ffn_w2.weight,
+        linear_frame_major_packed_parallel(
+            &packed.ffn_w2,
             &self.ffn_w2.bias,
             &scratch.ffn_hidden,
             t_frames,
-            self.ffn_w2.in_features,
-            self.ffn_w2.out_features,
             &mut scratch.proj_out,
         );
         for i in 0..h.len() {
@@ -468,6 +426,7 @@ struct ConformerScratch {
     k_heads: Vec<f32>,
     v_heads: Vec<f32>,
     scores: Vec<f32>,
+    ctx_heads: Vec<f32>,
     ctx: Vec<f32>,
     proj_out: Vec<f32>,
     pw1_out: Vec<f32>,
@@ -477,14 +436,15 @@ struct ConformerScratch {
 }
 
 impl ConformerScratch {
-    fn new(t_frames: usize, d_model: usize, ff_dim: usize) -> Self {
+    fn new(t_frames: usize, d_model: usize, n_heads: usize, ff_dim: usize) -> Self {
         Self {
             norm_buf: vec![0.0; t_frames * d_model],
             qkv: vec![0.0; t_frames * 3 * d_model],
             q_heads: vec![0.0; t_frames * d_model],
             k_heads: vec![0.0; t_frames * d_model],
             v_heads: vec![0.0; t_frames * d_model],
-            scores: vec![0.0; t_frames],
+            scores: vec![0.0; n_heads * t_frames],
+            ctx_heads: vec![0.0; t_frames * d_model],
             ctx: vec![0.0; t_frames * d_model],
             proj_out: vec![0.0; t_frames * d_model],
             pw1_out: vec![0.0; t_frames * 2 * d_model],
@@ -882,24 +842,26 @@ impl VoxFlow2Model {
             }
         }
 
+        // Fetch (or lazily build + cache) oc8-packed Conformer linear weights keyed by exact weight fingerprint.
+        let conformer_pack = get_or_build_conformer_pack(self);
+
         // 1. Conformer Input projection + LayerNorm: [T, cond_in_dim] -> [T, d_model]
         let mut h = vec![0.0f32; n_frames * d_model];
-        linear_frame_major_f32(
-            &self.in_proj.weight,
+        linear_frame_major_packed_parallel(
+            &conformer_pack.in_proj,
             &self.in_proj.bias,
             frame_feats,
             n_frames,
-            self.in_proj.in_features,
-            self.in_proj.out_features,
             &mut h,
         );
         layer_norm_frame_major_inplace(&self.in_norm, &mut h, n_frames);
 
         // 2. Precompute RoPE sin/cos tables (theta = 10000.0) and run n_layers ConformerBlocks
         let (rope_cos, rope_sin) = precompute_rope(n_frames, head_dim, FLOW2_ROPE_THETA);
-        let mut scratch = ConformerScratch::new(n_frames, d_model, self.header.ff_dim);
-        for layer in &self.layers {
+        let mut scratch = ConformerScratch::new(n_frames, d_model, n_heads, self.header.ff_dim);
+        for (idx, layer) in self.layers.iter().enumerate() {
             layer.forward_inplace(
+                &conformer_pack.layers[idx],
                 &mut h,
                 n_frames,
                 n_heads,
@@ -914,13 +876,11 @@ impl VoxFlow2Model {
         let enc_h = h; // [T, d_model]
 
         let mut pros_tm = vec![0.0f32; n_frames * PROS_DIM];
-        linear_frame_major_f32(
-            &self.pros_head.weight,
+        linear_frame_major_packed_parallel(
+            &conformer_pack.pros_head,
             &self.pros_head.bias,
             &enc_h,
             n_frames,
-            self.pros_head.in_features,
-            self.pros_head.out_features,
             &mut pros_tm,
         );
 
@@ -933,13 +893,11 @@ impl VoxFlow2Model {
             dst[d_model..base_in_dim].copy_from_slice(&pros_tm[t * PROS_DIM..(t + 1) * PROS_DIM]);
         }
         let mut base_mel_tm = vec![0.0f32; n_frames * n_mels];
-        linear_frame_major_f32(
-            &self.base_mel_head.weight,
+        linear_frame_major_packed_parallel(
+            &conformer_pack.base_mel_head,
             &self.base_mel_head.bias,
             &base_in,
             n_frames,
-            self.base_mel_head.in_features,
-            self.base_mel_head.out_features,
             &mut base_mel_tm,
         );
 
@@ -1548,6 +1506,1131 @@ fn append_syllable_phonemes(
             is_phrase_end: is_entry_phrase_end && p_idx + 1 == n_phs,
             note_index,
         });
+    }
+}
+
+// ============================================================================
+// Stage 5 Gold: Parallel Packed 4x8/8x8 Outer-Product NEON Linear & Attention
+// ============================================================================
+
+/// Minimum MACs (`t_frames * in_f * out_f`) required to fan out `linear_frame_major_packed_parallel`.
+const FLOW2_LINEAR_PAR_MAC_THRESHOLD: usize = 524_288;
+/// Maximum worker threads used for intra-op `VOXFLOW2` linear & attention parallelism.
+const FLOW2_MAX_THREADS: usize = 4;
+
+/// Row-major `[out_f, in_f]` Linear weights packed into `[out_f.div_ceil(8), in_f, 8]`
+/// for zero-horizontal-reduction outer-product NEON GEMM (`vfmaq_laneq_f32`).
+struct PackedLinearOc8 {
+    in_f: usize,
+    out_f: usize,
+    m_blocks: usize,
+    data: Vec<f32>,
+}
+
+fn pack_linear_oc8(w: &[f32], in_f: usize, out_f: usize) -> PackedLinearOc8 {
+    let expected = out_f
+        .checked_mul(in_f)
+        .expect("pack_linear_oc8 weight dimensions overflow");
+    assert_eq!(
+        w.len(),
+        expected,
+        "pack_linear_oc8 weight length mismatch: got {}, expected {} ({} x {})",
+        w.len(),
+        expected,
+        out_f,
+        in_f
+    );
+    let m_blocks = out_f.div_ceil(8);
+    let total = m_blocks
+        .checked_mul(in_f)
+        .and_then(|v| v.checked_mul(8))
+        .expect("pack_linear_oc8 packed buffer overflow");
+    let mut data = vec![0.0f32; total];
+    for mb in 0..m_blocks {
+        let oc_base = mb * 8;
+        let mb_off = mb * in_f * 8;
+        let valid_lanes = (out_f - oc_base).min(8);
+        for lane in 0..valid_lanes {
+            let src_row = &w[(oc_base + lane) * in_f..(oc_base + lane + 1) * in_f];
+            for k in 0..in_f {
+                data[mb_off + k * 8 + lane] = src_row[k];
+            }
+        }
+    }
+    PackedLinearOc8 {
+        in_f,
+        out_f,
+        m_blocks,
+        data,
+    }
+}
+
+struct PackedConformerBlock {
+    qkv_proj: PackedLinearOc8,
+    out_proj: PackedLinearOc8,
+    conv_pw1: PackedLinearOc8,
+    conv_pw2: PackedLinearOc8,
+    ffn_w1: PackedLinearOc8,
+    ffn_w2: PackedLinearOc8,
+}
+
+struct CachedConformerLinearPack {
+    fingerprint: [u64; 4],
+    dims: Vec<(usize, usize)>,
+    in_proj: PackedLinearOc8,
+    layers: Vec<PackedConformerBlock>,
+    pros_head: PackedLinearOc8,
+    base_mel_head: PackedLinearOc8,
+}
+
+#[inline]
+fn mix_fp_u64(acc: u64, x: u64) -> u64 {
+    acc.wrapping_add(x)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .rotate_left(27)
+}
+
+fn fingerprint_linear(state: &mut [u64; 4], dims: &mut Vec<(usize, usize)>, lin: &Linear) {
+    dims.push((lin.in_features, lin.out_features));
+    state[0] = mix_fp_u64(state[0], lin.in_features as u64);
+    state[1] = mix_fp_u64(state[1], lin.out_features as u64);
+    state[2] = mix_fp_u64(state[2], lin.weight.len() as u64);
+
+    let mut s0 = state[0];
+    let mut s1 = state[1];
+    let mut s2 = state[2];
+    let mut s3 = state[3];
+
+    let mut chunks = lin.weight.chunks_exact(8);
+    for c in &mut chunks {
+        let v0 = (c[0].to_bits() as u64) | ((c[1].to_bits() as u64) << 32);
+        let v1 = (c[2].to_bits() as u64) | ((c[3].to_bits() as u64) << 32);
+        let v2 = (c[4].to_bits() as u64) | ((c[5].to_bits() as u64) << 32);
+        let v3 = (c[6].to_bits() as u64) | ((c[7].to_bits() as u64) << 32);
+        s0 = (s0 ^ v0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        s1 = (s1 ^ v1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        s2 = (s2 ^ v2).wrapping_mul(0x94D0_49BB_1331_11EB);
+        s3 = (s3 ^ v3).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    }
+    for (idx, &v) in chunks.remainder().iter().enumerate() {
+        let bits = (v.to_bits() as u64).wrapping_add(((idx as u64) + 1) << 32);
+        match idx & 3 {
+            0 => s0 = (s0 ^ bits).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            1 => s1 = (s1 ^ bits).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+            2 => s2 = (s2 ^ bits).wrapping_mul(0x94D0_49BB_1331_11EB),
+            _ => s3 = (s3 ^ bits).wrapping_mul(0xD6E8_FEB8_6659_FD93),
+        }
+    }
+    state[0] = s0 ^ (s0 >> 31);
+    state[1] = s1 ^ (s1 >> 31);
+    state[2] = s2 ^ (s2 >> 31);
+    state[3] = s3 ^ (s3 >> 31);
+}
+
+impl CachedConformerLinearPack {
+    fn compute_key(model: &VoxFlow2Model) -> ([u64; 4], Vec<(usize, usize)>) {
+        let mut state = [
+            0x243F_6A88_85A3_08D3u64,
+            0x1319_8A2E_0370_7344u64,
+            0xA409_3822_299F_31D0u64,
+            0x082E_FA98_EC4E_6C89u64,
+        ];
+        let mut dims = Vec::with_capacity(3 + model.layers.len() * 6);
+        fingerprint_linear(&mut state, &mut dims, &model.in_proj);
+        for blk in &model.layers {
+            fingerprint_linear(&mut state, &mut dims, &blk.qkv_proj);
+            fingerprint_linear(&mut state, &mut dims, &blk.out_proj);
+            fingerprint_linear(&mut state, &mut dims, &blk.conv_pw1);
+            fingerprint_linear(&mut state, &mut dims, &blk.conv_pw2);
+            fingerprint_linear(&mut state, &mut dims, &blk.ffn_w1);
+            fingerprint_linear(&mut state, &mut dims, &blk.ffn_w2);
+        }
+        fingerprint_linear(&mut state, &mut dims, &model.pros_head);
+        fingerprint_linear(&mut state, &mut dims, &model.base_mel_head);
+        (state, dims)
+    }
+
+    fn build(model: &VoxFlow2Model, fingerprint: [u64; 4], dims: Vec<(usize, usize)>) -> Self {
+        let in_proj = pack_linear_oc8(
+            &model.in_proj.weight,
+            model.in_proj.in_features,
+            model.in_proj.out_features,
+        );
+        let mut layers = Vec::with_capacity(model.layers.len());
+        for blk in &model.layers {
+            layers.push(PackedConformerBlock {
+                qkv_proj: pack_linear_oc8(
+                    &blk.qkv_proj.weight,
+                    blk.qkv_proj.in_features,
+                    blk.qkv_proj.out_features,
+                ),
+                out_proj: pack_linear_oc8(
+                    &blk.out_proj.weight,
+                    blk.out_proj.in_features,
+                    blk.out_proj.out_features,
+                ),
+                conv_pw1: pack_linear_oc8(
+                    &blk.conv_pw1.weight,
+                    blk.conv_pw1.in_features,
+                    blk.conv_pw1.out_features,
+                ),
+                conv_pw2: pack_linear_oc8(
+                    &blk.conv_pw2.weight,
+                    blk.conv_pw2.in_features,
+                    blk.conv_pw2.out_features,
+                ),
+                ffn_w1: pack_linear_oc8(
+                    &blk.ffn_w1.weight,
+                    blk.ffn_w1.in_features,
+                    blk.ffn_w1.out_features,
+                ),
+                ffn_w2: pack_linear_oc8(
+                    &blk.ffn_w2.weight,
+                    blk.ffn_w2.in_features,
+                    blk.ffn_w2.out_features,
+                ),
+            });
+        }
+        let pros_head = pack_linear_oc8(
+            &model.pros_head.weight,
+            model.pros_head.in_features,
+            model.pros_head.out_features,
+        );
+        let base_mel_head = pack_linear_oc8(
+            &model.base_mel_head.weight,
+            model.base_mel_head.in_features,
+            model.base_mel_head.out_features,
+        );
+        Self {
+            fingerprint,
+            dims,
+            in_proj,
+            layers,
+            pros_head,
+            base_mel_head,
+        }
+    }
+}
+
+/// Thread-safe bounded cache of `oc8`-packed Conformer linear weights keyed by exact 256-bit
+/// weight-bit fingerprint + exact layer dimensions. Automatically invalidates if any test or
+/// caller mutates any linear weight in place, without changing `VoxFlow2Model`'s public fields.
+fn get_or_build_conformer_pack(model: &VoxFlow2Model) -> Arc<CachedConformerLinearPack> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<CachedConformerLinearPack>>>> = OnceLock::new();
+    const MAX_ENTRIES: usize = 4;
+
+    let (fp, dims) = CachedConformerLinearPack::compute_key(model);
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard
+            .iter()
+            .find(|entry| entry.fingerprint == fp && entry.dims == dims)
+        {
+            return Arc::clone(hit);
+        }
+    }
+
+    let built = Arc::new(CachedConformerLinearPack::build(model, fp, dims));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(hit) = guard
+            .iter()
+            .find(|entry| entry.fingerprint == built.fingerprint && entry.dims == built.dims)
+        {
+            return Arc::clone(hit);
+        }
+        if guard.len() >= MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push(Arc::clone(&built));
+    }
+    built
+}
+
+#[inline]
+fn flow2_worker_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, FLOW2_MAX_THREADS)
+    })
+}
+
+/// Parallel frame-major packed `oc8` linear projection `x [T, in_f] @ W^T + bias -> out [T, out_f]`.
+/// Fans out across up to 4 threads via `std::thread::scope` when `t_frames * in_f * out_f >= 524_288`.
+fn linear_frame_major_packed_parallel(
+    packed: &PackedLinearOc8,
+    bias: &[f32],
+    x: &[f32],
+    t_frames: usize,
+    out: &mut [f32],
+) {
+    let in_f = packed.in_f;
+    let out_f = packed.out_f;
+    assert_eq!(bias.len(), out_f, "linear bias length mismatch");
+    let expected_x = t_frames
+        .checked_mul(in_f)
+        .expect("linear input length overflow");
+    let expected_out = t_frames
+        .checked_mul(out_f)
+        .expect("linear output length overflow");
+    assert_eq!(x.len(), expected_x, "linear input length mismatch");
+    assert_eq!(out.len(), expected_out, "linear output length mismatch");
+    let expected_packed = packed
+        .m_blocks
+        .checked_mul(in_f)
+        .and_then(|v| v.checked_mul(8))
+        .expect("packed linear buffer overflow");
+    assert_eq!(
+        packed.data.len(),
+        expected_packed,
+        "packed linear buffer length mismatch"
+    );
+
+    if t_frames == 0 || out_f == 0 {
+        return;
+    }
+    if in_f == 0 {
+        for t in 0..t_frames {
+            out[t * out_f..(t + 1) * out_f].copy_from_slice(bias);
+        }
+        return;
+    }
+
+    let macs = t_frames.saturating_mul(in_f).saturating_mul(out_f);
+    let max_threads = flow2_worker_threads();
+    if max_threads > 1 && t_frames >= 8 && macs >= FLOW2_LINEAR_PAR_MAC_THRESHOLD {
+        let n_threads = max_threads.min(t_frames / 2);
+        let raw_chunk = t_frames.div_ceil(n_threads);
+        // Round chunk size up to a multiple of 4 when possible so each worker runs aligned 4x8/8x8 tiles.
+        let chunk_frames = if t_frames >= n_threads * 8 {
+            ((raw_chunk + 3) & !3).min(t_frames)
+        } else {
+            raw_chunk
+        };
+        let chunk_out_elems = chunk_frames * out_f;
+        let chunk_x_elems = chunk_frames * in_f;
+
+        std::thread::scope(|scope| {
+            let mut out_chunks = out.chunks_mut(chunk_out_elems);
+            let mut x_chunks = x.chunks(chunk_x_elems);
+            let first_out = out_chunks.next();
+            let first_x = x_chunks.next();
+
+            for (o_slice, x_slice) in out_chunks.zip(x_chunks) {
+                let sub_t = o_slice.len() / out_f;
+                scope.spawn(move || {
+                    linear_packed_chunk(packed, bias, x_slice, sub_t, o_slice);
+                });
+            }
+            if let (Some(o_slice), Some(x_slice)) = (first_out, first_x) {
+                let sub_t = o_slice.len() / out_f;
+                linear_packed_chunk(packed, bias, x_slice, sub_t, o_slice);
+            }
+        });
+    } else {
+        linear_packed_chunk(packed, bias, x, t_frames, out);
+    }
+}
+
+/// AArch64 NEON outer-product `8x8` + `4x8` + `1x8` packed linear micro-kernel.
+/// Zero horizontal reductions (`vpaddq_f32`) inside the inner K loop: each accumulator holds
+/// 4 output channels directly and accumulates via `vfmaq_laneq_f32`.
+#[cfg(target_arch = "aarch64")]
+fn linear_packed_chunk(
+    packed: &PackedLinearOc8,
+    bias: &[f32],
+    x: &[f32],
+    t_len: usize,
+    out: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+
+    let in_f = packed.in_f;
+    let out_f = packed.out_f;
+    let m_blocks = packed.m_blocks;
+    debug_assert_eq!(bias.len(), out_f);
+    debug_assert_eq!(x.len(), t_len * in_f);
+    debug_assert_eq!(out.len(), t_len * out_f);
+    debug_assert_eq!(packed.data.len(), m_blocks * in_f * 8);
+    if t_len == 0 || out_f == 0 {
+        return;
+    }
+
+    let k_vec = in_f & !3;
+    let wp_base = packed.data.as_ptr();
+    let xp = x.as_ptr();
+    let op = out.as_mut_ptr();
+    let bp = bias.as_ptr();
+    const T_TILE: usize = 64;
+
+    // SAFETY: Caller (`linear_frame_major_packed_parallel`) validated exact overflow-free
+    // lengths for `packed.data` (`m_blocks * in_f * 8`), `bias` (`out_f`), `x` (`t_len * in_f`),
+    // and `out` (`t_len * out_f`). Rust borrow rules guarantee `out` does not alias `packed`,
+    // `bias`, or `x`. Target is `aarch64` with mandatory AdvSIMD/NEON, and `vld1q_f32`/`vst1q_f32`
+    // only require `f32` (4-byte) alignment. Every pointer offset stays strictly in-bounds:
+    // `mb < m_blocks`, `k < k_vec <= in_f`, `t + 8 <= t_end <= t_len` (8x8), `t + 4 <= t_end`
+    // (4x8), `t < t_end` (1x8), and partial last `out_f` block writes only `0..(out_f - oc)`.
+    unsafe {
+        let mut tb = 0usize;
+        while tb < t_len {
+            let t_end = (tb + T_TILE).min(t_len);
+            for mb in 0..m_blocks {
+                let oc = mb * 8;
+                let rem = out_f - oc;
+                let full_block = rem >= 8;
+                let (bv0, bv1) = if full_block {
+                    (vld1q_f32(bp.add(oc)), vld1q_f32(bp.add(oc + 4)))
+                } else {
+                    let mut btmp = [0.0f32; 8];
+                    for lane in 0..rem {
+                        btmp[lane] = *bp.add(oc + lane);
+                    }
+                    (vld1q_f32(btmp.as_ptr()), vld1q_f32(btmp.as_ptr().add(4)))
+                };
+                let w_mb = wp_base.add(mb * in_f * 8);
+
+                let mut t = tb;
+                // 8x8 outer-product NEON micro-kernel: 16 accumulators + 8 input + 2 weight = 26 NEON regs.
+                while t + 8 <= t_end {
+                    let x0 = xp.add(t * in_f);
+                    let x1 = xp.add((t + 1) * in_f);
+                    let x2 = xp.add((t + 2) * in_f);
+                    let x3 = xp.add((t + 3) * in_f);
+                    let x4 = xp.add((t + 4) * in_f);
+                    let x5 = xp.add((t + 5) * in_f);
+                    let x6 = xp.add((t + 6) * in_f);
+                    let x7 = xp.add((t + 7) * in_f);
+
+                    let mut c00 = bv0;
+                    let mut c01 = bv1;
+                    let mut c10 = bv0;
+                    let mut c11 = bv1;
+                    let mut c20 = bv0;
+                    let mut c21 = bv1;
+                    let mut c30 = bv0;
+                    let mut c31 = bv1;
+                    let mut c40 = bv0;
+                    let mut c41 = bv1;
+                    let mut c50 = bv0;
+                    let mut c51 = bv1;
+                    let mut c60 = bv0;
+                    let mut c61 = bv1;
+                    let mut c70 = bv0;
+                    let mut c71 = bv1;
+
+                    let mut k = 0usize;
+                    while k < k_vec {
+                        let xv0 = vld1q_f32(x0.add(k));
+                        let xv1 = vld1q_f32(x1.add(k));
+                        let xv2 = vld1q_f32(x2.add(k));
+                        let xv3 = vld1q_f32(x3.add(k));
+                        let xv4 = vld1q_f32(x4.add(k));
+                        let xv5 = vld1q_f32(x5.add(k));
+                        let xv6 = vld1q_f32(x6.add(k));
+                        let xv7 = vld1q_f32(x7.add(k));
+
+                        macro_rules! kstep8 {
+                            ($o:expr, $l:expr) => {{
+                                let wp = w_mb.add((k + $o) * 8);
+                                let w0 = vld1q_f32(wp);
+                                let w1 = vld1q_f32(wp.add(4));
+                                c00 = vfmaq_laneq_f32(c00, w0, xv0, $l);
+                                c01 = vfmaq_laneq_f32(c01, w1, xv0, $l);
+                                c10 = vfmaq_laneq_f32(c10, w0, xv1, $l);
+                                c11 = vfmaq_laneq_f32(c11, w1, xv1, $l);
+                                c20 = vfmaq_laneq_f32(c20, w0, xv2, $l);
+                                c21 = vfmaq_laneq_f32(c21, w1, xv2, $l);
+                                c30 = vfmaq_laneq_f32(c30, w0, xv3, $l);
+                                c31 = vfmaq_laneq_f32(c31, w1, xv3, $l);
+                                c40 = vfmaq_laneq_f32(c40, w0, xv4, $l);
+                                c41 = vfmaq_laneq_f32(c41, w1, xv4, $l);
+                                c50 = vfmaq_laneq_f32(c50, w0, xv5, $l);
+                                c51 = vfmaq_laneq_f32(c51, w1, xv5, $l);
+                                c60 = vfmaq_laneq_f32(c60, w0, xv6, $l);
+                                c61 = vfmaq_laneq_f32(c61, w1, xv6, $l);
+                                c70 = vfmaq_laneq_f32(c70, w0, xv7, $l);
+                                c71 = vfmaq_laneq_f32(c71, w1, xv7, $l);
+                            }};
+                        }
+                        kstep8!(0, 0);
+                        kstep8!(1, 1);
+                        kstep8!(2, 2);
+                        kstep8!(3, 3);
+                        k += 4;
+                    }
+                    while k < in_f {
+                        let wp = w_mb.add(k * 8);
+                        let w0 = vld1q_f32(wp);
+                        let w1 = vld1q_f32(wp.add(4));
+                        c00 = vfmaq_n_f32(c00, w0, *x0.add(k));
+                        c01 = vfmaq_n_f32(c01, w1, *x0.add(k));
+                        c10 = vfmaq_n_f32(c10, w0, *x1.add(k));
+                        c11 = vfmaq_n_f32(c11, w1, *x1.add(k));
+                        c20 = vfmaq_n_f32(c20, w0, *x2.add(k));
+                        c21 = vfmaq_n_f32(c21, w1, *x2.add(k));
+                        c30 = vfmaq_n_f32(c30, w0, *x3.add(k));
+                        c31 = vfmaq_n_f32(c31, w1, *x3.add(k));
+                        c40 = vfmaq_n_f32(c40, w0, *x4.add(k));
+                        c41 = vfmaq_n_f32(c41, w1, *x4.add(k));
+                        c50 = vfmaq_n_f32(c50, w0, *x5.add(k));
+                        c51 = vfmaq_n_f32(c51, w1, *x5.add(k));
+                        c60 = vfmaq_n_f32(c60, w0, *x6.add(k));
+                        c61 = vfmaq_n_f32(c61, w1, *x6.add(k));
+                        c70 = vfmaq_n_f32(c70, w0, *x7.add(k));
+                        c71 = vfmaq_n_f32(c71, w1, *x7.add(k));
+                        k += 1;
+                    }
+
+                    if full_block {
+                        vst1q_f32(op.add(t * out_f + oc), c00);
+                        vst1q_f32(op.add(t * out_f + oc + 4), c01);
+                        vst1q_f32(op.add((t + 1) * out_f + oc), c10);
+                        vst1q_f32(op.add((t + 1) * out_f + oc + 4), c11);
+                        vst1q_f32(op.add((t + 2) * out_f + oc), c20);
+                        vst1q_f32(op.add((t + 2) * out_f + oc + 4), c21);
+                        vst1q_f32(op.add((t + 3) * out_f + oc), c30);
+                        vst1q_f32(op.add((t + 3) * out_f + oc + 4), c31);
+                        vst1q_f32(op.add((t + 4) * out_f + oc), c40);
+                        vst1q_f32(op.add((t + 4) * out_f + oc + 4), c41);
+                        vst1q_f32(op.add((t + 5) * out_f + oc), c50);
+                        vst1q_f32(op.add((t + 5) * out_f + oc + 4), c51);
+                        vst1q_f32(op.add((t + 6) * out_f + oc), c60);
+                        vst1q_f32(op.add((t + 6) * out_f + oc + 4), c61);
+                        vst1q_f32(op.add((t + 7) * out_f + oc), c70);
+                        vst1q_f32(op.add((t + 7) * out_f + oc + 4), c71);
+                    } else {
+                        let pairs = [
+                            (c00, c01),
+                            (c10, c11),
+                            (c20, c21),
+                            (c30, c31),
+                            (c40, c41),
+                            (c50, c51),
+                            (c60, c61),
+                            (c70, c71),
+                        ];
+                        let mut tmp = [0.0f32; 8];
+                        for (r, &(a, b)) in pairs.iter().enumerate() {
+                            vst1q_f32(tmp.as_mut_ptr(), a);
+                            vst1q_f32(tmp.as_mut_ptr().add(4), b);
+                            let dst = op.add((t + r) * out_f + oc);
+                            for lane in 0..rem {
+                                *dst.add(lane) = tmp[lane];
+                            }
+                        }
+                    }
+                    t += 8;
+                }
+
+                // 4x8 outer-product NEON micro-kernel
+                while t + 4 <= t_end {
+                    let x0 = xp.add(t * in_f);
+                    let x1 = xp.add((t + 1) * in_f);
+                    let x2 = xp.add((t + 2) * in_f);
+                    let x3 = xp.add((t + 3) * in_f);
+
+                    let mut c00 = bv0;
+                    let mut c01 = bv1;
+                    let mut c10 = bv0;
+                    let mut c11 = bv1;
+                    let mut c20 = bv0;
+                    let mut c21 = bv1;
+                    let mut c30 = bv0;
+                    let mut c31 = bv1;
+
+                    let mut k = 0usize;
+                    while k < k_vec {
+                        let xv0 = vld1q_f32(x0.add(k));
+                        let xv1 = vld1q_f32(x1.add(k));
+                        let xv2 = vld1q_f32(x2.add(k));
+                        let xv3 = vld1q_f32(x3.add(k));
+
+                        macro_rules! kstep4 {
+                            ($o:expr, $l:expr) => {{
+                                let wp = w_mb.add((k + $o) * 8);
+                                let w0 = vld1q_f32(wp);
+                                let w1 = vld1q_f32(wp.add(4));
+                                c00 = vfmaq_laneq_f32(c00, w0, xv0, $l);
+                                c01 = vfmaq_laneq_f32(c01, w1, xv0, $l);
+                                c10 = vfmaq_laneq_f32(c10, w0, xv1, $l);
+                                c11 = vfmaq_laneq_f32(c11, w1, xv1, $l);
+                                c20 = vfmaq_laneq_f32(c20, w0, xv2, $l);
+                                c21 = vfmaq_laneq_f32(c21, w1, xv2, $l);
+                                c30 = vfmaq_laneq_f32(c30, w0, xv3, $l);
+                                c31 = vfmaq_laneq_f32(c31, w1, xv3, $l);
+                            }};
+                        }
+                        kstep4!(0, 0);
+                        kstep4!(1, 1);
+                        kstep4!(2, 2);
+                        kstep4!(3, 3);
+                        k += 4;
+                    }
+                    while k < in_f {
+                        let wp = w_mb.add(k * 8);
+                        let w0 = vld1q_f32(wp);
+                        let w1 = vld1q_f32(wp.add(4));
+                        c00 = vfmaq_n_f32(c00, w0, *x0.add(k));
+                        c01 = vfmaq_n_f32(c01, w1, *x0.add(k));
+                        c10 = vfmaq_n_f32(c10, w0, *x1.add(k));
+                        c11 = vfmaq_n_f32(c11, w1, *x1.add(k));
+                        c20 = vfmaq_n_f32(c20, w0, *x2.add(k));
+                        c21 = vfmaq_n_f32(c21, w1, *x2.add(k));
+                        c30 = vfmaq_n_f32(c30, w0, *x3.add(k));
+                        c31 = vfmaq_n_f32(c31, w1, *x3.add(k));
+                        k += 1;
+                    }
+
+                    if full_block {
+                        vst1q_f32(op.add(t * out_f + oc), c00);
+                        vst1q_f32(op.add(t * out_f + oc + 4), c01);
+                        vst1q_f32(op.add((t + 1) * out_f + oc), c10);
+                        vst1q_f32(op.add((t + 1) * out_f + oc + 4), c11);
+                        vst1q_f32(op.add((t + 2) * out_f + oc), c20);
+                        vst1q_f32(op.add((t + 2) * out_f + oc + 4), c21);
+                        vst1q_f32(op.add((t + 3) * out_f + oc), c30);
+                        vst1q_f32(op.add((t + 3) * out_f + oc + 4), c31);
+                    } else {
+                        let pairs = [(c00, c01), (c10, c11), (c20, c21), (c30, c31)];
+                        let mut tmp = [0.0f32; 8];
+                        for (r, &(a, b)) in pairs.iter().enumerate() {
+                            vst1q_f32(tmp.as_mut_ptr(), a);
+                            vst1q_f32(tmp.as_mut_ptr().add(4), b);
+                            let dst = op.add((t + r) * out_f + oc);
+                            for lane in 0..rem {
+                                *dst.add(lane) = tmp[lane];
+                            }
+                        }
+                    }
+                    t += 4;
+                }
+
+                // 1x8 frame tail (0..3 frames)
+                while t < t_end {
+                    let x0 = xp.add(t * in_f);
+                    let mut c0 = bv0;
+                    let mut c1 = bv1;
+                    let mut k = 0usize;
+                    while k < k_vec {
+                        let xv = vld1q_f32(x0.add(k));
+                        macro_rules! kstep1 {
+                            ($o:expr, $l:expr) => {{
+                                let wp = w_mb.add((k + $o) * 8);
+                                c0 = vfmaq_laneq_f32(c0, vld1q_f32(wp), xv, $l);
+                                c1 = vfmaq_laneq_f32(c1, vld1q_f32(wp.add(4)), xv, $l);
+                            }};
+                        }
+                        kstep1!(0, 0);
+                        kstep1!(1, 1);
+                        kstep1!(2, 2);
+                        kstep1!(3, 3);
+                        k += 4;
+                    }
+                    while k < in_f {
+                        let wp = w_mb.add(k * 8);
+                        let xv = *x0.add(k);
+                        c0 = vfmaq_n_f32(c0, vld1q_f32(wp), xv);
+                        c1 = vfmaq_n_f32(c1, vld1q_f32(wp.add(4)), xv);
+                        k += 1;
+                    }
+                    if full_block {
+                        vst1q_f32(op.add(t * out_f + oc), c0);
+                        vst1q_f32(op.add(t * out_f + oc + 4), c1);
+                    } else {
+                        let mut tmp = [0.0f32; 8];
+                        vst1q_f32(tmp.as_mut_ptr(), c0);
+                        vst1q_f32(tmp.as_mut_ptr().add(4), c1);
+                        let dst = op.add(t * out_f + oc);
+                        for lane in 0..rem {
+                            *dst.add(lane) = tmp[lane];
+                        }
+                    }
+                    t += 1;
+                }
+            }
+            tb = t_end;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn linear_packed_chunk(
+    packed: &PackedLinearOc8,
+    bias: &[f32],
+    x: &[f32],
+    t_len: usize,
+    out: &mut [f32],
+) {
+    let in_f = packed.in_f;
+    let out_f = packed.out_f;
+    for t in 0..t_len {
+        let x_row = &x[t * in_f..(t + 1) * in_f];
+        let o_row = &mut out[t * out_f..(t + 1) * out_f];
+        for mb in 0..packed.m_blocks {
+            let oc = mb * 8;
+            let rem = (out_f - oc).min(8);
+            let mut acc = [0.0f32; 8];
+            for lane in 0..rem {
+                acc[lane] = bias[oc + lane];
+            }
+            let mb_off = mb * in_f * 8;
+            for k in 0..in_f {
+                let xv = x_row[k];
+                let w_off = mb_off + k * 8;
+                for lane in 0..8 {
+                    acc[lane] += xv * packed.data[w_off + lane];
+                }
+            }
+            o_row[oc..oc + rem].copy_from_slice(&acc[..rem]);
+        }
+    }
+}
+
+/// Multi-head scaled dot-product attention writing into frame-major `ctx [T, n_heads * head_dim]`.
+/// Runs heads in parallel via `std::thread::scope` when `t_frames >= 96 && n_heads >= 2`,
+/// with each head writing to a disjoint slice of `ctx_heads` and using its own `scores` buffer.
+#[allow(clippy::too_many_arguments)]
+fn multi_head_attention_into(
+    q_heads: &[f32],
+    k_heads: &[f32],
+    v_heads: &[f32],
+    n_heads: usize,
+    t_frames: usize,
+    head_dim: usize,
+    scale: f32,
+    scores_all: &mut [f32],
+    ctx_heads: &mut [f32],
+    ctx_out: &mut [f32],
+) {
+    let d_model = n_heads * head_dim;
+    let head_elems = t_frames * head_dim;
+    assert_eq!(q_heads.len(), n_heads * head_elems);
+    assert_eq!(k_heads.len(), n_heads * head_elems);
+    assert_eq!(v_heads.len(), n_heads * head_elems);
+    assert_eq!(scores_all.len(), n_heads * t_frames);
+    assert_eq!(ctx_heads.len(), n_heads * head_elems);
+    assert_eq!(ctx_out.len(), t_frames * d_model);
+    if n_heads == 0 || t_frames == 0 || head_dim == 0 {
+        return;
+    }
+
+    let max_threads = flow2_worker_threads();
+    if t_frames >= 96 && n_heads >= 2 && max_threads > 1 {
+        let n_threads = max_threads.min(n_heads);
+        let heads_per_worker = n_heads.div_ceil(n_threads);
+        let qkv_chunk = heads_per_worker * head_elems;
+        let sc_chunk = heads_per_worker * t_frames;
+
+        std::thread::scope(|scope| {
+            let mut q_it = q_heads.chunks(qkv_chunk);
+            let mut k_it = k_heads.chunks(qkv_chunk);
+            let mut v_it = v_heads.chunks(qkv_chunk);
+            let mut sc_it = scores_all.chunks_mut(sc_chunk);
+            let mut dst_it = ctx_heads.chunks_mut(qkv_chunk);
+
+            let first = (
+                q_it.next(),
+                k_it.next(),
+                v_it.next(),
+                sc_it.next(),
+                dst_it.next(),
+            );
+
+            for ((((q_c, k_c), v_c), sc_c), dst_c) in
+                q_it.zip(k_it).zip(v_it).zip(sc_it).zip(dst_it)
+            {
+                let sub_heads = q_c.len() / head_elems;
+                scope.spawn(move || {
+                    for h in 0..sub_heads {
+                        let base = h * head_elems;
+                        let s_base = h * t_frames;
+                        attention_single_head(
+                            &q_c[base..base + head_elems],
+                            &k_c[base..base + head_elems],
+                            &v_c[base..base + head_elems],
+                            t_frames,
+                            head_dim,
+                            scale,
+                            &mut sc_c[s_base..s_base + t_frames],
+                            &mut dst_c[base..base + head_elems],
+                        );
+                    }
+                });
+            }
+
+            if let (Some(q_c), Some(k_c), Some(v_c), Some(sc_c), Some(dst_c)) = first {
+                let sub_heads = q_c.len() / head_elems;
+                for h in 0..sub_heads {
+                    let base = h * head_elems;
+                    let s_base = h * t_frames;
+                    attention_single_head(
+                        &q_c[base..base + head_elems],
+                        &k_c[base..base + head_elems],
+                        &v_c[base..base + head_elems],
+                        t_frames,
+                        head_dim,
+                        scale,
+                        &mut sc_c[s_base..s_base + t_frames],
+                        &mut dst_c[base..base + head_elems],
+                    );
+                }
+            }
+        });
+    } else {
+        for head in 0..n_heads {
+            let base = head * head_elems;
+            let s_base = head * t_frames;
+            attention_single_head(
+                &q_heads[base..base + head_elems],
+                &k_heads[base..base + head_elems],
+                &v_heads[base..base + head_elems],
+                t_frames,
+                head_dim,
+                scale,
+                &mut scores_all[s_base..s_base + t_frames],
+                &mut ctx_heads[base..base + head_elems],
+            );
+        }
+    }
+
+    // Interleave head-major ctx_heads [n_heads, T, head_dim] -> frame-major ctx_out [T, d_model]
+    for t in 0..t_frames {
+        let dst_row = &mut ctx_out[t * d_model..(t + 1) * d_model];
+        for head in 0..n_heads {
+            let src_off = head * head_elems + t * head_dim;
+            let dst_off = head * head_dim;
+            dst_row[dst_off..dst_off + head_dim]
+                .copy_from_slice(&ctx_heads[src_off..src_off + head_dim]);
+        }
+    }
+}
+
+/// AArch64 NEON-vectorized single-head scaled dot-product attention (`Q @ K^T` + softmax + `P @ V`).
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn attention_single_head(
+    q_h: &[f32],
+    k_h: &[f32],
+    v_h: &[f32],
+    t_frames: usize,
+    head_dim: usize,
+    scale: f32,
+    scores: &mut [f32],
+    out_h: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+
+    let expected = t_frames.checked_mul(head_dim).expect("attention size overflow");
+    assert_eq!(q_h.len(), expected);
+    assert_eq!(k_h.len(), expected);
+    assert_eq!(v_h.len(), expected);
+    assert_eq!(scores.len(), t_frames);
+    assert_eq!(out_h.len(), expected);
+    if t_frames == 0 || head_dim == 0 {
+        return;
+    }
+
+    let qp = q_h.as_ptr();
+    let kp = k_h.as_ptr();
+    let vp = v_h.as_ptr();
+    let sp = scores.as_mut_ptr();
+    let op = out_h.as_mut_ptr();
+    let d_vec16 = head_dim & !15;
+    let d_vec8 = head_dim & !7;
+    let d_vec4 = head_dim & !3;
+
+    // SAFETY: All slice lengths were verified exact and overflow-free above; `scores` and `out_h`
+    // are disjoint mutable slices that do not alias `q_h`, `k_h`, or `v_h`; target is `aarch64`
+    // with mandatory AdvSIMD/NEON (`vld1q_f32`/`vst1q_f32` require only `f32` alignment).
+    // Every inner loop enforces strict upper bounds (`s + 4 <= t_frames`, `d < d_vec* <= head_dim`,
+    // and `head_dim == 64` exact check for the 16-register streaming `P @ V` path).
+    unsafe {
+        let scale_v = vdupq_n_f32(scale);
+        for t in 0..t_frames {
+            let q_row = qp.add(t * head_dim);
+            let mut max_score = f32::NEG_INFINITY;
+
+            // 1. Q @ K^T: process 4 keys simultaneously for 4x Q reuse + 4 independent FMA chains.
+            let mut s = 0usize;
+            while s + 4 <= t_frames {
+                let k0 = kp.add(s * head_dim);
+                let k1 = kp.add((s + 1) * head_dim);
+                let k2 = kp.add((s + 2) * head_dim);
+                let k3 = kp.add((s + 3) * head_dim);
+
+                let mut a0 = vdupq_n_f32(0.0);
+                let mut a1 = vdupq_n_f32(0.0);
+                let mut a2 = vdupq_n_f32(0.0);
+                let mut a3 = vdupq_n_f32(0.0);
+                let mut b0 = vdupq_n_f32(0.0);
+                let mut b1 = vdupq_n_f32(0.0);
+                let mut b2 = vdupq_n_f32(0.0);
+                let mut b3 = vdupq_n_f32(0.0);
+
+                let mut d = 0usize;
+                while d < d_vec8 {
+                    let qv0 = vld1q_f32(q_row.add(d));
+                    let qv1 = vld1q_f32(q_row.add(d + 4));
+                    a0 = vfmaq_f32(a0, qv0, vld1q_f32(k0.add(d)));
+                    b0 = vfmaq_f32(b0, qv1, vld1q_f32(k0.add(d + 4)));
+                    a1 = vfmaq_f32(a1, qv0, vld1q_f32(k1.add(d)));
+                    b1 = vfmaq_f32(b1, qv1, vld1q_f32(k1.add(d + 4)));
+                    a2 = vfmaq_f32(a2, qv0, vld1q_f32(k2.add(d)));
+                    b2 = vfmaq_f32(b2, qv1, vld1q_f32(k2.add(d + 4)));
+                    a3 = vfmaq_f32(a3, qv0, vld1q_f32(k3.add(d)));
+                    b3 = vfmaq_f32(b3, qv1, vld1q_f32(k3.add(d + 4)));
+                    d += 8;
+                }
+                a0 = vaddq_f32(a0, b0);
+                a1 = vaddq_f32(a1, b1);
+                a2 = vaddq_f32(a2, b2);
+                a3 = vaddq_f32(a3, b3);
+                while d < d_vec4 {
+                    let qv = vld1q_f32(q_row.add(d));
+                    a0 = vfmaq_f32(a0, qv, vld1q_f32(k0.add(d)));
+                    a1 = vfmaq_f32(a1, qv, vld1q_f32(k1.add(d)));
+                    a2 = vfmaq_f32(a2, qv, vld1q_f32(k2.add(d)));
+                    a3 = vfmaq_f32(a3, qv, vld1q_f32(k3.add(d)));
+                    d += 4;
+                }
+
+                let ab = vpaddq_f32(a0, a1);
+                let cd = vpaddq_f32(a2, a3);
+                let mut dots = [0.0f32; 4];
+                vst1q_f32(dots.as_mut_ptr(), vpaddq_f32(ab, cd));
+
+                if d_vec4 < head_dim {
+                    let mut t0 = 0.0f32;
+                    let mut t1 = 0.0f32;
+                    let mut t2 = 0.0f32;
+                    let mut t3 = 0.0f32;
+                    for j in d_vec4..head_dim {
+                        let qj = *q_row.add(j);
+                        t0 += qj * *k0.add(j);
+                        t1 += qj * *k1.add(j);
+                        t2 += qj * *k2.add(j);
+                        t3 += qj * *k3.add(j);
+                    }
+                    dots[0] += t0;
+                    dots[1] += t1;
+                    dots[2] += t2;
+                    dots[3] += t3;
+                }
+
+                let sc_v = vmulq_f32(vld1q_f32(dots.as_ptr()), scale_v);
+                vst1q_f32(sp.add(s), sc_v);
+                let local_max = vmaxvq_f32(sc_v);
+                if local_max > max_score {
+                    max_score = local_max;
+                }
+                s += 4;
+            }
+
+            // Remaining 0..3 keys with 4-way unrolled NEON dot product.
+            while s < t_frames {
+                let k_row = kp.add(s * head_dim);
+                let mut s0 = vdupq_n_f32(0.0);
+                let mut s1 = vdupq_n_f32(0.0);
+                let mut s2 = vdupq_n_f32(0.0);
+                let mut s3 = vdupq_n_f32(0.0);
+                let mut d = 0usize;
+                while d < d_vec16 {
+                    s0 = vfmaq_f32(s0, vld1q_f32(q_row.add(d)), vld1q_f32(k_row.add(d)));
+                    s1 = vfmaq_f32(s1, vld1q_f32(q_row.add(d + 4)), vld1q_f32(k_row.add(d + 4)));
+                    s2 = vfmaq_f32(s2, vld1q_f32(q_row.add(d + 8)), vld1q_f32(k_row.add(d + 8)));
+                    s3 = vfmaq_f32(
+                        s3,
+                        vld1q_f32(q_row.add(d + 12)),
+                        vld1q_f32(k_row.add(d + 12)),
+                    );
+                    d += 16;
+                }
+                let mut acc = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+                while d < d_vec4 {
+                    acc = vfmaq_f32(acc, vld1q_f32(q_row.add(d)), vld1q_f32(k_row.add(d)));
+                    d += 4;
+                }
+                let mut dot = vaddvq_f32(acc);
+                while d < head_dim {
+                    dot += *q_row.add(d) * *k_row.add(d);
+                    d += 1;
+                }
+                let sc = dot * scale;
+                *sp.add(s) = sc;
+                if sc > max_score {
+                    max_score = sc;
+                }
+                s += 1;
+            }
+
+            // 2. Numerically stable softmax + NEON normalization
+            let mut sum_exp = 0.0f32;
+            for idx in 0..t_frames {
+                let w = (*sp.add(idx) - max_score).exp();
+                *sp.add(idx) = w;
+                sum_exp += w;
+            }
+            let inv_sum = 1.0f32 / sum_exp.max(1e-20);
+            let s_vec4 = t_frames & !3;
+            let mut idx = 0usize;
+            while idx < s_vec4 {
+                let wv = vmulq_n_f32(vld1q_f32(sp.add(idx)), inv_sum);
+                vst1q_f32(sp.add(idx), wv);
+                idx += 4;
+            }
+            while idx < t_frames {
+                *sp.add(idx) *= inv_sum;
+                idx += 1;
+            }
+
+            // 3. P @ V: accumulate contiguous head_dim output in NEON registers via vfmaq_n_f32.
+            let dst = op.add(t * head_dim);
+            if head_dim == 64 {
+                // Production VOXFLOW2 shape (d_model=256, n_heads=4 -> head_dim=64):
+                // hold all 64 outputs in 16 NEON registers and stream V once sequentially.
+                let mut o0 = vdupq_n_f32(0.0);
+                let mut o1 = vdupq_n_f32(0.0);
+                let mut o2 = vdupq_n_f32(0.0);
+                let mut o3 = vdupq_n_f32(0.0);
+                let mut o4 = vdupq_n_f32(0.0);
+                let mut o5 = vdupq_n_f32(0.0);
+                let mut o6 = vdupq_n_f32(0.0);
+                let mut o7 = vdupq_n_f32(0.0);
+                let mut o8 = vdupq_n_f32(0.0);
+                let mut o9 = vdupq_n_f32(0.0);
+                let mut o10 = vdupq_n_f32(0.0);
+                let mut o11 = vdupq_n_f32(0.0);
+                let mut o12 = vdupq_n_f32(0.0);
+                let mut o13 = vdupq_n_f32(0.0);
+                let mut o14 = vdupq_n_f32(0.0);
+                let mut o15 = vdupq_n_f32(0.0);
+
+                for s_idx in 0..t_frames {
+                    let w = *sp.add(s_idx);
+                    let vr = vp.add(s_idx * 64);
+                    o0 = vfmaq_n_f32(o0, vld1q_f32(vr), w);
+                    o1 = vfmaq_n_f32(o1, vld1q_f32(vr.add(4)), w);
+                    o2 = vfmaq_n_f32(o2, vld1q_f32(vr.add(8)), w);
+                    o3 = vfmaq_n_f32(o3, vld1q_f32(vr.add(12)), w);
+                    o4 = vfmaq_n_f32(o4, vld1q_f32(vr.add(16)), w);
+                    o5 = vfmaq_n_f32(o5, vld1q_f32(vr.add(20)), w);
+                    o6 = vfmaq_n_f32(o6, vld1q_f32(vr.add(24)), w);
+                    o7 = vfmaq_n_f32(o7, vld1q_f32(vr.add(28)), w);
+                    o8 = vfmaq_n_f32(o8, vld1q_f32(vr.add(32)), w);
+                    o9 = vfmaq_n_f32(o9, vld1q_f32(vr.add(36)), w);
+                    o10 = vfmaq_n_f32(o10, vld1q_f32(vr.add(40)), w);
+                    o11 = vfmaq_n_f32(o11, vld1q_f32(vr.add(44)), w);
+                    o12 = vfmaq_n_f32(o12, vld1q_f32(vr.add(48)), w);
+                    o13 = vfmaq_n_f32(o13, vld1q_f32(vr.add(52)), w);
+                    o14 = vfmaq_n_f32(o14, vld1q_f32(vr.add(56)), w);
+                    o15 = vfmaq_n_f32(o15, vld1q_f32(vr.add(60)), w);
+                }
+
+                vst1q_f32(dst, o0);
+                vst1q_f32(dst.add(4), o1);
+                vst1q_f32(dst.add(8), o2);
+                vst1q_f32(dst.add(12), o3);
+                vst1q_f32(dst.add(16), o4);
+                vst1q_f32(dst.add(20), o5);
+                vst1q_f32(dst.add(24), o6);
+                vst1q_f32(dst.add(28), o7);
+                vst1q_f32(dst.add(32), o8);
+                vst1q_f32(dst.add(36), o9);
+                vst1q_f32(dst.add(40), o10);
+                vst1q_f32(dst.add(44), o11);
+                vst1q_f32(dst.add(48), o12);
+                vst1q_f32(dst.add(52), o13);
+                vst1q_f32(dst.add(56), o14);
+                vst1q_f32(dst.add(60), o15);
+            } else {
+                let mut d = 0usize;
+                while d < d_vec16 {
+                    let mut o0 = vdupq_n_f32(0.0);
+                    let mut o1 = vdupq_n_f32(0.0);
+                    let mut o2 = vdupq_n_f32(0.0);
+                    let mut o3 = vdupq_n_f32(0.0);
+                    for s_idx in 0..t_frames {
+                        let w = *sp.add(s_idx);
+                        let vr = vp.add(s_idx * head_dim + d);
+                        o0 = vfmaq_n_f32(o0, vld1q_f32(vr), w);
+                        o1 = vfmaq_n_f32(o1, vld1q_f32(vr.add(4)), w);
+                        o2 = vfmaq_n_f32(o2, vld1q_f32(vr.add(8)), w);
+                        o3 = vfmaq_n_f32(o3, vld1q_f32(vr.add(12)), w);
+                    }
+                    vst1q_f32(dst.add(d), o0);
+                    vst1q_f32(dst.add(d + 4), o1);
+                    vst1q_f32(dst.add(d + 8), o2);
+                    vst1q_f32(dst.add(d + 12), o3);
+                    d += 16;
+                }
+                while d < d_vec4 {
+                    let mut o0 = vdupq_n_f32(0.0);
+                    for s_idx in 0..t_frames {
+                        let w = *sp.add(s_idx);
+                        let vr = vp.add(s_idx * head_dim + d);
+                        o0 = vfmaq_n_f32(o0, vld1q_f32(vr), w);
+                    }
+                    vst1q_f32(dst.add(d), o0);
+                    d += 4;
+                }
+                while d < head_dim {
+                    let mut acc = 0.0f32;
+                    for s_idx in 0..t_frames {
+                        acc += *sp.add(s_idx) * *vp.add(s_idx * head_dim + d);
+                    }
+                    *dst.add(d) = acc;
+                    d += 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+fn attention_single_head(
+    q_h: &[f32],
+    k_h: &[f32],
+    v_h: &[f32],
+    t_frames: usize,
+    head_dim: usize,
+    scale: f32,
+    scores: &mut [f32],
+    out_h: &mut [f32],
+) {
+    for t in 0..t_frames {
+        let q_row = &q_h[t * head_dim..(t + 1) * head_dim];
+        let mut max_score = f32::NEG_INFINITY;
+        for s in 0..t_frames {
+            let k_row = &k_h[s * head_dim..(s + 1) * head_dim];
+            let mut dot = 0.0f32;
+            for d in 0..head_dim {
+                dot += q_row[d] * k_row[d];
+            }
+            let sc = dot * scale;
+            scores[s] = sc;
+            if sc > max_score {
+                max_score = sc;
+            }
+        }
+        let mut sum_exp = 0.0f32;
+        for s in 0..t_frames {
+            let w = (scores[s] - max_score).exp();
+            scores[s] = w;
+            sum_exp += w;
+        }
+        let inv_sum = 1.0f32 / sum_exp.max(1e-20);
+        let dst = &mut out_h[t * head_dim..(t + 1) * head_dim];
+        dst.fill(0.0);
+        for s in 0..t_frames {
+            let w = scores[s] * inv_sum;
+            let v_row = &v_h[s * head_dim..(s + 1) * head_dim];
+            for d in 0..head_dim {
+                dst[d] += w * v_row[d];
+            }
+        }
     }
 }
 
@@ -2407,5 +3490,246 @@ mod tests {
             .sum();
         assert!(diff_vs_s0 > 1e-4, "50/50 blend must differ from singer 0");
         assert!(diff_vs_s2 > 1e-4, "50/50 blend must differ from singer 2");
+    }
+
+    fn attention_scalar_reference(
+        q_heads: &[f32],
+        k_heads: &[f32],
+        v_heads: &[f32],
+        n_heads: usize,
+        t_frames: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Vec<f32> {
+        let d_model = n_heads * head_dim;
+        let mut ctx = vec![0.0f32; t_frames * d_model];
+        let mut scores = vec![0.0f32; t_frames];
+        for head in 0..n_heads {
+            let h_base = head * t_frames * head_dim;
+            let q_h = &q_heads[h_base..h_base + t_frames * head_dim];
+            let k_h = &k_heads[h_base..h_base + t_frames * head_dim];
+            let v_h = &v_heads[h_base..h_base + t_frames * head_dim];
+            let dst_h_off = head * head_dim;
+
+            for t in 0..t_frames {
+                let q_row = &q_h[t * head_dim..(t + 1) * head_dim];
+                let mut max_score = f32::NEG_INFINITY;
+                for s in 0..t_frames {
+                    let k_row = &k_h[s * head_dim..(s + 1) * head_dim];
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q_row[d] * k_row[d];
+                    }
+                    let sc = dot * scale;
+                    scores[s] = sc;
+                    if sc > max_score {
+                        max_score = sc;
+                    }
+                }
+                let mut sum_exp = 0.0f32;
+                for s in 0..t_frames {
+                    let w = (scores[s] - max_score).exp();
+                    scores[s] = w;
+                    sum_exp += w;
+                }
+                let inv_sum = 1.0f32 / sum_exp.max(1e-20);
+                let ctx_dst =
+                    &mut ctx[t * d_model + dst_h_off..t * d_model + dst_h_off + head_dim];
+                ctx_dst.fill(0.0);
+                for s in 0..t_frames {
+                    let w = scores[s] * inv_sum;
+                    let v_row = &v_h[s * head_dim..(s + 1) * head_dim];
+                    for d in 0..head_dim {
+                        ctx_dst[d] += w * v_row[d];
+                    }
+                }
+            }
+        }
+        ctx
+    }
+
+    #[test]
+    fn test_multi_head_attention_neon_parallel_vs_scalar_parity() {
+        let mut rng = Rng::new(4242);
+        for &(t_frames, head_dim, n_heads) in &[
+            (1usize, 64usize, 4usize),
+            (37, 12, 2),   // odd T, non-pow2 head_dim, sequential
+            (37, 12, 4),   // odd T, non-pow2 head_dim, 4 heads
+            (101, 14, 3),  // odd T >= 96 (parallel!), non-multiple-of-4 head_dim
+            (170, 64, 4),  // production VOXFLOW2 shape (parallel + 16-reg head_dim=64)
+        ] {
+            let total = n_heads * t_frames * head_dim;
+            let q: Vec<f32> = (0..total).map(|_| rng.randn() * 0.4).collect();
+            let k: Vec<f32> = (0..total).map(|_| rng.randn() * 0.4).collect();
+            let v: Vec<f32> = (0..total).map(|_| rng.randn() * 0.4).collect();
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+            let expected =
+                attention_scalar_reference(&q, &k, &v, n_heads, t_frames, head_dim, scale);
+
+            let mut scores = vec![0.0f32; n_heads * t_frames];
+            let mut ctx_heads = vec![0.0f32; total];
+            let mut got = vec![0.0f32; total];
+            multi_head_attention_into(
+                &q,
+                &k,
+                &v,
+                n_heads,
+                t_frames,
+                head_dim,
+                scale,
+                &mut scores,
+                &mut ctx_heads,
+                &mut got,
+            );
+
+            let max_abs_diff = expected
+                .iter()
+                .zip(got.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_abs_diff < 1e-4,
+                "NEON+parallel attention mismatch for (T={t_frames}, head_dim={head_dim}, n_heads={n_heads}): max_abs_diff={max_abs_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_packed_linear_oc8_parallel_parity_and_cache_invalidation() {
+        let mut rng = Rng::new(7171);
+        for &(t_frames, in_f, out_f) in &[
+            (0usize, 8usize, 8usize),
+            (1, 1, 1),
+            (3, 13, 7),
+            (5, 139, 11),
+            (7, 259, 3),
+            (11, 259, 80),
+            (37, 139, 256),  // > 524,288 MACs -> triggers parallel scope with odd T & K
+            (170, 256, 768), // production qkv_proj / ffn_w1
+            (170, 768, 256), // production ffn_w2
+        ] {
+            let w: Vec<f32> = (0..out_f * in_f).map(|_| rng.randn() * 0.08).collect();
+            let b: Vec<f32> = (0..out_f).map(|_| rng.randn() * 0.05).collect();
+            let x: Vec<f32> = (0..t_frames * in_f).map(|_| rng.randn() * 0.5).collect();
+
+            let mut expected = vec![0.0f32; t_frames * out_f];
+            linear_frame_major_f32(&w, &b, &x, t_frames, in_f, out_f, &mut expected);
+
+            let packed = pack_linear_oc8(&w, in_f, out_f);
+            let mut got = vec![0.0f32; t_frames * out_f];
+            linear_frame_major_packed_parallel(&packed, &b, &x, t_frames, &mut got);
+
+            let max_abs_diff = expected
+                .iter()
+                .zip(got.iter())
+                .map(|(a, c)| (a - c).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_abs_diff < 1e-4,
+                "packed linear mismatch for (T={t_frames}, K={in_f}, M={out_f}): max_abs_diff={max_abs_diff}"
+            );
+        }
+
+        // Verify Conformer linear pack cache hits on unchanged model and invalidates on single-weight mutation.
+        let header = VoxFlow2Header {
+            n_singers: 2,
+            n_phonemes: 42,
+            singer_dim: 4,
+            ph_dim: 4,
+            d_model: 8,
+            n_heads: 2,
+            ff_dim: 16,
+            conv_k: 3,
+            n_layers: 1,
+            ref_ch: 8,
+            ref_blocks: 4,
+            n_mels: 8,
+            sample_rate: 48_000,
+            hop_length: 240,
+        };
+        let mk_conv = |rng: &mut Rng, ci: usize, co: usize, k: usize, dil: usize| Conv1d {
+            c_in: ci,
+            c_out: co,
+            kernel_size: k,
+            stride: 1,
+            padding: (k / 2) * dil,
+            dilation: dil,
+            weight: (0..co * ci * k).map(|_| rng.randn() * 0.05).collect(),
+            bias: vec![0.0; co],
+        };
+        let mk_ln = |ch: usize| LayerNorm {
+            channels: ch,
+            eps: FLOW2_LN_EPS,
+            weight: vec![1.0; ch],
+            bias: vec![0.0; ch],
+        };
+        let mk_lin = |rng: &mut Rng, ci: usize, co: usize| Linear {
+            in_features: ci,
+            out_features: co,
+            weight: (0..co * ci).map(|_| rng.randn() * 0.05).collect(),
+            bias: vec![0.0; co],
+        };
+        let mut model = VoxFlow2Model {
+            mel_mean: vec![-4.0; 8],
+            mel_std: vec![2.0; 8],
+            singer_emb: vec![0.1; header.n_singers * header.singer_dim],
+            phoneme_emb: vec![0.1; header.n_phonemes * header.ph_dim],
+            dur_in: mk_conv(&mut rng, header.dur_in_dim(), FLOW2_DUR_CH, 3, 1),
+            dur_blocks: (0..FLOW2_DUR_BLOCKS)
+                .map(|_| DilatedResBlock {
+                    conv: mk_conv(&mut rng, FLOW2_DUR_CH, FLOW2_DUR_CH, 3, 1),
+                    norm: mk_ln(FLOW2_DUR_CH),
+                })
+                .collect(),
+            dur_out: mk_conv(&mut rng, FLOW2_DUR_CH, 1, 1, 1),
+            in_proj: mk_lin(&mut rng, header.cond_in_dim(), header.d_model),
+            in_norm: mk_ln(header.d_model),
+            layers: vec![ConformerBlock {
+                attn_norm: mk_ln(header.d_model),
+                qkv_proj: mk_lin(&mut rng, header.d_model, 3 * header.d_model),
+                out_proj: mk_lin(&mut rng, header.d_model, header.d_model),
+                conv_norm: mk_ln(header.d_model),
+                conv_pw1: mk_lin(&mut rng, header.d_model, 2 * header.d_model),
+                conv_dw: DepthwiseConv1d {
+                    channels: header.d_model,
+                    kernel_size: header.conv_k,
+                    padding: header.conv_k / 2,
+                    weight: (0..header.d_model * header.conv_k)
+                        .map(|_| rng.randn() * 0.05)
+                        .collect(),
+                    bias: vec![0.0; header.d_model],
+                },
+                conv_ln: mk_ln(header.d_model),
+                conv_pw2: mk_lin(&mut rng, header.d_model, header.d_model),
+                ffn_norm: mk_ln(header.d_model),
+                ffn_w1: mk_lin(&mut rng, header.d_model, header.ff_dim),
+                ffn_w2: mk_lin(&mut rng, header.ff_dim, header.d_model),
+            }],
+            enc_norm: mk_ln(header.d_model),
+            pros_head: mk_lin(&mut rng, header.d_model, PROS_DIM),
+            base_mel_head: mk_lin(&mut rng, header.d_model + PROS_DIM, header.n_mels),
+            ref_in: mk_conv(&mut rng, header.ref_in_dim(), header.ref_ch, 1, 1),
+            ref_blocks: FLOW2_REF_DILATIONS
+                .iter()
+                .map(|&d| DilatedResBlock {
+                    conv: mk_conv(&mut rng, header.ref_ch, header.ref_ch, 5, d),
+                    norm: mk_ln(header.ref_ch),
+                })
+                .collect(),
+            ref_out: mk_conv(&mut rng, header.ref_ch, header.n_mels, 1, 1),
+            header,
+        };
+
+        let p1 = get_or_build_conformer_pack(&model);
+        let p2 = get_or_build_conformer_pack(&model);
+        assert!(Arc::ptr_eq(&p1, &p2), "identical conformer weights must hit pack cache");
+
+        model.layers[0].ffn_w2.weight[7] += 0.375;
+        let p3 = get_or_build_conformer_pack(&model);
+        assert!(
+            !Arc::ptr_eq(&p1, &p3),
+            "mutated conformer linear weight must invalidate pack cache"
+        );
     }
 }

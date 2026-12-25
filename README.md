@@ -15,7 +15,7 @@
 
 ---
 
-**Ursula** is a **Zero-Sample 48 kHz Harmonic-Plus-Noise Neural-Acoustic Synthesizer** written in **100% pure, zero-dependency Rust**. From a single lightweight binary and ~32 MB of FP16 acoustic weights, Ursula synthesizes dry, studio-grade 48 kHz singing voices — and is architecturally built to capture and synthesize **any continuous-pitch acoustic instrument** — with zero stored audio samples, zero external Rust crates, and zero Python or GPU required at inference.
+**Ursula** is a **Zero-Sample 48 kHz Harmonic-Plus-Noise Neural-Acoustic Synthesizer** written in **100% pure, zero-dependency Rust** (`ursula` CLI + `libursula_engine.dylib` C-ABI FFI + native macOS `UrsulaGlass.app` + local Ursula Studio). From a single lightweight binary and ~32 MB of FP16 acoustic weights (`VOXFLOW2` + `VOXVOC02-OMNI-SUPER-v2`), Ursula synthesizes dry, studio-grade 48 kHz singing across **all 29 shipped voices** — plus physical instrument carriers (`LF / Brass / Bowed / Reed`) — with zero stored audio samples, zero external Rust crates, and zero Python or GPU required at inference.
 
 ---
 
@@ -32,7 +32,7 @@ Launch the built-in local mastering console (`python3 studio/ursula_server.py --
 <p align="center">
   <img src="docs/mockups/05_ursula_live_anatomical_choir_stage.jpg" alt="Ursula Studio — Live Keys and MPE Stage with 3D Anatomical Choir Physics Stage, 2D Vowel XY Morph Pad, and Performance Faders" width="920" />
   <br/>
-  <em><strong>Live Anatomical Choir / MPE Stage</strong> — Real-time 2D Vowel &amp; Articulation XY Morph Pad (<code>AH / EE / OO / EH</code>) driving live 3D jaw, tongue, lip rounding, and vocal-fold glow, paired with <code>SOLO | CHOIR | INSTRUMENTS</code> staging, CC2/CC11 faders, Lyric-Step ribbon, and 3-octave WebMIDI keyboard.</em>
+  <em><strong>Live Anatomical Choir / MPE Stage</strong> — 2D Vowel XY Pad (<code>AH / EE / OH / EH / OO</code>) driving live 3D jaw, tongue, lip rounding, and vocal-fold glow, paired with <code>SOLO | CHOIR | INSTRUMENTS</code> staging (<code>CHOIR</code> enables stereo <code>--double-track</code>; <code>INSTRUMENTS</code> selects physical carriers <code>LF / Brass / Bowed / Reed</code> on <code>VOXVOC02-OMNI-SUPER-v2</code>), CC2/CC11 faders, Lyric-Step ribbon, and 3-octave WebMIDI keyboard.</em>
 </p>
 
 <p align="center">
@@ -59,16 +59,16 @@ Launch the built-in local mastering console (`python3 studio/ursula_server.py --
 
 Traditional sample libraries (Kontakt, multisampled vocal/orchestral packs) stitch together gigabytes of recorded WAV slices. Pure waveform neural vocoders (HiFi-GAN / WaveNet) hallucinate metallic phase artifacts on sustained harmonics. **Ursula bridges analytical wave physics and neural spectral modeling:**
 
-1. **Exact Continuous-Phase Wave Physics Carriers (`CarrierGen`):** Every frame (`hop = 240`, `200 Hz` / `5.0 ms` at `48 kHz`) is excited by an exact continuous-phase **16-harmonic additive carrier** (`s_harm[n]`, band-limited below `22 kHz` with `1/√h` spectral roll-off and `f64` cycle accumulation) paired with a broadband **Gaussian noise carrier** (`s_noise[n]`).
-2. **Frame-Rate ConvNeXt Spectral & Phase Shaping (`VOXVOC01`):** A 10-block ConvNeXt backbone (`dim = 384`, `hidden = 1152`, `k = 7`) predicts three physically interpretable 513-bin STFT surfaces per frame — log-magnitude `M(f, t)`, per-bin harmonicity/aperiodicity mix `α(f, t)`, and a unit complex vocal-tract / acoustic-body phase response `P_vt(f, t)` — and reconstructs audio through an exact 1024-point periodic-Hann **Overlap-Add iSTFT**.
-3. **Expressive Musical Performance Controller (`VOXFLOW2`):** A 6-layer **RoPE Conformer** (`d_model = 256`, `4` heads, `conv_k = 15`) with an **Elastic Duration Net** and **Shallow RK2 Midpoint Flow Refiner** translates MIDI pitch, lyrics/phonemes (or instrument articulations), and `CC2`/`CC11` breath-and-tension curves into frame-accurate 80-bin Slaney log-Mel spectrograms and continuous `F0` pitch/vibrato contours.
+1. **Exact Continuous-Phase Wave Physics Carriers (`CarrierGen`):** Every frame (`hop = 240`, `200 Hz` / `5.0 ms` at `48 kHz`) is excited by an exact continuous-phase **256-harmonic band-limited additive carrier** (`VOXVOC02-OMNI-SUPER-v2`, `H = 256`, `f64` cycle accumulation below Nyquist; backward-compatible with legacy `VOXVOC01` `H = 16`) paired with a broadband **Gaussian noise carrier** (`s_noise[n]`). Pure-Rust physical carriers (`LfGlottalSource`, `BurgersBrassCarrier`, `BowedHelmholtzCarrier`, `ReedBeatingCarrier`) and `physics-sculpt` (`vocal_silk`, `operatic_ring`, `breathy_intimate`, `neutral`) are built directly into `crates/ursula-engine/src/physics.rs`.
+2. **Frame-Rate ConvNeXt Spectral & Phase Shaping (`VOXVOC02-OMNI-SUPER-v2`):** A 10-block ConvNeXt backbone (`dim = 384`, `hidden = 1152`, `k = 7`, `19.9 MB` FP16, `flags = 3`: `FLAG_CARRIER_COVERAGE_MASK | FLAG_NOISE_RESIDUAL_WEIGHT`) predicts three physically interpretable 513-bin STFT surfaces per frame — log-magnitude `M(f, t)`, per-bin harmonicity/aperiodicity mix `α(f, t)`, and a unit complex vocal-tract / acoustic-body phase response `P_vt(f, t)` — achieving **`93.71/100` ECHOGRAM (`8/8 CLEAN`)** through an exact 1024-point periodic-Hann **Overlap-Add iSTFT**.
+3. **Expressive Musical Performance Controller (`VOXFLOW2`):** A 6-layer **RoPE Conformer** (`d_model = 256`, `4` heads, `conv_k = 15`) with an **Elastic Duration Net** and **Shallow RK2 Midpoint Flow Refiner** translates MIDI pitch, lyrics/phonemes, presets/prompts, and `CC2`/`CC11` breath-and-tension curves into frame-accurate 80-bin Slaney log-Mel spectrograms and continuous `F0` pitch/vibrato contours.
 
 | What Ursula **IS** | What Ursula **IS NOT** |
 |---|---|
 | **Zero-Sample Synthesizer** — generates every sample from analytical harmonic/noise wave physics + compact neural spectral surfaces. | **Not a Sampler / Rompler** — stores **0 bytes** of raw audio recordings or wavetable slices. |
-| **Pure Zero-Dep Rust Runtime** — empty `[dependencies]` in `Cargo.toml`; custom radix-2 FFT, ConvNeXt, RoPE Conformer, G2P, and FP16 loader. | **Not a Python/LibTorch/ONNX Wrapper** — zero Python, PyTorch, C++ FFI, or external runtime libraries needed to synthesize audio. |
-| **Dead-Clean Dry Studio Engine** — conditioned on `clean_studio = 1.0` for bone-dry acoustic output ready for any DAW FX chain. | **Not a Baked-Reverb AI Audio Generator** — deterministic, MIDI-playable, sample-accurate, with optional `--double-track` stereo retakes. |
-| **Voice + Universal Instrument Platform** — same HNM physics models human glottis + vocal tract, bowed strings, reeds, brass, and winds. | **Not Locked to One Timbre** — 29 voices out of the box, 5-minute dry capture pipeline, and `< 500 KB` LoRA Shells on the roadmap. |
+| **Pure Zero-Dep Rust Core + Native C-ABI FFI & `UrsulaGlass.app`** — empty `[dependencies]` in `Cargo.toml`; standalone `1.4 MB` CLI + `890 KB` `libursula_engine.dylib` powering native macOS `UrsulaGlass.app`. | **Not a Python/LibTorch/ONNX Wrapper** — zero Python, PyTorch, or external runtime libraries needed to synthesize audio (Python is optional for offline training & the stdlib Studio web UI). |
+| **Dead-Clean Dry Studio Engine** — conditioned on `clean_studio = 1.0` for bone-dry acoustic output ready for any DAW FX chain, plus optional `--physics` acoustic sculpt and `--double-track` stereo retakes. | **Not a Baked-Reverb AI Audio Generator** — deterministic, MIDI-playable, sample-accurate; live Studio & `UrsulaGlass` playback is currently note-at-a-time monophonic batch synthesis (multi-track stems via `.oscore` CLI `render`). |
+| **29 Shipped Voices + Data-Only Voice Cloning** — all 29 voices shipped out of the box (`ursula_flow2_22.bin` + `ursula_flow2_29.bin`), `<15 ms` SHA-256-sealed `URSHELL1` shells, and `<500 KB` fold-in-place `URSLORA1` adapters (zero extra inference FLOPs). | **Not Locked to One Timbre** — open binary formats (`VOXFLOW2`, `VOXVOC02`, `URSHELL1`, `URSLORA1`, OpenSing v1 `.osing`/`.oscore`), 100% offline with zero DRM. |
 
 ---
 
@@ -80,7 +80,7 @@ Ursula is part of a three-repository acoustic synthesis family under `xirtus`, e
 |---|---|---|---|---|
 | **PMS** | [`xirtus/pms`](https://github.com/xirtus/pms) | Pure analytical **ODE & digital waveguide physical modeling** (strings, reeds, brass bores, membranes, coupled resonant cavities) | First-principles physical instruments with full mechanical parameter control | Ultra-compact pure DSP; zero neural weights |
 | **Moan-Vox** | [`xirtus/vox`](https://github.com/xirtus/vox) | **Articulated connected singing engine** combining physical vocal-tract modeling with hybrid singing synthesis | Connected lyric articulation, anatomical vocal-tract acoustics, and expressive singing | Rust DSP core + expressive vocal-tract articulation |
-| **Ursula** | **`xirtus/ursula`** *(this repo)* | **Zero-sample generative neural-acoustic HNM synthesis** (`VOXFLOW2` RoPE Conformer + `VOXVOC01` 16-Harmonic/Noise ConvNeXt + OLA iSTFT) | Studio-dry 48 kHz voices (29 built-in) & **universal acoustic instrument capture/synthesis** via compact neural models | **~32.4 MB** FP16 total · **Pure Zero-Dep Rust** (`0.368x` RTF on 1 CPU core) |
+| **Ursula** | **`xirtus/ursula`** *(this repo)* | **Zero-sample generative neural-acoustic HNM synthesis** (`VOXFLOW2` RoPE Conformer + `VOXVOC02-OMNI-SUPER-v2` 256-Harmonic/Noise ConvNeXt + OLA iSTFT) | Studio-dry 48 kHz voices (**29 shipped**) + physical carriers (`LF/Brass/Bowed/Reed`) & data-only `URSHELL1`/`URSLORA1` voice shells | **~32.4 MB** FP16 active pair · **Pure Zero-Dep Rust** (`0.096x–0.108x` vocoder RTF / `0.307x` full `sing_pcm` RTF on 1 CPU core) |
 
 ---
 
@@ -88,19 +88,19 @@ Ursula is part of a three-repository acoustic synthesis family under `xirtus`, e
 
 ```mermaid
 flowchart LR
-    IN["MIDI + Lyrics/Articulations + CC2/CC11"] --> FLOW2["VOXFLOW2 (RoPE Conformer + Elastic Duration + Shallow RK2 Flow)"]
+    IN["MIDI + Lyrics/Phonemes + Presets/Prompt + CC2/CC11"] --> FLOW2["VOXFLOW2 (RoPE Conformer + Elastic Duration + Shallow RK2 Flow)"]
     FLOW2 --> FEAT["80-bin Log-Mel + Continuous F0 (200 Hz)"]
-    FEAT --> VOCOS["VOXVOC01 (16-Harmonic + Noise Physics Carrier + ConvNeXt + 48 kHz OLA iSTFT)"]
-    VOCOS --> DRY["Dry 48 kHz Studio Audio"]
+    FEAT --> VOCOS["VOXVOC02-OMNI-SUPER-v2 (H=256 Harmonic + Noise Physics Carrier + ConvNeXt + 48 kHz OLA iSTFT)"]
+    VOCOS --> DRY["Dry 48 kHz Studio Audio (+ Optional Physics Sculpt / Double-Track)"]
 
     IN -. "Optional ~2.2 MB Retro Mode" .-> RETRO_FLOW["VOXFLOW1 (Compact OT-CFM)"]
     RETRO_FLOW -.-> RETRO_VOC["Retro Vocalizer (VOXNSF01 NSF-HiFiGAN)"]
     RETRO_VOC -.-> RETRO_OUT["Vintage Character 48 kHz Audio"]
 ```
 
-### Exact `VOXVOC01` HNM-iSTFT Complex Spectral Synthesis
+### Exact `VOXVOC02` / `VOXVOC01` HNM-iSTFT Complex Spectral Synthesis
 
-At each 5.0 ms frame `t` and frequency bin `k ∈ [0, 512]`, `VOXVOC01` combines the unit phasors of the exact continuous-phase harmonic carrier (`U_harm`) and broadband noise carrier (`U_noise`) using the ConvNeXt-predicted magnitude `M`, per-bin harmonicity `α`, and complex vocal-tract / body phase transfer `P_vt`:
+At each 5.0 ms frame `t` and frequency bin `k ∈ [0, 512]`, `VOXVOC02-OMNI-SUPER-v2` (`H = 256`, with `FLAG_CARRIER_COVERAGE_MASK | FLAG_NOISE_RESIDUAL_WEIGHT`, backward-compatible with `VOXVOC01` `H = 16`) combines the unit phasors of the exact continuous-phase harmonic carrier (`U_harm`) and broadband noise carrier (`U_noise`) using the ConvNeXt-predicted magnitude `M`, per-bin harmonicity `α`, and complex vocal-tract / body phase transfer `P_vt`:
 
 $$Z(k, t) = M(k, t) \cdot \left( \sqrt{\alpha(k, t) + \varepsilon}\, U_{\text{harm}}(k, t)\, P_{\text{vt}}(k, t) + \sqrt{1 - \alpha(k, t) + \varepsilon}\, U_{\text{noise}}(k, t) \right)$$
 
@@ -110,21 +110,23 @@ Because the harmonic phase trajectory is governed by continuous `f64` cycle inte
 
 ## Verified Benchmarks
 
-Every number below was directly measured on held-out studio validation sets and verified bit-accurately between PyTorch training checkpoints and the pure zero-dependency Rust runtime (`crates/ursula-engine`):
+Every number below was directly measured on held-out studio validation sets and verified against the pure zero-dependency Rust runtime (`crates/ursula-engine`, Apple M5 `--release` single-thread CPU):
 
 | Stage & Model | Format & Size | Acoustic / Quality Metrics | PyTorch vs. Pure-Rust Parity | Inference Speed |
 |---|---|---|---|---|
-| **Gate 1 — `VOXVOC01`**<br>48 kHz HNM-Vocos Vocoder (`MPD + MRD` adversarial training) | `VOXVOC01` FP16<br>**19.9 MB** | Overall `Mel-L1` = **`0.163`** (`-63.6%`)<br>`HF-Mel (3.5–18 kHz)` = **`0.131`** (`-63.0%`)<br>`MR-STFT` = **`0.749`** (`-38.0%`) | Waveform `MAE` = **`0.000096`**<br>(**`-80.4 dB`** noise floor) | **`0.368x` RTF**<br>(single-thread CPU, pure Rust) |
-| **Gate 2 — `VOXFLOW2`**<br>6-Layer RoPE Conformer + Elastic Duration + Shallow RK2 Flow | `VOXFLOW2` FP16<br>**12.5 MB** | SynthV `base_mel_l1` = **`0.502`** (`-42.6%`)<br>`F0` error = **`26.0 cents`**<br>`UV` accuracy = **`97.68%`**<br>`Energy` error = **`1.82 dB`** | Tensor `max_err` = **`1.43e-6`**<br>(**`-117 dB`** exact match) | Real-time CPU (0–8 RK2 steps configurable) |
+| **Default Vocoder — `VOXVOC02-OMNI-SUPER-v2`**<br>48 kHz 256-Harmonic HNM-Vocos (`ursula_vocos_v2_48k.bin`) | `VOXVOC02` FP16<br>**19.9 MB** (`H=256`, `flags=3`) | ECHOGRAM Void Score = **`93.71/100`**<br>**`8/8 CLEAN`** (zero vacuum void / white-hiss artifacts) | Bit-verified `VOXVOC02` header + OLA iSTFT + `URSLORA1` zero-FLOP fold | **`0.096x–0.108x` RTF**<br>(isolated vocoder, 1 CPU core) |
+| **Legacy A/B Vocoder — `VOXVOC01`**<br>48 kHz 16-Harmonic HNM-Vocos (`ursula_vocos_48k.bin`) | `VOXVOC01` FP16<br>**19.9 MB** (`H=16`, `flags=0`) | Overall `Mel-L1` = **`0.163`** (`-63.6%`)<br>`HF-Mel (3.5–18 kHz)` = **`0.131`** (`-63.0%`)<br>`MR-STFT` = **`0.749`** (`-38.0%`) | Waveform `MAE` = **`0.000096`**<br>(**`-80.4 dB`** noise floor) | **`0.368x` RTF**<br>(legacy baseline, 1 CPU core) |
+| **Acoustic Model — `VOXFLOW2`**<br>6-Layer RoPE Conformer + Elastic Duration + Shallow RK2 Flow (`ursula_flow2_22.bin` + `ursula_flow2_29.bin`) | `VOXFLOW2` FP16<br>**12.5 MB** each (**29 voices shipped**) | SynthV `base_mel_l1` = **`0.502`** (`-42.6%`)<br>`F0` error = **`26.0 cents`**<br>`UV` accuracy = **`97.68%`**<br>`Energy` error = **`1.82 dB`** | Tensor `max_err` = **`1.43e-6`**<br>(**`-117 dB`** exact match) | **`0.200x` RTF** (`play_note_pcm`, `steps=0`) / **`0.307x` RTF** (`sing_pcm`, `steps=0`) |
+| **Native C-ABI FFI + `UrsulaGlass.app`** | `libursula_engine.dylib` **890 KB** + SwiftUI `.app` | Resident zero-reload RAM engine (`ursula_engine_create`, `sing_pcm`, `play_note_pcm`, `physics_sculpt_pcm`) | Identical Rust engine core | **`30.5 ms`** one-time RAM load (`0 ms` per-note reload) |
 | **Retro Branch — `VOXFLOW1` + `VOXNSF01`** | `VOXFLOW1` + `VOXNSF01`<br>**2.2 MB** total | Lightweight vintage NSF-HiFiGAN vocalizer character | Exact pure-Rust parity | Ultra-fast CPU |
 
 ---
 
 ## 29-Voice Roster
 
-Ursula defines a canonical **29-voice roster** spanning studio virtual vocalists, real human multi-singer corpora, and custom character voices (including **bilingual English & Swedish**). Voices can be addressed by numeric ID (`0..28`), canonical slug, or short CLI alias.
+Ursula ships a canonical **29-voice roster** spanning studio virtual vocalists, real human multi-singer corpora, and custom character voices (including **English & Swedish**). Voices can be addressed by numeric ID (`0..28`), canonical slug, or short CLI alias.
 
-> **Note on shipped weights:** `models/ursula_flow2_22.bin` ships with IDs `0–21` active immediately; IDs `22–28` (the 7 Suno custom bilingual characters) are pre-registered in `ursula-engine` and populated via `python/ingest_suno_voices.py` + `python/train_flow2_conformer.py`.
+> **Shipped weights (`29/29` ready out of the box):** Both `models/ursula_flow2_22.bin` (base studio & real-human IDs `0–21`) and `models/ursula_flow2_29.bin` (Suno custom character IDs `22–28`, flagged `preview` in Studio routing) are shipped in `models/` and routed automatically by `studio/ursula_server.py` and `UrsulaGlass.app`. Note: explicit ARPAbet `--phonemes-score` or `.oscore` `render` gives highest pronunciation fidelity for Swedish phrases.
 
 | Group | Count | IDs | Canonical Slugs & Short Aliases | Profile / Language |
 |---|---:|---|---|---|
@@ -137,7 +139,7 @@ Ursula defines a canonical **29-voice roster** spanning studio virtual vocalists
 
 ## Quick Start
 
-### 1. Build the Pure-Rust `ursula` Engine
+### 1. Build the Pure-Rust `ursula` Engine & C-ABI FFI
 
 Zero external crates — builds in seconds with only the Rust standard library:
 
@@ -146,17 +148,17 @@ cd crates/ursula-engine
 cargo build --release
 ```
 
-The standalone binary is emitted at `crates/ursula-engine/target/release/ursula`.
+Emits the standalone CLI at `crates/ursula-engine/target/release/ursula` (`1.4 MB`) and C-ABI FFI library at `crates/ursula-engine/target/release/libursula_engine.dylib` (`890 KB`).
 
 ### 2. Sing a Lyric Phrase (`ursula sing`)
 
-`ursula` auto-detects `VOXFLOW2` vs. `VOXFLOW1` and `VOXVOC01` vs. `VOXNSF01` from each binary header:
+`ursula` auto-detects `VOXFLOW2` vs. `VOXFLOW1` and `VOXVOC02` / `VOXVOC01` vs. `VOXNSF01` from each binary header:
 
 ```bash
-# Dry 48 kHz studio lead vocal (Solaria)
+# Dry 48 kHz studio lead vocal (Solaria via VOXVOC02-OMNI-SUPER-v2)
 ./crates/ursula-engine/target/release/ursula sing \
   models/ursula_flow2_22.bin \
-  models/ursula_vocos_48k.bin \
+  models/ursula_vocos_v2_48k.bin \
   solaria \
   "she sells sea shells by the shore" \
   "64,67,69,67,64,62,60" \
@@ -165,21 +167,26 @@ The standalone binary is emitted at `crates/ursula-engine/target/release/ursula`
   --breath 0.20 \
   --tension 0.15 \
   --clean-studio 1.0 \
-  --refine-steps 8
+  --refine-steps 0
 
-# Add organic stereo width with an independent second-seed vocal double-track
+# Add organic stereo width, timbre sliders & physical acoustics sculpt
 ./crates/ursula-engine/target/release/ursula sing \
   models/ursula_flow2_22.bin \
-  models/ursula_vocos_48k.bin \
+  models/ursula_vocos_v2_48k.bin \
   natalie \
   "hold the light through the night" \
   "67,69,71,69,67,64" \
   out_natalie_stereo.wav \
   --double-track \
-  --breath 0.30
+  --breath 0.30 \
+  --chest 0.20 \
+  --air 0.45 \
+  --brightness 0.10 \
+  --physics vocal_silk \
+  --refine-steps 0
 ```
 
-Want the compact ~2.2 MB vintage vocalizer branch? Swap the model paths to `models/retro_vocalizer/vox_flow_human.bin` and `models/retro_vocalizer/vox_nsf_human.bin` with the exact same command.
+Want to audition the legacy `VOXVOC01` baseline or compact ~2.2 MB vintage vocalizer branch? Swap the vocoder path to `models/ursula_vocos_48k.bin` or `models/retro_vocalizer/vox_flow_human.bin` + `models/retro_vocalizer/vox_nsf_human.bin`.
 
 ### 3. Play a Single Sustained Note (`ursula play-note`)
 
@@ -188,7 +195,7 @@ Trigger a sustained vowel at an exact MIDI pitch and duration (ideal for formant
 ```bash
 ./crates/ursula-engine/target/release/ursula play-note \
   models/ursula_flow2_22.bin \
-  models/ursula_vocos_48k.bin \
+  models/ursula_vocos_v2_48k.bin \
   alto \
   AA \
   69 \
@@ -196,35 +203,49 @@ Trigger a sustained vowel at an exact MIDI pitch and duration (ideal for formant
   out_alto_A4.wav \
   --breath 0.18 \
   --tension 0.10 \
-  --clean-studio 1.0
+  --clean-studio 1.0 \
+  --refine-steps 0
 ```
 
-### 4. Launch Ursula Studio
+### 4. Launch Ursula Studio or Native `UrsulaGlass.app`
 
-Start the local interactive piano-roll, lyric, and voice-auditioning studio server:
+Start the local interactive piano-roll, lyric, and voice-auditioning studio server (strictly localhost-origin secured):
 
 ```bash
 python3 studio/ursula_server.py --port 8787
 ```
 
-Then open `http://localhost:8787` in your browser to audition voices, sketch MIDI melodies with lyrics, tweak `breath` / `tension` / `clean_studio` / `refine_steps`, and export 48 kHz dry WAV stems.
+Then open `http://127.0.0.1:8787` in your browser to audition all 29 voices, A/B `VOXVOC02-OMNI-SUPER-v2` vs `VOXVOC01` vs `VOXNSF01`, tweak expression knobs & `physics-sculpt`, clone `<15 ms` `URSHELL1` shells, and export 48 kHz dry WAV stems.
 
-### 5. Capture & Train Your Own Custom Voice Shell
-
-Record a single **5-minute dry 48 kHz mono take** following the calibrated drills in [`docs/STUDIO_RECORDING_PROMPT_SHEET.md`](docs/STUDIO_RECORDING_PROMPT_SHEET.md) (sibilant constriction sweeps, chromatic `CC2 → CC11` breath-to-belt ramps, breaths/vocal fry, and connected phrases), then ingest and train:
+On macOS, you can also launch the native SwiftUI frontend backed directly by resident `libursula_engine.dylib`:
 
 ```bash
-# 1. Auto-slice on silence gaps & extract exact 200 Hz 48 kHz Mel / YIN F0 / 4-band sibilant features
+open dist/UrsulaGlass.app
+```
+
+### 5. Clone & Train Your Own Custom Voice Shell (`URSHELL1` / `URSLORA1`)
+
+Extract an instant `<15 ms` SHA-256-verified `URSHELL1` voice shell directly in pure Rust, or train a `<500 KB` fold-in-place `URSLORA1` adapter / fine-tuned `VOXFLOW2` checkpoint from a dry 48 kHz take (see [`docs/STUDIO_RECORDING_PROMPT_SHEET.md`](docs/STUDIO_RECORDING_PROMPT_SHEET.md)):
+
+```bash
+# 1. Instant <15 ms pure-Rust URSHELL1 voice shell
+./crates/ursula-engine/target/release/ursula clone-shell \
+  /path/to/my_dry_voice_48k.wav \
+  --out studio/shells/my_voice.shell \
+  --name my_voice
+
+# 2. (Optional) Train a <500 KB fold-in-place URSLORA1 adapter
+python3 python/train_urshell_lora.py \
+  --input /path/to/my_dry_voice_48k.wav \
+  --out-shell studio/shells/my_voice.shell \
+  --name my_voice
+
+# 3. (Optional) Full dry-mic ingestion & VOXFLOW2 / VOXVOC02 fine-tuning
 python3 python/ingest_mic_session.py \
   --input /path/to/my_dry_voice_48k.wav \
   --out-dir cache_custom/my_voice \
   --singer my_voice
-
-# 2. Fine-tune / train VOXFLOW2 RoPE Conformer acoustic & pitch model
 python3 python/train_flow2_conformer.py
-
-# 3. (Optional) Fine-tune VOXVOC01 48 kHz HNM-Vocos vocoder
-python3 python/train_vocos_48k.py
 ```
 
 ---
@@ -233,22 +254,32 @@ python3 python/train_vocos_48k.py
 
 ```text
 ursula/
-├── crates/ursula-engine/         # Pure zero-dependency Rust runtime & CLI (`ursula`)
+├── crates/ursula-engine/         # Pure zero-dependency Rust runtime, CLI (`ursula`) & C-ABI FFI (`libursula_engine.dylib`)
 │   ├── Cargo.toml                # [dependencies] is completely empty
 │   └── src/
 │       ├── flow2.rs              # VOXFLOW2 6-layer RoPE Conformer + Duration + Shallow RK2 Flow
-│       ├── vocos.rs              # VOXVOC01 16-Harmonic/Noise Carrier + ConvNeXt + 48 kHz OLA iSTFT
-│       ├── flow.rs               # VOXFLOW1 compact OT-CFM + canonical 29-singer roster
-│       ├── nsf.rs                # VOXNSF01 Retro Vocalizer NSF-HiFiGAN
-│       ├── g2p.rs                # Built-in 42-phoneme ARPAbet grapheme-to-phoneme engine
-│       ├── nn.rs / f16.rs / wav.rs
-│       └── main.rs               # `ursula` CLI (`sing`, `play-note`, `verify-flow2`, `vocode-vocos`)
+│       ├── vocos.rs              # VOXVOC02 (H=256) / VOXVOC01 (H=16) HNM-Vocos + URSLORA1 fold + OLA iSTFT
+│       ├── physics.rs            # Pure-Rust physics-sculpt + LF/Brass/Bowed/Reed physical carriers
+│       ├── ffi.rs                # Resident zero-reload C-ABI FFI (`ursula_ffi.h`)
+│       ├── presets.rs / shell.rs # 18-voice Preset Vault, Prompt-to-Sliders & SHA-256 URSHELL1 shells
+│       ├── osing.rs / oscore.rs  # OpenSing v1 `.osing` archive & `.oscore` multi-track renderer
+│       ├── verify.rs             # Pure-Rust MPM-FFT pitch/clipping & ECHOGRAM E_ih verifier
+│       ├── flow.rs / nsf.rs      # VOXFLOW1 compact OT-CFM + VOXNSF01 Retro Vocalizer + 29-voice roster
+│       ├── g2p.rs / expression.rs / nn.rs / f16.rs / wav.rs
+│       └── main.rs               # `ursula` CLI (`sing`, `play-note`, `render`, `clone-shell`, `physics-sculpt`, `verify`, ...)
+├── apps/UrsulaGlass/             # Native macOS SwiftUI app powered by resident `libursula_engine.dylib`
+├── dist/UrsulaGlass.app/         # Packaged macOS application bundle
 ├── models/
-│   ├── ursula_flow2_22.bin       # Gate 2 VOXFLOW2 FP16 weights (12.5 MB)
-│   ├── ursula_vocos_48k.bin      # Gate 1 VOXVOC01 FP16 weights (19.9 MB)
+│   ├── ursula_flow2_22.bin       # VOXFLOW2 FP16 base checkpoint (IDs 0–21, 12.5 MB)
+│   ├── ursula_flow2_29.bin       # VOXFLOW2 FP16 29-voice checkpoint (Suno custom IDs 22–28, 12.5 MB)
+│   ├── ursula_vocos_v2_48k.bin   # Default VOXVOC02-OMNI-SUPER-v2 FP16 vocoder (H=256, 93.71/100 8/8 CLEAN, 19.9 MB)
+│   ├── ursula_vocos_48k.bin      # Legacy VOXVOC01 FP16 vocoder for A/B comparison (H=16, 19.9 MB)
+│   ├── presets/ursula_presets_v1.json
+│   ├── voices.json               # Canonical 29-voice manifest
 │   └── retro_vocalizer/          # Compact VOXFLOW1 + VOXNSF01 retro branch (~2.2 MB)
-├── python/                       # Offline PyTorch training, alignment & dry-mic ingestion scripts
-├── studio/                       # Ursula Studio interactive web server (`ursula_server.py`)
+├── python/                       # Offline PyTorch training, LoRA (`train_urshell_lora.py`) & dry-mic ingestion scripts
+├── scripts/                      # Portable Colab->Rust->Release forge & test harnesses (`ursula_colab_forge.py`)
+├── studio/                       # Ursula Studio pure-stdlib local web server (`ursula_server.py`) & UI (`index.html`)
 └── docs/
     ├── ursula_logo.svg           # Vector hero branding
     ├── STUDIO_RECORDING_PROMPT_SHEET.md

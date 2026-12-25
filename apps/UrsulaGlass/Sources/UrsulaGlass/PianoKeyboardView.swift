@@ -9,12 +9,12 @@ private final class CoreMIDIReceiver: @unchecked Sendable {
     private var inputPortRef: MIDIPortRef = 0
     private var connectedSources: Set<MIDIEndpointRef> = []
 
-    private var onNoteOn: (@Sendable (Int) -> Void)?
+    private var onNoteOn: (@Sendable (Int, Int) -> Void)?
     private var onNoteOff: (@Sendable (Int) -> Void)?
     private var onSourcesChanged: (@Sendable (Int, Bool) -> Void)?
 
     func start(
-        onNoteOn: @escaping @Sendable (Int) -> Void,
+        onNoteOn: @escaping @Sendable (Int, Int) -> Void,
         onNoteOff: @escaping @Sendable (Int) -> Void,
         onSourcesChanged: @escaping @Sendable (Int, Bool) -> Void
     ) {
@@ -140,7 +140,7 @@ private final class CoreMIDIReceiver: @unchecked Sendable {
                     let note = Int((word >> 8) & 0x7F)
                     let velocity = Int(word & 0x7F)
                     if command == 0x90 && velocity > 0 {
-                        noteOn?(note)
+                        noteOn?(note, min(max(velocity, 1), 127))
                     } else if command == 0x80 || (command == 0x90 && velocity == 0) {
                         noteOff?(note)
                     }
@@ -157,7 +157,8 @@ private final class CoreMIDIReceiver: @unchecked Sendable {
                         let note = Int((word >> 8) & 0x7F)
                         let velocity16 = Int((word2 >> 16) & 0xFFFF)
                         if command == 0x90 && velocity16 > 0 {
-                            noteOn?(note)
+                            let velocity7 = min(max(velocity16 >> 9, 1), 127)
+                            noteOn?(note, velocity7)
                         } else if command == 0x80 || (command == 0x90 && velocity16 == 0) {
                             noteOff?(note)
                         }
@@ -214,19 +215,21 @@ final class CoreMIDIKeyboardState: ObservableObject {
     @Published private(set) var sourceCount: Int = 0
     @Published private(set) var activeMidiNotes: Set<Int> = []
     @Published private(set) var lastTriggeredMidi: Int?
+    @Published private(set) var lastTriggeredVelocity: Int?
 
-    var onNoteOn: ((Int) -> Void)?
+    var onNoteOn: ((Int, Int) -> Void)?
 
     private let receiver = CoreMIDIReceiver()
 
     init() {
         receiver.start(
-            onNoteOn: { [weak self] midi in
+            onNoteOn: { [weak self] midi, velocity in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.activeMidiNotes.insert(midi)
                     self.lastTriggeredMidi = midi
-                    self.onNoteOn?(midi)
+                    self.lastTriggeredVelocity = velocity
+                    self.onNoteOn?(midi, velocity)
                 }
             },
             onNoteOff: { [weak self] midi in
@@ -247,7 +250,7 @@ final class CoreMIDIKeyboardState: ObservableObject {
 // MARK: - Interactive 2-Octave Dark Liquid Glass Piano Strip (C3 = 48 .. C5 = 72)
 
 struct PianoKeyboardView: View {
-    let onNoteOn: (Int, String) -> Void
+    let onNoteOn: (Int, String, Int) -> Void
 
     @StateObject private var midiState = CoreMIDIKeyboardState()
     @State private var selectedVowel: String = "aa"
@@ -325,8 +328,8 @@ struct PianoKeyboardView: View {
         .padding(.vertical, 9)
         .glassPanel(cornerRadius: 16)
         .onAppear {
-            midiState.onNoteOn = { [self] midi in
-                triggerKey(midi, fromHardwareMIDI: true)
+            midiState.onNoteOn = { [self] midi, velocity in
+                triggerKey(midi, velocity: velocity, fromHardwareMIDI: true)
             }
         }
         .onDisappear {
@@ -526,7 +529,7 @@ struct PianoKeyboardView: View {
                 .onChanged { _ in
                     if mouseActiveMidi != key.midi {
                         mouseActiveMidi = key.midi
-                        triggerKey(key.midi, fromHardwareMIDI: false)
+                        triggerKey(key.midi, velocity: 100, fromHardwareMIDI: false)
                     }
                 }
                 .onEnded { _ in
@@ -573,7 +576,7 @@ struct PianoKeyboardView: View {
                     .onChanged { _ in
                         if mouseActiveMidi != key.midi {
                             mouseActiveMidi = key.midi
-                            triggerKey(key.midi, fromHardwareMIDI: false)
+                            triggerKey(key.midi, velocity: 100, fromHardwareMIDI: false)
                         }
                     }
                     .onEnded { _ in
@@ -584,7 +587,8 @@ struct PianoKeyboardView: View {
             )
     }
 
-    private func triggerKey(_ midi: Int, fromHardwareMIDI: Bool) {
+    private func triggerKey(_ midi: Int, velocity: Int, fromHardwareMIDI: Bool) {
+        let clampedVelocity = min(max(velocity, 1), 127)
         flashMidi = midi
         flashClearTask?.cancel()
         flashClearTask = Task { @MainActor in
@@ -595,7 +599,7 @@ struct PianoKeyboardView: View {
             }
         }
         let phoneme = vowels.first(where: { $0.label == selectedVowel })?.phoneme ?? "aa"
-        onNoteOn(midi, phoneme)
+        onNoteOn(midi, phoneme, clampedVelocity)
         _ = fromHardwareMIDI
     }
 }

@@ -1912,11 +1912,212 @@ fn soft_limit(x: f32) -> f32 {
     compressed.min(LIMITER_CEILING).copysign(x)
 }
 
+/// Applies expressive `SliderState` F0 controls (`mode`, `vibrato_rate_hz`, `vibrato_depth`,
+/// `scoop`, `flip`) directly onto voiced (`f0_hz > 40.0`) frames in place.
+///
+/// Behavior:
+/// - `PerfMode::Deadpan` zeroes vibrato, scoop, and flip.
+/// - `PerfMode::Power` strengthens vibrato (`1.20x`) and onset scoop (`1.15x`) with faster onset.
+/// - `PerfMode::Soft` softens vibrato (`0.80x`) and smooths voiced segment onsets gently.
+/// - Bit-exact no-op when `vibrato_depth == 0`, `scoop == 0`, `flip == 0`, and mode is neutral
+///   (`PerfMode::Bright` or `PerfMode::Deadpan`).
+pub fn apply_slider_expression_to_f0(
+    f0_hz: &mut [f32],
+    hop_length: usize,
+    sample_rate: u32,
+    sliders: &SliderState,
+) {
+    if f0_hz.is_empty() || hop_length == 0 || sample_rate == 0 {
+        return;
+    }
+    let s = sliders.clamped();
+    let (eff_vib, eff_scoop, eff_flip) = if s.mode == PerfMode::Deadpan {
+        (0.0f32, 0.0f32, 0.0f32)
+    } else {
+        (s.vibrato_depth, s.scoop, s.flip)
+    };
+    if eff_vib <= 1e-6 && eff_scoop <= 1e-6 && eff_flip <= 1e-6 && s.mode != PerfMode::Soft {
+        return;
+    }
+
+    let frame_sec = (hop_length as f64) / (sample_rate as f64);
+    if !frame_sec.is_finite() || frame_sec <= 0.0 {
+        return;
+    }
+
+    let (vib_mode_scale, scoop_mode_scale, vib_start_cap, ramp_time) = match s.mode {
+        PerfMode::Power => (1.20f64, 1.15f64, 0.12f64, 0.14f64),
+        PerfMode::Soft => (0.80f64, 0.75f64, 0.20f64, 0.22f64),
+        PerfMode::Bright | PerfMode::Deadpan => (1.00f64, 1.00f64, 0.16f64, 0.16f64),
+    };
+    let vib_rate = s.vibrato_rate_hz as f64;
+    let vib_depth_cents = 48.0 * (eff_vib as f64) * vib_mode_scale;
+    let scoop_depth_cents = 65.0 * (eff_scoop as f64) * scoop_mode_scale;
+    let flip_depth_cents = 160.0 * (eff_flip as f64);
+
+    // Split voiced contour into contiguous note segments (breaking on unvoiced frames or >= 0.8 st leaps).
+    let n_total = f0_hz.len();
+    let mut idx = 0usize;
+    while idx < n_total {
+        if !(f0_hz[idx].is_finite() && f0_hz[idx] > 40.0) {
+            idx += 1;
+            continue;
+        }
+        let seg_start = idx;
+        idx += 1;
+        while idx < n_total && f0_hz[idx].is_finite() && f0_hz[idx] > 40.0 {
+            let prev = f0_hz[idx - 1] as f64;
+            let curr = f0_hz[idx] as f64;
+            let step_st = (12.0 * (curr / prev).log2()).abs();
+            if step_st >= 0.8 {
+                break;
+            }
+            idx += 1;
+        }
+        let seg_end = idx;
+        let seg_len = seg_end - seg_start;
+        let dur_sec = (seg_len as f64) * frame_sec;
+
+        // Soft mode: gently smooth sharp onset attacks over the first ~45 ms in log-Hz space.
+        if s.mode == PerfMode::Soft && seg_len >= 3 {
+            let smooth_n = ((0.045 / frame_sec).round() as usize).clamp(2, seg_len);
+            let mut log_orig = Vec::with_capacity(smooth_n);
+            for k in 0..smooth_n {
+                log_orig.push((f0_hz[seg_start + k] as f64).ln());
+            }
+            for k in 1..smooth_n.saturating_sub(1) {
+                let blended = 0.25 * log_orig[k - 1] + 0.50 * log_orig[k] + 0.25 * log_orig[k + 1];
+                if (blended - log_orig[k]).abs() > 1e-12 {
+                    f0_hz[seg_start + k] = blended.exp().clamp(45.0, 1500.0) as f32;
+                }
+            }
+        }
+
+        if eff_vib <= 1e-6 && eff_scoop <= 1e-6 && eff_flip <= 1e-6 {
+            continue;
+        }
+
+        let scoop_dur = if s.mode == PerfMode::Soft {
+            (dur_sec * 0.26).min(0.12)
+        } else {
+            (dur_sec * 0.22).min(0.10)
+        };
+        let vib_start = (dur_sec * 0.25).min(vib_start_cap);
+        let flip_len = (dur_sec * 0.25).min(0.11);
+
+        for k in 0..seg_len {
+            let t = (k as f64) * frame_sec;
+            let mut cents = 0.0f64;
+
+            if eff_scoop > 1e-6 && dur_sec >= 0.14 && scoop_dur > 0.0 && t < scoop_dur {
+                let u = 1.0 - (t / scoop_dur);
+                cents -= scoop_depth_cents * u * u;
+            }
+            if eff_vib > 1e-6 && dur_sec >= 0.24 && t >= vib_start {
+                let ramp = ((t - vib_start) / ramp_time).clamp(0.0, 1.0);
+                let tail = ((dur_sec - t) / 0.08).clamp(0.0, 1.0);
+                cents += vib_depth_cents
+                    * ramp
+                    * tail
+                    * (2.0 * PI * vib_rate * (t - vib_start)).sin();
+            }
+            if eff_flip > 1e-6 && dur_sec >= 0.16 && flip_len > 0.0 && t >= dur_sec - flip_len {
+                let u = ((t - (dur_sec - flip_len)) / flip_len).clamp(0.0, 1.0);
+                cents += flip_depth_cents * (0.5 * PI * u).sin();
+            }
+
+            if cents != 0.0 {
+                let base_hz = f0_hz[seg_start + k] as f64;
+                let shifted = (base_hz * 2.0_f64.powf(cents / 1200.0)).clamp(45.0, 1500.0);
+                if shifted.is_finite() {
+                    f0_hz[seg_start + k] = shifted as f32;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn hz_to_mel_htk(hz: f64) -> f64 {
+    2595.0 * (1.0 + hz.max(0.0) / 700.0).log10()
+}
+
+#[inline]
+fn mel_to_hz_htk(mel: f64) -> f64 {
+    700.0 * (10.0_f64.powf(mel / 2595.0) - 1.0)
+}
+
+/// Smooth linear-interpolated frequency-axis formant warp on a channel-major `[n_mels, n_frames]`
+/// log-mel spectrogram.
+///
+/// Shifts the spectral envelope up (`formant_shift_st > 0`) or down (`formant_shift_st < 0`) by
+/// `freq_scale = 2^(formant_shift_st / 12)` mapped on an HTK mel grid spanning `0..24 kHz`.
+/// Bit-exact no-op when `formant_shift_st.abs() < 1e-4` (or non-finite).
+pub fn apply_formant_shift_to_mel(
+    mel: &mut [f32],
+    n_mels: usize,
+    n_frames: usize,
+    formant_shift_st: f32,
+) {
+    if !formant_shift_st.is_finite() || formant_shift_st.abs() < 1e-4 {
+        return;
+    }
+    if n_mels < 2 || n_frames == 0 {
+        return;
+    }
+    let Some(expected) = n_mels.checked_mul(n_frames) else {
+        return;
+    };
+    if mel.len() != expected {
+        return;
+    }
+
+    let shift_st = formant_shift_st.clamp(FORMANT_SHIFT_MIN, FORMANT_SHIFT_MAX) as f64;
+    let freq_scale = 2.0_f64.powf(shift_st / 12.0);
+    let mel_min = hz_to_mel_htk(0.0);
+    let mel_max = hz_to_mel_htk(24_000.0);
+    let max_bin = (n_mels - 1) as f64;
+    let mel_span = mel_max - mel_min;
+
+    // Precompute source bin interpolation map `(i0, i1, w0, w1)` once for all frames.
+    let mut map: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(n_mels);
+    for m in 0..n_mels {
+        let mel_dst = mel_min + mel_span * ((m as f64) / max_bin);
+        let f_dst = mel_to_hz_htk(mel_dst);
+        let f_src = f_dst / freq_scale;
+        let mel_src = hz_to_mel_htk(f_src);
+        let bin_src = (((mel_src - mel_min) / mel_span) * max_bin).clamp(0.0, max_bin);
+        let i0 = (bin_src.floor() as usize).min(n_mels - 1);
+        let i1 = (i0 + 1).min(n_mels - 1);
+        let w1 = (bin_src - (i0 as f64)) as f32;
+        let w0 = 1.0 - w1;
+        map.push((i0, i1, w0, w1));
+    }
+
+    // Stream row-by-row over contiguous `[n_frames]` slices for cache-friendly vectorization.
+    let src = mel.to_vec();
+    for (m, &(i0, i1, w0, w1)) in map.iter().enumerate() {
+        let row0 = &src[i0 * n_frames..(i0 + 1) * n_frames];
+        let row1 = &src[i1 * n_frames..(i1 + 1) * n_frames];
+        let dst = &mut mel[m * n_frames..(m + 1) * n_frames];
+        for t in 0..n_frames {
+            let a = if row0[t].is_finite() { row0[t] } else { 0.0 };
+            let b = if row1[t].is_finite() { row1[t] } else { 0.0 };
+            let y = a * w0 + b * w1;
+            dst[t] = if y.is_finite() { y } else { 0.0 };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
-    const VAULT_PATH: &str = "/Users/xmacbookm5/Projects/ursula/models/presets/ursula_presets_v1.json";
+    fn vault_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/presets/ursula_presets_v1.json")
+    }
 
     fn sine_wave(freq_hz: f32, sr: u32, n_samples: usize, amp: f32) -> Vec<f32> {
         let w = 2.0 * std::f32::consts::PI * freq_hz / sr as f32;
@@ -1954,7 +2155,7 @@ mod tests {
 
     #[test]
     fn test_load_real_preset_vault_all_18() {
-        let vault = PresetVault::load_from_file(VAULT_PATH).expect("real vault must load");
+        let vault = PresetVault::load_from_file(vault_path()).expect("real vault must load");
         assert_eq!(vault.schema, PRESETS_SCHEMA_V1);
         assert_eq!(vault.presets.len(), 18);
 
@@ -2166,6 +2367,132 @@ mod tests {
         assert!(
             peak <= LIMITER_CEILING && peak > LIMITER_KNEE,
             "soft limiter ceiling violated: peak={peak}"
+        );
+    }
+
+    #[test]
+    fn test_slider_expression_f0_operatic_vs_deadpan_and_neutral_noop() {
+        let sr = 48_000u32;
+        let hop = 240usize;
+        let n_frames = 200usize; // 1.0 s sustained voiced A4
+        let base_f0 = vec![440.0f32; n_frames];
+
+        // Neutral state (0 vibrato/scoop/flip, non-soft mode) must be bit-exact no-op.
+        let neutral = SliderState {
+            vibrato_depth: 0.0,
+            scoop: 0.0,
+            flip: 0.0,
+            mode: PerfMode::Bright,
+            ..SliderState::default()
+        };
+        let mut f0_neutral = base_f0.clone();
+        apply_slider_expression_to_f0(&mut f0_neutral, hop, sr, &neutral);
+        for (i, (&a, &b)) in base_f0.iter().zip(f0_neutral.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "neutral F0 changed at frame {i}");
+        }
+
+        // Compare "operatic" vs "deadpan" compiled slider states.
+        let (operatic, _) = compile_prompt_to_sliders(&SliderState::default(), "operatic");
+        let (deadpan, _) = compile_prompt_to_sliders(&SliderState::default(), "deadpan");
+
+        let mut f0_op = base_f0.clone();
+        let mut f0_dp = base_f0.clone();
+        apply_slider_expression_to_f0(&mut f0_op, hop, sr, &operatic);
+        apply_slider_expression_to_f0(&mut f0_dp, hop, sr, &deadpan);
+
+        let cents_std = |f0: &[f32]| -> f64 {
+            let cs: Vec<f64> = f0
+                .iter()
+                .filter(|&&v| v > 40.0)
+                .map(|&v| 1200.0 * ((v as f64) / 440.0).log2())
+                .collect();
+            let mean = cs.iter().sum::<f64>() / (cs.len() as f64);
+            let var = cs.iter().map(|&c| (c - mean) * (c - mean)).sum::<f64>() / (cs.len() as f64);
+            var.sqrt()
+        };
+
+        let std_op = cents_std(&f0_op);
+        let std_dp = cents_std(&f0_dp);
+        assert_eq!(std_dp, 0.0, "deadpan must keep flat contour at 0 cents variance");
+        assert!(
+            (std_op - std_dp) > 30.0,
+            "operatic vs deadpan voiced F0 variance delta must exceed 30 cents (op={std_op:.2}, dp={std_dp:.2})"
+        );
+
+        // Verify flip raises pitch near note release and unvoiced frames stay untouched.
+        let mut f0_with_uv = vec![0.0f32; 10];
+        f0_with_uv.extend(vec![330.0f32; 80]);
+        f0_with_uv.extend(vec![0.0f32; 10]);
+        let flip_state = SliderState {
+            vibrato_depth: 0.0,
+            scoop: 0.0,
+            flip: 0.8,
+            mode: PerfMode::Bright,
+            ..SliderState::default()
+        };
+        apply_slider_expression_to_f0(&mut f0_with_uv, hop, sr, &flip_state);
+        assert!(f0_with_uv[..10].iter().all(|&v| v == 0.0));
+        assert!(f0_with_uv[90..].iter().all(|&v| v == 0.0));
+        assert!(
+            f0_with_uv[89] > 350.0,
+            "flip must inflect release upward, got {} Hz",
+            f0_with_uv[89]
+        );
+    }
+
+    #[test]
+    fn test_formant_shift_mel_centroid_and_neutral_noop() {
+        let n_mels = 80usize;
+        let n_frames = 16usize;
+        // Construct a smooth Gaussian formant bump centered at bin 24 in linear energy space (stored as log-mel).
+        let mut base_mel = vec![-10.0f32; n_mels * n_frames];
+        for m in 0..n_mels {
+            let d = (m as f32) - 24.0;
+            let val = -10.0 + 10.0 * (-0.5 * (d / 4.0).powi(2)).exp();
+            for t in 0..n_frames {
+                base_mel[m * n_frames + t] = val;
+            }
+        }
+
+        // Neutral formant_shift_st == 0.0 must be bit-exact no-op.
+        let mut noop_mel = base_mel.clone();
+        apply_formant_shift_to_mel(&mut noop_mel, n_mels, n_frames, 0.0);
+        for (i, (&a, &b)) in base_mel.iter().zip(noop_mel.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "neutral mel shifted at index {i}");
+        }
+
+        // Positive shift (+1.8 st) moves spectral centroid measurably upward (> 0.5 bins).
+        let mut up_mel = base_mel.clone();
+        apply_formant_shift_to_mel(&mut up_mel, n_mels, n_frames, 1.8);
+        assert!(up_mel.iter().all(|v| v.is_finite()));
+
+        let mel_centroid = |mel: &[f32]| -> f64 {
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for m in 0..n_mels {
+                // Convert log-mel back to positive energy weight for centroid calculation.
+                let w = (mel[m * n_frames] as f64).exp();
+                num += (m as f64) * w;
+                den += w;
+            }
+            num / den.max(1e-18)
+        };
+
+        let c_base = mel_centroid(&base_mel);
+        let c_up = mel_centroid(&up_mel);
+        assert!(
+            (c_up - c_base) > 0.5,
+            "formant_shift_st=+1.8 must shift mel centroid upward by > 0.5 bins (base={c_base:.3}, up={c_up:.3})"
+        );
+
+        // Negative shift (-1.8 st) moves centroid downward.
+        let mut dn_mel = base_mel.clone();
+        apply_formant_shift_to_mel(&mut dn_mel, n_mels, n_frames, -1.8);
+        assert!(dn_mel.iter().all(|v| v.is_finite()));
+        let c_dn = mel_centroid(&dn_mel);
+        assert!(
+            (c_base - c_dn) > 0.5,
+            "formant_shift_st=-1.8 must shift mel centroid downward by > 0.5 bins (base={c_base:.3}, dn={c_dn:.3})"
         );
     }
 }
