@@ -1547,6 +1547,17 @@
     color: var(--text-dim);
   }
   .xy-readout strong { color: var(--cyan-bright); }
+  .xy-blend-readout {
+    margin-top: 3px;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    letter-spacing: 0.02em;
+    color: rgba(103, 232, 249, 0.92);
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   /* Carrier Mode Sub-Pill: LF | BRASS | BOWED | REED */
   .carrier-mode-pills {
@@ -3208,6 +3219,23 @@
             <span id="cloneShellBadge" class="clone-metrics-badge" style="display:none;"></span>
             <span id="cloneShellStatus" style="font-family:var(--font-mono); font-size:10px; color:var(--text-dim);"></span>
           </div>
+          <div class="clone-shell-row" id="svcDropZone"
+               ondragover="event.preventDefault(); this.classList.add('dragover','drag-over');"
+               ondragleave="if(!this.contains(event.relatedTarget)){ this.classList.remove('dragover','drag-over'); }"
+               ondrop="handleSvcWavDrop(event)">
+            <span class="preset-prompt-label" style="color:#c084fc;">◈ M-SVC Hum / Voice Transfer · Drop .wav</span>
+            <input type="file" class="clone-file-input" id="svcWavInput" accept=".wav,audio/wav" title="Pick or drag-and-drop a hum or vocal .wav (<= 18 MB) for zero-sample VOXVOC02 SVC" />
+            <label style="display:inline-flex; align-items:center; gap:4px; font-family:var(--font-mono); font-size:10px; color:var(--text-dim);">
+              <span>Pitch</span>
+              <input type="number" class="input mono" id="svcPitchShift" value="0" min="-24" max="24" step="1" style="width:54px; padding:4px 6px; font-size:11px;" title="Pitch shift in semitones (-24..+24)" />
+            </label>
+            <label style="display:inline-flex; align-items:center; gap:4px; font-family:var(--font-mono); font-size:10px; color:var(--text-dim);">
+              <span>Formant</span>
+              <input type="number" class="input mono" id="svcFormantShift" value="0" min="-12" max="12" step="0.5" style="width:58px; padding:4px 6px; font-size:11px;" title="Formant shift in semitones (-12..+12)" />
+            </label>
+            <button type="button" class="mini-btn" id="btnRunSvc" onclick="runSvcTransfer()" style="border-color:rgba(192,132,252,0.55); color:#e9d5ff;">Transfer SVC</button>
+            <span id="svcStatus" style="font-family:var(--font-mono); font-size:10px; color:var(--text-dim);">Uses active carrier / physics / shell</span>
+          </div>
         </div>
 
         <!-- Bottom Machined SVG Rotary Knobs Console Strip (01_ursula_phrase_studio.jpg) -->
@@ -3348,6 +3376,11 @@
               <span>Active: <strong id="xyActiveVowel">AH (aa)</strong></span>
               <span id="xyCoords">X 0.24 · Y 0.24</span>
             </div>
+            <div class="xy-blend-readout" id="xyBlendReadout" title="Live continuous 2D bilinear vowel morph weights (sent as vowel_xy=[x,y] only when XY MORPH is ON)">AA 58% · IY 18% · EH 18% · UW 6%</div>
+            <button type="button" class="phase-mod-toggle" id="btnVowelXyMorph" onclick="toggleVowelXyMorph()" aria-pressed="false" title="Toggle continuous 2D Vowel XY Morph override (default OFF so lyrics stay pristine; turns ON automatically when dragging the XY pad)">
+              <span class="pm-left"><span class="pm-dot"></span><span>XY MORPH</span></span>
+              <span class="pm-state" id="vowelXyStateLabel">OFF</span>
+            </button>
 
             <!-- SOLO | CHOIR | INSTRUMENTS Mode Pill -->
             <div class="inst-mode-pills" role="group" aria-label="Stage Performance Mode">
@@ -3753,6 +3786,7 @@ const state = {
   forgePulse: 0,
   forgeSelectedSeg: 0,
   xyPad: { x: 0.24, y: 0.24 },
+  vowelXyEnabled: false,
   meterL: 0,
   meterR: 0,
   peakHoldL: 0,
@@ -6084,6 +6118,7 @@ async function synthesizePhrase() {
     physics: state.physicsPreset,
     carrier: state.carrierMode,
     phase_mod_noise: state.phaseModNoise,
+    ...(state.vowelXyEnabled ? { vowel_xy: getClampedVowelXY() } : {}),
     ...(state.activePresetId ? { preset_id: state.activePresetId } : {}),
     ...(state.activePrompt ? { prompt: state.activePrompt } : {}),
     ...(state.activeShellId ? { shell_id: state.activeShellId } : {}),
@@ -6193,59 +6228,206 @@ const QWERTY_OFFSETS = {
   a: 0, w: 1, s: 2, e: 3, d: 4, f: 5, t: 6, g: 7, y: 8, h: 9, u: 10, j: 11, k: 12,
 };
 
-function initXyMorphPad() {
-  const pad = document.getElementById('xyMorphPad');
+function computeBilinearVowelWeights(nx, ny) {
+  const x = Math.max(0.0, Math.min(1.0, Number.isFinite(nx) ? nx : 0.0));
+  const y = Math.max(0.0, Math.min(1.0, Number.isFinite(ny) ? ny : 0.0));
+  const raw = [
+    (1 - x) * (1 - y), // TL (0,0) = AA
+    x * (1 - y),       // TR (1,0) = IY
+    (1 - x) * y,       // BL (0,1) = EH
+    x * y,             // BR (1,1) = UW
+  ];
+  const pct = raw.map(w => Math.round(w * 100));
+  const diff = 100 - (pct[0] + pct[1] + pct[2] + pct[3]);
+  if (diff !== 0) {
+    let maxIdx = 0;
+    for (let i = 1; i < 4; i++) {
+      if (raw[i] > raw[maxIdx]) maxIdx = i;
+    }
+    pct[maxIdx] += diff;
+  }
+  return { x, y, aa: pct[0], iy: pct[1], eh: pct[2], uw: pct[3], raw };
+}
+
+function getClampedVowelXY() {
+  const xy = state.xyPad || { x: 0.24, y: 0.24 };
+  const x = Math.max(0.0, Math.min(1.0, Number.isFinite(xy.x) ? xy.x : 0.24));
+  const y = Math.max(0.0, Math.min(1.0, Number.isFinite(xy.y) ? xy.y : 0.24));
+  return [Number(x.toFixed(4)), Number(y.toFixed(4))];
+}
+
+function setVowelXyEnabled(enabled, { silent = false } = {}) {
+  const next = Boolean(enabled);
+  const changed = state.vowelXyEnabled !== next;
+  state.vowelXyEnabled = next;
+  const btn = document.getElementById('btnVowelXyMorph');
+  const lbl = document.getElementById('vowelXyStateLabel');
+  if (btn) {
+    btn.classList.toggle('active', next);
+    btn.setAttribute('aria-pressed', next ? 'true' : 'false');
+  }
+  if (lbl) lbl.textContent = next ? 'ON' : 'OFF';
+  if (!silent && changed) {
+    showToast(next
+      ? `XY MORPH → ON (vowel_xy=[${getClampedVowelXY().join(', ')}])`
+      : 'XY MORPH → OFF (lyrics & discrete phonemes pristine)');
+  }
+}
+
+function toggleVowelXyMorph() {
+  setVowelXyEnabled(!state.vowelXyEnabled, { silent: false });
+  spawnPhysicsRipple(64, state.vowelXyEnabled ? 90 : 50);
+}
+
+function handleSvcWavDrop(ev) {
+  ev.preventDefault();
+  const dz = document.getElementById('svcDropZone');
+  if (dz) dz.classList.remove('dragover', 'drag-over');
+  const files = ev.dataTransfer && ev.dataTransfer.files;
+  if (!files || !files.length) return;
+  const wavFile = Array.from(files).find(f => /\.wav$/i.test(f.name) || f.type === 'audio/wav') || files[0];
+  const input = document.getElementById('svcWavInput');
+  if (input && typeof DataTransfer !== 'undefined') {
+    const dt = new DataTransfer();
+    dt.items.add(wavFile);
+    input.files = dt.files;
+  }
+  showToast(`Dropped ${wavFile.name} — running VOXVOC02 M-SVC…`);
+  runSvcTransfer();
+}
+
+async function runSvcTransfer() {
+  const fileInput = document.getElementById('svcWavInput');
+  const file = fileInput && fileInput.files && fileInput.files[0];
+  if (!file) {
+    showToast('Select or drop a .wav file for SVC transfer first');
+    return;
+  }
+  if (file.size > 18 * 1024 * 1024) {
+    showToast('WAV file exceeds 18 MB limit for /api/svc');
+    return;
+  }
+  ensureAudioContext();
+  const btn = document.getElementById('btnRunSvc');
+  const statusEl = document.getElementById('svcStatus');
+  const pitchShift = parseFloat((document.getElementById('svcPitchShift') || {}).value) || 0;
+  const formantShift = parseFloat((document.getElementById('svcFormantShift') || {}).value) || 0;
+  const seed = parseInt((document.getElementById('ctrlSeed') || {}).value, 10) || 42;
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = `Transferring ${file.name} via /api/svc…`;
+
+  try {
+    const buf = await file.arrayBuffer();
+    const params = new URLSearchParams({
+      pitch_shift_st: String(pitchShift),
+      formant_shift_st: String(formantShift),
+      carrier: state.carrierMode || 'default',
+      phase_mod_noise: state.phaseModNoise ? 'true' : 'false',
+      physics: state.physicsPreset || 'neutral',
+      vocoder: state.vocoderMode === 'retro' ? 'studio_v2' : (state.vocoderMode || 'studio_v2'),
+      seed: String(seed),
+    });
+    if (state.activeShellId) params.set('shell_id', state.activeShellId);
+    if (state.activePrompt) params.set('prompt', state.activePrompt);
+
+    const res = await fetch(`/api/svc?${params.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav' },
+      body: buf,
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    if (statusEl) {
+      statusEl.textContent = `✓ ${data.duration_s.toFixed(2)}s in ${data.elapsed_ms} ms (${data.backend})`;
+    }
+    loadMasterAudio(
+      data.audio_url,
+      `<strong>M-SVC</strong> · ${file.name} (${data.elapsed_ms} ms · ${data.backend})`,
+      `${data.sample_rate.toLocaleString()} Hz · ${data.engine} · carrier:${data.carrier}`,
+      `ursula_svc_${file.name.replace(/\.wav$/i, '')}.wav`
+    );
+    updateEchogramQualityBadge(data.quality);
+    showToast(`M-SVC complete in ${data.elapsed_ms} ms (${data.backend})`);
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `✕ ${err.message}`;
+    showToast('SVC error: ' + err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function updateXyMorphUI(nx, ny, { syncPhoneme = true, fromDrag = false } = {}) {
+  const w = computeBilinearVowelWeights(nx, ny);
+  const { x, y } = w;
+  state.xyPad = { x, y };
+
   const orb = document.getElementById('xyOrb');
   const ch = document.getElementById('xyCrossH');
   const cv = document.getElementById('xyCrossV');
-  if (!pad) return;
-
-  function applyXY(nx, ny, fromDrag = false) {
-    const x = Math.max(0.05, Math.min(0.95, nx));
-    const y = Math.max(0.05, Math.min(0.95, ny));
-    state.xyPad = { x, y };
-
+  if (orb) {
     orb.style.left = (x * 100).toFixed(1) + '%';
     orb.style.top = (y * 100).toFixed(1) + '%';
-    ch.style.top = (y * 100).toFixed(1) + '%';
-    cv.style.left = (x * 100).toFixed(1) + '%';
-    document.getElementById('xyCoords').textContent = `X ${x.toFixed(2)} · Y ${y.toFixed(2)}`;
+  }
+  if (ch) ch.style.top = (y * 100).toFixed(1) + '%';
+  if (cv) cv.style.left = (x * 100).toFixed(1) + '%';
 
-    // Pick vowel dynamically based on quadrant + center blend
-    let ph, label;
-    const distCenter = Math.hypot(x - 0.5, y - 0.5);
-    if (distCenter < 0.16) {
-      ph = 'ow'; label = 'OH (ow)';
-    } else if (x < 0.5 && y < 0.5) {
-      ph = 'aa'; label = 'AH (aa)';
-    } else if (x >= 0.5 && y < 0.5) {
-      ph = 'iy'; label = 'EE (iy)';
-    } else if (x < 0.5 && y >= 0.5) {
-      ph = 'eh'; label = 'EH (eh)';
-    } else {
-      ph = 'uw'; label = 'OO (uw)';
+  const coordsEl = document.getElementById('xyCoords');
+  if (coordsEl) coordsEl.textContent = `X ${x.toFixed(2)} · Y ${y.toFixed(2)}`;
+
+  const blendEl = document.getElementById('xyBlendReadout');
+  if (blendEl) {
+    blendEl.textContent = `AA ${w.aa}% · IY ${w.iy}% · EH ${w.eh}% · UW ${w.uw}%`;
+  }
+
+  const anchors = [
+    { ph: 'aa', label: 'AH (aa)', pct: w.aa },
+    { ph: 'iy', label: 'EE (iy)', pct: w.iy },
+    { ph: 'eh', label: 'EH (eh)', pct: w.eh },
+    { ph: 'uw', label: 'OO (uw)', pct: w.uw },
+  ];
+  anchors.sort((a, b) => b.pct - a.pct);
+  const top = anchors[0];
+  const second = anchors[1];
+
+  if (syncPhoneme) {
+    state.kbPhoneme = top.ph;
+    const activeEl = document.getElementById('xyActiveVowel');
+    if (activeEl) {
+      activeEl.textContent = top.pct >= 85
+        ? top.label
+        : `${top.ph.toUpperCase()} ${top.pct}% / ${second.ph.toUpperCase()} ${second.pct}%`;
     }
-
-    state.kbPhoneme = ph;
-    document.getElementById('xyActiveVowel').textContent = label;
     document.querySelectorAll('.xy-corner').forEach(c => {
-      c.classList.toggle('active', c.dataset.corner === ph);
+      c.classList.toggle('active', c.dataset.corner === top.ph);
     });
     document.querySelectorAll('.vowel-pill').forEach(b => {
-      b.classList.toggle('active', b.dataset.ph === ph);
+      b.classList.toggle('active', b.dataset.ph === top.ph);
     });
-    if (fromDrag && state.kbMode !== 'vowel') {
+  }
+  if (fromDrag) {
+    setVowelXyEnabled(true, { silent: true });
+    if (state.kbMode !== 'vowel') {
       setKbMode('vowel');
     }
-    if (window.ursulaAnatomy) {
-      window.ursulaAnatomy.setVowelXY(x, y, fromDrag);
-    }
   }
+  if (window.ursulaAnatomy) {
+    window.ursulaAnatomy.setVowelXY(x, y, fromDrag);
+  }
+}
+
+function initXyMorphPad() {
+  const pad = document.getElementById('xyMorphPad');
+  if (!pad) return;
 
   let dragging = false;
   function updateFromEv(ev) {
     const r = pad.getBoundingClientRect();
-    applyXY((ev.clientX - r.left) / r.width, (ev.clientY - r.top) / r.height, true);
+    updateXyMorphUI((ev.clientX - r.left) / r.width, (ev.clientY - r.top) / r.height, {
+      syncPhoneme: true,
+      fromDrag: true,
+    });
   }
   pad.addEventListener('pointerdown', ev => {
     ev.preventDefault();
@@ -6260,7 +6442,7 @@ function initXyMorphPad() {
   pad.addEventListener('pointerup', () => { dragging = false; });
   pad.addEventListener('pointercancel', () => { dragging = false; });
 
-  applyXY(0.24, 0.24, false);
+  updateXyMorphUI(0.24, 0.24, { syncPhoneme: true, fromDrag: false });
 }
 
 function updateEchogramQualityBadge(quality) {
@@ -6448,18 +6630,15 @@ function selectVowel(btn) {
   btn.classList.add('active');
   document.getElementById('xyActiveVowel').textContent = btn.textContent;
 
-  // Move XY orb cleanly to matching corner if primary vowel
-  const map = { aa: [0.22, 0.22], iy: [0.78, 0.22], eh: [0.22, 0.78], uw: [0.78, 0.78], ow: [0.50, 0.50] };
+  // Move XY orb cleanly to matching continuous bilinear anchor if primary vowel;
+  // disable XY morph override when picking a discrete consonant/syllable pill.
+  const map = { aa: [0.0, 0.0], iy: [1.0, 0.0], eh: [0.0, 1.0], uw: [1.0, 1.0], ow: [0.5, 0.5] };
   if (map[state.kbPhoneme]) {
     const [x, y] = map[state.kbPhoneme];
-    const orb = document.getElementById('xyOrb');
-    const ch = document.getElementById('xyCrossH');
-    const cv = document.getElementById('xyCrossV');
-    if (orb) { orb.style.left = (x * 100) + '%'; orb.style.top = (y * 100) + '%'; }
-    if (ch) ch.style.top = (y * 100) + '%';
-    if (cv) cv.style.left = (x * 100) + '%';
-    document.getElementById('xyCoords').textContent = `X ${x.toFixed(2)} · Y ${y.toFixed(2)}`;
+    updateXyMorphUI(x, y, { syncPhoneme: false, fromDrag: false });
     document.querySelectorAll('.xy-corner').forEach(c => c.classList.toggle('active', c.dataset.corner === state.kbPhoneme));
+  } else {
+    setVowelXyEnabled(false, { silent: true });
   }
   if (window.ursulaAnatomy) {
     window.ursulaAnatomy.setPhoneme(state.kbPhoneme);
@@ -6668,6 +6847,7 @@ async function triggerVocalNote(midi, velocity = 100) {
       physics: state.physicsPreset,
       carrier: state.carrierMode,
       phase_mod_noise: state.phaseModNoise,
+      ...(state.vowelXyEnabled ? { vowel_xy: getClampedVowelXY() } : {}),
       ...(state.activeShellId ? { shell_id: state.activeShellId } : {}),
       refine_steps: 0,
       seed: 42,

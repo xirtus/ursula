@@ -18,6 +18,7 @@ pub mod osing;
 pub mod physics;
 pub mod presets;
 pub mod shell;
+pub mod svc;
 pub mod synth_dsp;
 pub mod verify;
 pub mod vocos;

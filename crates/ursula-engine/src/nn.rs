@@ -62,6 +62,47 @@ pub fn silu(x: f32) -> f32 {
 
 #[inline]
 pub fn silu_inplace(buf: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let n = buf.len();
+        let n_vec16 = n & !15;
+        let n_vec4 = n & !3;
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: `n_vec16 <= n_vec4 <= n == buf.len()`, AdvSIMD/NEON mandatory on `aarch64`.
+        unsafe {
+            let one = vdupq_n_f32(1.0);
+            let mut i = 0usize;
+            while i < n_vec16 {
+                let x0 = vld1q_f32(ptr.add(i));
+                let x1 = vld1q_f32(ptr.add(i + 4));
+                let x2 = vld1q_f32(ptr.add(i + 8));
+                let x3 = vld1q_f32(ptr.add(i + 12));
+                let e0 = fast_exp_f32x4(vnegq_f32(x0));
+                let e1 = fast_exp_f32x4(vnegq_f32(x1));
+                let e2 = fast_exp_f32x4(vnegq_f32(x2));
+                let e3 = fast_exp_f32x4(vnegq_f32(x3));
+                vst1q_f32(ptr.add(i), vdivq_f32(x0, vaddq_f32(one, e0)));
+                vst1q_f32(ptr.add(i + 4), vdivq_f32(x1, vaddq_f32(one, e1)));
+                vst1q_f32(ptr.add(i + 8), vdivq_f32(x2, vaddq_f32(one, e2)));
+                vst1q_f32(ptr.add(i + 12), vdivq_f32(x3, vaddq_f32(one, e3)));
+                i += 16;
+            }
+            while i < n_vec4 {
+                let x0 = vld1q_f32(ptr.add(i));
+                let e0 = fast_exp_f32x4(vnegq_f32(x0));
+                vst1q_f32(ptr.add(i), vdivq_f32(x0, vaddq_f32(one, e0)));
+                i += 4;
+            }
+            while i < n {
+                *ptr.add(i) = silu(*ptr.add(i));
+                i += 1;
+            }
+        }
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
     for v in buf.iter_mut() {
         *v = silu(*v);
     }
@@ -417,6 +458,562 @@ impl DilatedResBlock {
             *dst += src;
         }
         h
+    }
+}
+
+// ============================================================================
+// Zero-Crate Apple Silicon AMX Acceleration (Accelerate.framework cblas_sgemm)
+// ============================================================================
+
+#[cfg(target_os = "macos")]
+#[link(name = "Accelerate", kind = "framework")]
+extern "C" {
+    #[link_name = "cblas_sgemm$NEWLAPACK"]
+    fn accelerate_cblas_sgemm(
+        order: i32,   // CblasRowMajor = 101
+        trans_a: i32, // CblasNoTrans = 111
+        trans_b: i32, // CblasNoTrans = 111 | CblasTrans = 112
+        m: i32,       // rows of op(A) & C
+        n: i32,       // cols of op(B) & C
+        k: i32,       // cols of op(A) & rows of op(B)
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    );
+}
+
+/// Fast `< 1 ULP` AArch64 NEON 4-lane `exp(x)` via Cody-Waite range reduction + degree-6 Horner
+/// polynomial on `[-ln2/2, ln2/2]` and exact IEEE-754 exponent scaling `2^n`.
+/// Preserves `NaN` inputs (`exp(NaN) == NaN`).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn fast_exp_f32x4(
+    x: std::arch::aarch64::float32x4_t,
+) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    let min_x = vdupq_n_f32(-87.336544_f32);
+    let max_x = vdupq_n_f32(88.37626_f32);
+    let xc = vmaxq_f32(vminq_f32(x, max_x), min_x);
+
+    let inv_ln2 = vdupq_n_f32(1.4426950408889634_f32);
+    let ln2_hi = vdupq_n_f32(0.693145751953125_f32);
+    let ln2_lo = vdupq_n_f32(1.428606765330187e-6_f32);
+
+    let n = vrndnq_f32(vmulq_f32(xc, inv_ln2));
+    let r = vfmsq_f32(vfmsq_f32(xc, n, ln2_hi), n, ln2_lo);
+
+    let one = vdupq_n_f32(1.0);
+    let mut p = vfmaq_f32(vdupq_n_f32(0.0083333338_f32), vdupq_n_f32(0.0013888889_f32), r);
+    p = vfmaq_f32(vdupq_n_f32(0.0416666679_f32), p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.1666666716_f32), p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5_f32), p, r);
+    p = vfmaq_f32(one, p, r);
+    p = vfmaq_f32(one, p, r);
+
+    let ni = vcvtq_s32_f32(n);
+    let pow2n = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(ni, vdupq_n_s32(127))));
+    let res = vmulq_f32(p, pow2n);
+    let underflow_guarded = vbslq_f32(vcgtq_f32(x, min_x), res, vdupq_n_f32(0.0));
+    let is_valid = vceqq_f32(x, x);
+    vbslq_f32(is_valid, underflow_guarded, x)
+}
+
+/// Vectorized `out[i] = input[i].exp()` using 4-way unrolled pure-NEON `< 1 ULP` `fast_exp_f32x4`
+/// on `aarch64` (zero FFI, zero crates) with portable scalar fallback on other platforms.
+#[inline]
+pub fn exp_slice_f32(input: &[f32], out: &mut [f32]) {
+    assert_eq!(input.len(), out.len(), "exp_slice_f32 length mismatch");
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let n = input.len();
+        let n_vec16 = n & !15;
+        let n_vec4 = n & !3;
+        let ip = input.as_ptr();
+        let op = out.as_mut_ptr();
+        // SAFETY: `input.len() == out.len() == n`, `n_vec16 <= n_vec4 <= n`, disjoint borrows,
+        // AdvSIMD/NEON mandatory on `aarch64`.
+        unsafe {
+            let mut i = 0usize;
+            while i < n_vec16 {
+                let e0 = fast_exp_f32x4(vld1q_f32(ip.add(i)));
+                let e1 = fast_exp_f32x4(vld1q_f32(ip.add(i + 4)));
+                let e2 = fast_exp_f32x4(vld1q_f32(ip.add(i + 8)));
+                let e3 = fast_exp_f32x4(vld1q_f32(ip.add(i + 12)));
+                vst1q_f32(op.add(i), e0);
+                vst1q_f32(op.add(i + 4), e1);
+                vst1q_f32(op.add(i + 8), e2);
+                vst1q_f32(op.add(i + 12), e3);
+                i += 16;
+            }
+            while i < n_vec4 {
+                vst1q_f32(op.add(i), fast_exp_f32x4(vld1q_f32(ip.add(i))));
+                i += 4;
+            }
+            while i < n {
+                *op.add(i) = (*ip.add(i)).exp();
+                i += 1;
+            }
+        }
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    for (dst, &src) in out.iter_mut().zip(input.iter()) {
+        *dst = src.exp();
+    }
+}
+
+/// Fused in-place numerically stable row-wise softmax on row-major `mat [rows, cols]`.
+/// On `aarch64`, runs in-register 4-way unrolled NEON `max` -> `exp(x - max)` + `sum` -> `inv_sum`
+/// scale with ZERO extra scratch buffer and ZERO FFI overhead.
+#[inline]
+pub fn softmax_rows_inplace_f32(mat: &mut [f32], rows: usize, cols: usize) {
+    assert_eq!(
+        mat.len(),
+        rows.checked_mul(cols).expect("softmax matrix size overflow"),
+        "softmax matrix length mismatch"
+    );
+    if rows == 0 || cols == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let c_vec16 = cols & !15;
+        let c_vec4 = cols & !3;
+        let mp = mat.as_mut_ptr();
+        // SAFETY: `mat.len() == rows * cols`, `c_vec16 <= c_vec4 <= cols`, AdvSIMD/NEON mandatory on `aarch64`.
+        unsafe {
+            for r in 0..rows {
+                let rp = mp.add(r * cols);
+                // 1. Row max
+                let mut m0 = vdupq_n_f32(f32::NEG_INFINITY);
+                let mut m1 = vdupq_n_f32(f32::NEG_INFINITY);
+                let mut m2 = vdupq_n_f32(f32::NEG_INFINITY);
+                let mut m3 = vdupq_n_f32(f32::NEG_INFINITY);
+                let mut i = 0usize;
+                while i < c_vec16 {
+                    m0 = vmaxq_f32(m0, vld1q_f32(rp.add(i)));
+                    m1 = vmaxq_f32(m1, vld1q_f32(rp.add(i + 4)));
+                    m2 = vmaxq_f32(m2, vld1q_f32(rp.add(i + 8)));
+                    m3 = vmaxq_f32(m3, vld1q_f32(rp.add(i + 12)));
+                    i += 16;
+                }
+                let mut mv = vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3));
+                while i < c_vec4 {
+                    mv = vmaxq_f32(mv, vld1q_f32(rp.add(i)));
+                    i += 4;
+                }
+                let mut max_score = vmaxvq_f32(mv);
+                while i < cols {
+                    let v = *rp.add(i);
+                    if v > max_score {
+                        max_score = v;
+                    }
+                    i += 1;
+                }
+
+                // 2. In-place `exp(x - max)` + sum accumulation in registers
+                let max_v = vdupq_n_f32(max_score);
+                let mut s0 = vdupq_n_f32(0.0);
+                let mut s1 = vdupq_n_f32(0.0);
+                let mut s2 = vdupq_n_f32(0.0);
+                let mut s3 = vdupq_n_f32(0.0);
+                i = 0;
+                while i < c_vec16 {
+                    let e0 = fast_exp_f32x4(vsubq_f32(vld1q_f32(rp.add(i)), max_v));
+                    let e1 = fast_exp_f32x4(vsubq_f32(vld1q_f32(rp.add(i + 4)), max_v));
+                    let e2 = fast_exp_f32x4(vsubq_f32(vld1q_f32(rp.add(i + 8)), max_v));
+                    let e3 = fast_exp_f32x4(vsubq_f32(vld1q_f32(rp.add(i + 12)), max_v));
+                    vst1q_f32(rp.add(i), e0);
+                    vst1q_f32(rp.add(i + 4), e1);
+                    vst1q_f32(rp.add(i + 8), e2);
+                    vst1q_f32(rp.add(i + 12), e3);
+                    s0 = vaddq_f32(s0, e0);
+                    s1 = vaddq_f32(s1, e1);
+                    s2 = vaddq_f32(s2, e2);
+                    s3 = vaddq_f32(s3, e3);
+                    i += 16;
+                }
+                let mut sv = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+                while i < c_vec4 {
+                    let e0 = fast_exp_f32x4(vsubq_f32(vld1q_f32(rp.add(i)), max_v));
+                    vst1q_f32(rp.add(i), e0);
+                    sv = vaddq_f32(sv, e0);
+                    i += 4;
+                }
+                let mut sum_exp = vaddvq_f32(sv);
+                while i < cols {
+                    let w = (*rp.add(i) - max_score).exp();
+                    *rp.add(i) = w;
+                    sum_exp += w;
+                    i += 1;
+                }
+
+                // 3. Scale by `1 / sum_exp`
+                let inv_sum = 1.0f32 / sum_exp.max(1e-20);
+                let inv_v = vdupq_n_f32(inv_sum);
+                i = 0;
+                while i < c_vec16 {
+                    vst1q_f32(rp.add(i), vmulq_f32(vld1q_f32(rp.add(i)), inv_v));
+                    vst1q_f32(rp.add(i + 4), vmulq_f32(vld1q_f32(rp.add(i + 4)), inv_v));
+                    vst1q_f32(rp.add(i + 8), vmulq_f32(vld1q_f32(rp.add(i + 8)), inv_v));
+                    vst1q_f32(rp.add(i + 12), vmulq_f32(vld1q_f32(rp.add(i + 12)), inv_v));
+                    i += 16;
+                }
+                while i < c_vec4 {
+                    vst1q_f32(rp.add(i), vmulq_f32(vld1q_f32(rp.add(i)), inv_v));
+                    i += 4;
+                }
+                while i < cols {
+                    *rp.add(i) *= inv_sum;
+                    i += 1;
+                }
+            }
+        }
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    for r in 0..rows {
+        let row = &mut mat[r * cols..(r + 1) * cols];
+        let mut max_score = f32::NEG_INFINITY;
+        for &v in row.iter() {
+            if v > max_score {
+                max_score = v;
+            }
+        }
+        let mut sum_exp = 0.0f32;
+        for v in row.iter_mut() {
+            let w = (*v - max_score).exp();
+            *v = w;
+            sum_exp += w;
+        }
+        let inv_sum = 1.0f32 / sum_exp.max(1e-20);
+        for v in row.iter_mut() {
+            *v *= inv_sum;
+        }
+    }
+}
+
+/// Vectorized in-place exact tanh-approximated GELU matching PyTorch `F.gelu(x, approximate="tanh")`:
+/// Uses the exact algebraic identity `0.5 * x * (1 + tanh(u)) == x / (1 + exp(-2u))` where
+/// `u = sqrt(2/pi) * (x + 0.044715 * x^3)`, executed via 4-way unrolled pure-NEON `fast_exp_f32x4`
+/// on `aarch64` (zero `tanhf`, zero FFI, `< 1e-6` accuracy).
+#[inline]
+pub fn gelu_tanh_inplace(buf: &mut [f32]) {
+    const SQRT_2_OVER_PI: f32 = 0.7978845608_f32;
+    const NEG_2_SQRT_2_OVER_PI: f32 = -1.5957691216_f32;
+    const COEFF: f32 = 0.044715_f32;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let n = buf.len();
+        let n_vec16 = n & !15;
+        let n_vec4 = n & !3;
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: `n_vec16 <= n_vec4 <= n == buf.len()`, AdvSIMD/NEON mandatory on `aarch64`.
+        unsafe {
+            let k_neg2 = vdupq_n_f32(NEG_2_SQRT_2_OVER_PI);
+            let k_c = vdupq_n_f32(COEFF);
+            let one = vdupq_n_f32(1.0);
+            let mut i = 0usize;
+            while i < n_vec16 {
+                let x0 = vld1q_f32(ptr.add(i));
+                let x1 = vld1q_f32(ptr.add(i + 4));
+                let x2 = vld1q_f32(ptr.add(i + 8));
+                let x3 = vld1q_f32(ptr.add(i + 12));
+
+                let u0 = vmulq_f32(k_neg2, vfmaq_f32(x0, k_c, vmulq_f32(vmulq_f32(x0, x0), x0)));
+                let u1 = vmulq_f32(k_neg2, vfmaq_f32(x1, k_c, vmulq_f32(vmulq_f32(x1, x1), x1)));
+                let u2 = vmulq_f32(k_neg2, vfmaq_f32(x2, k_c, vmulq_f32(vmulq_f32(x2, x2), x2)));
+                let u3 = vmulq_f32(k_neg2, vfmaq_f32(x3, k_c, vmulq_f32(vmulq_f32(x3, x3), x3)));
+
+                let e0 = fast_exp_f32x4(u0);
+                let e1 = fast_exp_f32x4(u1);
+                let e2 = fast_exp_f32x4(u2);
+                let e3 = fast_exp_f32x4(u3);
+
+                vst1q_f32(ptr.add(i), vdivq_f32(x0, vaddq_f32(one, e0)));
+                vst1q_f32(ptr.add(i + 4), vdivq_f32(x1, vaddq_f32(one, e1)));
+                vst1q_f32(ptr.add(i + 8), vdivq_f32(x2, vaddq_f32(one, e2)));
+                vst1q_f32(ptr.add(i + 12), vdivq_f32(x3, vaddq_f32(one, e3)));
+                i += 16;
+            }
+            while i < n_vec4 {
+                let x0 = vld1q_f32(ptr.add(i));
+                let u0 = vmulq_f32(k_neg2, vfmaq_f32(x0, k_c, vmulq_f32(vmulq_f32(x0, x0), x0)));
+                let e0 = fast_exp_f32x4(u0);
+                vst1q_f32(ptr.add(i), vdivq_f32(x0, vaddq_f32(one, e0)));
+                i += 4;
+            }
+            while i < n {
+                let x = *ptr.add(i);
+                *ptr.add(i) = 0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + COEFF * x * x * x)).tanh());
+                i += 1;
+            }
+        }
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    for v in buf.iter_mut() {
+        let x = *v;
+        *v = 0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + COEFF * x * x * x)).tanh());
+    }
+}
+
+#[cfg(target_os = "macos")]
+const CBLAS_ROW_MAJOR: i32 = 101;
+#[cfg(target_os = "macos")]
+const CBLAS_NO_TRANS: i32 = 111;
+#[cfg(target_os = "macos")]
+const CBLAS_TRANS: i32 = 112;
+#[cfg(target_os = "macos")]
+const AMX_MIN_MACS: usize = 65_536;
+
+/// Add row bias `bias [cols]` in place to every row of row-major `out [rows, cols]`.
+#[cfg(target_os = "macos")]
+#[inline]
+fn add_bias_rows_inplace(out: &mut [f32], bias: &[f32], rows: usize, cols: usize) {
+    debug_assert_eq!(bias.len(), cols);
+    debug_assert_eq!(out.len(), rows * cols);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let c_vec16 = cols & !15;
+        let c_vec4 = cols & !3;
+        let bp = bias.as_ptr();
+        let op = out.as_mut_ptr();
+        // SAFETY: Caller verified `bias.len() == cols` and `out.len() == rows * cols`.
+        // AdvSIMD/NEON is architecturally mandatory on `aarch64`; `vld1q_f32`/`vst1q_f32`
+        // require only `f32` alignment. Every offset stays strictly within `0..cols` and `0..rows*cols`.
+        // Rust borrow rules guarantee `out` does not alias `bias`.
+        unsafe {
+            for r in 0..rows {
+                let dst = op.add(r * cols);
+                let mut c = 0usize;
+                while c < c_vec16 {
+                    vst1q_f32(dst.add(c), vaddq_f32(vld1q_f32(dst.add(c)), vld1q_f32(bp.add(c))));
+                    vst1q_f32(
+                        dst.add(c + 4),
+                        vaddq_f32(vld1q_f32(dst.add(c + 4)), vld1q_f32(bp.add(c + 4))),
+                    );
+                    vst1q_f32(
+                        dst.add(c + 8),
+                        vaddq_f32(vld1q_f32(dst.add(c + 8)), vld1q_f32(bp.add(c + 8))),
+                    );
+                    vst1q_f32(
+                        dst.add(c + 12),
+                        vaddq_f32(vld1q_f32(dst.add(c + 12)), vld1q_f32(bp.add(c + 12))),
+                    );
+                    c += 16;
+                }
+                while c < c_vec4 {
+                    vst1q_f32(dst.add(c), vaddq_f32(vld1q_f32(dst.add(c)), vld1q_f32(bp.add(c))));
+                    c += 4;
+                }
+                while c < cols {
+                    *dst.add(c) += *bp.add(c);
+                    c += 1;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for r in 0..rows {
+            let row = &mut out[r * cols..(r + 1) * cols];
+            for c in 0..cols {
+                row[c] += bias[c];
+            }
+        }
+    }
+}
+
+/// Zero-crate Apple Silicon AMX row-major GEMM `C [m, n] = alpha * (A [m, k] @ B^T [k, n])`
+/// where `B` is stored row-major as `[n, k]`. Returns `true` if dispatched to AMX, `false`
+/// on non-macOS platforms or when problem size is below the AMX dispatch threshold.
+#[inline]
+pub fn try_amx_gemm_nt_f32(
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    c: &mut [f32],
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if m == 0
+            || n < 16
+            || k < 16
+            || m.saturating_mul(n).saturating_mul(k) < AMX_MIN_MACS
+        {
+            return false;
+        }
+        let (Some(a_len), Some(b_len), Some(c_len)) =
+            (m.checked_mul(k), n.checked_mul(k), m.checked_mul(n))
+        else {
+            return false;
+        };
+        if a.len() != a_len || b.len() != b_len || c.len() != c_len {
+            return false;
+        }
+        let (Ok(m_i), Ok(n_i), Ok(k_i)) =
+            (i32::try_from(m), i32::try_from(n), i32::try_from(k))
+        else {
+            return false;
+        };
+
+        // SAFETY:
+        // - `m_i >= 1`, `n_i >= 16`, `k_i >= 16`, and all fit in `1..=i32::MAX`.
+        // - For `CblasRowMajor` with `trans_a = NoTrans` and `trans_b = Trans`:
+        //   `A` has shape `[m, k]` (`lda = k_i >= k`), `B` has shape `[n, k]` (`ldb = k_i >= k`),
+        //   and `C` has shape `[m, n]` (`ldc = n_i >= n`).
+        // - Exact slice lengths `a.len() == m*k`, `b.len() == n*k`, `c.len() == m*n` were verified
+        //   above with overflow-checked multiplication; `beta == 0.0` overwrites `c` cleanly, and
+        //   Rust aliasing guarantees `c` does not overlap `a` or `b`.
+        unsafe {
+            accelerate_cblas_sgemm(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_TRANS,
+                m_i,
+                n_i,
+                k_i,
+                alpha,
+                a.as_ptr(),
+                k_i,
+                b.as_ptr(),
+                k_i,
+                0.0,
+                c.as_mut_ptr(),
+                n_i,
+            );
+        }
+        true
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (a, b, m, n, k, alpha, c);
+        false
+    }
+}
+
+/// Zero-crate Apple Silicon AMX row-major GEMM `C [m, n] = alpha * (A [m, k] @ B [k, n])`.
+/// Returns `true` if dispatched to AMX, `false` on non-macOS platforms or when problem size
+/// is below the AMX dispatch threshold.
+#[inline]
+pub fn try_amx_gemm_nn_f32(
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    c: &mut [f32],
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if m == 0
+            || n < 16
+            || k < 16
+            || m.saturating_mul(n).saturating_mul(k) < AMX_MIN_MACS
+        {
+            return false;
+        }
+        let (Some(a_len), Some(b_len), Some(c_len)) =
+            (m.checked_mul(k), k.checked_mul(n), m.checked_mul(n))
+        else {
+            return false;
+        };
+        if a.len() != a_len || b.len() != b_len || c.len() != c_len {
+            return false;
+        }
+        let (Ok(m_i), Ok(n_i), Ok(k_i)) =
+            (i32::try_from(m), i32::try_from(n), i32::try_from(k))
+        else {
+            return false;
+        };
+
+        // SAFETY:
+        // - `m_i >= 1`, `n_i >= 16`, `k_i >= 16`, and all fit in `1..=i32::MAX`.
+        // - For `CblasRowMajor` with `trans_a = NoTrans` and `trans_b = NoTrans`:
+        //   `A` has shape `[m, k]` (`lda = k_i >= k`), `B` has shape `[k, n]` (`ldb = n_i >= n`),
+        //   and `C` has shape `[m, n]` (`ldc = n_i >= n`).
+        // - Exact slice lengths `a.len() == m*k`, `b.len() == k*n`, `c.len() == m*n` were verified
+        //   above with overflow-checked multiplication; `beta == 0.0` overwrites `c` cleanly, and
+        //   Rust aliasing guarantees `c` does not overlap `a` or `b`.
+        unsafe {
+            accelerate_cblas_sgemm(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_NO_TRANS,
+                m_i,
+                n_i,
+                k_i,
+                alpha,
+                a.as_ptr(),
+                k_i,
+                b.as_ptr(),
+                n_i,
+                0.0,
+                c.as_mut_ptr(),
+                n_i,
+            );
+        }
+        true
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (a, b, m, n, k, alpha, c);
+        false
+    }
+}
+
+/// Zero-crate Apple Silicon AMX linear projection:
+/// `out [t_frames, out_f] = x [t_frames, in_f] @ weight^T [in_f, out_f] + bias [out_f]`.
+/// Returns `true` if executed on AMX, `false` on non-macOS or below the AMX threshold.
+#[inline]
+pub fn try_amx_linear_frame_major_f32(
+    x: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    t_frames: usize,
+    in_f: usize,
+    out_f: usize,
+    out: &mut [f32],
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if bias.len() != out_f {
+            return false;
+        }
+        if !try_amx_gemm_nt_f32(x, weight, t_frames, out_f, in_f, 1.0, out) {
+            return false;
+        }
+        add_bias_rows_inplace(out, bias, t_frames, out_f);
+        true
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (x, weight, bias, t_frames, in_f, out_f, out);
+        false
     }
 }
 
@@ -1647,6 +2244,10 @@ pub fn linear_frame_major_f32(
         return;
     }
 
+    if try_amx_linear_frame_major_f32(x, w, b, t_frames, k, m, out) {
+        return;
+    }
+
     let n_strips = m.div_ceil(8);
     let n_threads = linear_thread_count(t_frames, k, m);
     let strip_len = k.checked_mul(8).expect("linear strip size overflow");
@@ -1892,10 +2493,276 @@ mod tests {
                 err_unpacked < 1e-4,
                 "unpacked OC8 GEMM mismatch for ({t}, {k}, {m}): max_err={err_unpacked}"
             );
+            if cfg!(target_os = "macos") {
+                assert!(
+                    err_bit < 1e-4,
+                    "packed OC8 vs AMX/unpacked GEMM diverged for ({t}, {k}, {m}): max_err={err_bit}"
+                );
+            } else {
+                assert!(
+                    err_bit == 0.0,
+                    "packed vs unpacked OC8 GEMM diverged for ({t}, {k}, {m}): max_err={err_bit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_amx_linear_gemm_nt_and_nn_vs_scalar() {
+        let mut rng = Rng::new(0xA41C_2026);
+
+        // Below-threshold and malformed-length guards must return `false` cleanly.
+        let small_a = vec![1.0f32; 4 * 16];
+        let small_b = vec![1.0f32; 16 * 16];
+        let mut small_c = vec![0.0f32; 4 * 16];
+        assert!(!try_amx_gemm_nt_f32(&small_a, &small_b, 4, 16, 16, 1.0, &mut small_c));
+        assert!(!try_amx_gemm_nn_f32(&small_a, &small_b, 4, 16, 16, 1.0, &mut small_c));
+        assert!(!try_amx_linear_frame_major_f32(
+            &small_a,
+            &small_b,
+            &vec![0.0f32; 16],
+            4,
+            16,
+            16,
+            &mut small_c
+        ));
+        // Mismatched slice lengths above threshold must return `false` without UB.
+        let bad_a = vec![0.0f32; 10];
+        let ok_b = vec![0.0f32; 64 * 64];
+        let mut ok_c = vec![0.0f32; 64 * 64];
+        assert!(!try_amx_gemm_nt_f32(&bad_a, &ok_b, 64, 64, 64, 1.0, &mut ok_c));
+        assert!(!try_amx_gemm_nn_f32(&bad_a, &ok_b, 64, 64, 64, 1.0, &mut ok_c));
+        assert!(!try_amx_gemm_nt_f32(&[], &ok_b, 0, 64, 64, 1.0, &mut []));
+        assert!(!try_amx_gemm_nn_f32(&[], &ok_b, 0, 64, 64, 1.0, &mut []));
+
+        // Parity across odd and even production & stress shapes (>= 65_536 MACs),
+        // explicitly including streaming head `m = 1` and `m = 2`!
+        let shapes = [
+            (1usize, 2052usize, 384usize, 1.0f32), // StreamingVocos head emit_count=1
+            (2, 2052, 384, 1.0),                   // StreamingVocos head emit_count=2
+            (1, 257, 257, 0.25),                   // odd m=1 above AMX_MIN_MACS
+            (16, 64, 64, 1.0),
+            (19, 203, 17, 0.125),     // all odd dims, scaled alpha
+            (69, 133, 131, 1.0),      // odd Conformer-like
+            (170, 768, 256, 1.0),     // VOXFLOW2 qkv_proj / ffn_w1
+            (170, 170, 64, 0.125),    // VOXFLOW2 attention Q @ K^T
+            (170, 64, 170, 1.0),      // VOXFLOW2 attention P @ V
+            (170, 1152, 384, 1.0),    // VOXVOC02 pwconv1
+            (170, 384, 574, 1.0),     // VOXVOC02 embed_conv
+        ];
+
+        for (m, n, k, alpha) in shapes {
+            let a: Vec<f32> = (0..m * k).map(|_| rng.randn() * 0.25).collect();
+            let b_nt: Vec<f32> = (0..n * k).map(|_| rng.randn() * 0.15).collect();
+            let b_nn: Vec<f32> = (0..k * n).map(|_| rng.randn() * 0.15).collect();
+            let bias: Vec<f32> = (0..n).map(|_| rng.randn() * 0.05).collect();
+
+            // 1. gemm_nt: C = alpha * A @ B_nt^T
+            let mut ref_nt = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut s = 0.0f32;
+                    for p in 0..k {
+                        s += a[r * k + p] * b_nt[c * k + p];
+                    }
+                    ref_nt[r * n + c] = alpha * s;
+                }
+            }
+            let mut got_nt = vec![0.0f32; m * n];
+            let ran_nt = try_amx_gemm_nt_f32(&a, &b_nt, m, n, k, alpha, &mut got_nt);
+            if cfg!(target_os = "macos") {
+                assert!(ran_nt, "expected AMX gemm_nt dispatch for ({m}, {n}, {k})");
+                let err = ref_nt
+                    .iter()
+                    .zip(got_nt.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    err <= 1e-4,
+                    "AMX gemm_nt mismatch for ({m}, {n}, {k}): max_abs_diff={err}"
+                );
+            } else {
+                assert!(!ran_nt);
+            }
+
+            // 2. gemm_nn: C = alpha * A @ B_nn
+            let mut ref_nn = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut s = 0.0f32;
+                    for p in 0..k {
+                        s += a[r * k + p] * b_nn[p * n + c];
+                    }
+                    ref_nn[r * n + c] = alpha * s;
+                }
+            }
+            let mut got_nn = vec![0.0f32; m * n];
+            let ran_nn = try_amx_gemm_nn_f32(&a, &b_nn, m, n, k, alpha, &mut got_nn);
+            if cfg!(target_os = "macos") {
+                assert!(ran_nn, "expected AMX gemm_nn dispatch for ({m}, {n}, {k})");
+                let err = ref_nn
+                    .iter()
+                    .zip(got_nn.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    err <= 1e-4,
+                    "AMX gemm_nn mismatch for ({m}, {n}, {k}): max_abs_diff={err}"
+                );
+            } else {
+                assert!(!ran_nn);
+            }
+
+            // 3. linear: C = A @ B_nt^T + bias
+            let mut ref_lin = vec![0.0f32; m * n];
+            linear_scalar_4frame_f32(&b_nt, &bias, &a, m, k, n, &mut ref_lin);
+            let mut got_lin = vec![0.0f32; m * n];
+            let ran_lin = try_amx_linear_frame_major_f32(&a, &b_nt, &bias, m, k, n, &mut got_lin);
+            if cfg!(target_os = "macos") {
+                assert!(ran_lin, "expected AMX linear dispatch for ({m}, {n}, {k})");
+                let err = ref_lin
+                    .iter()
+                    .zip(got_lin.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    err <= 1e-4,
+                    "AMX linear mismatch for ({m}, {n}, {k}): max_abs_diff={err}"
+                );
+            } else {
+                assert!(!ran_lin);
+            }
+        }
+    }
+
+    #[test]
+    fn test_neon_gelu_silu_exp_softmax_parity() {
+        let mut xs = Vec::with_capacity(4117);
+        for i in 0..4100 {
+            xs.push(-20.0 + 40.0 * (i as f32) / 4099.0);
+        }
+        xs.extend_from_slice(&[-100.0, -88.0, -87.3, -50.0, -1e-6, 0.0, 1e-6, 10.0, 50.0, 80.0, 100.0]);
+        // Odd length (`4111`) exercises 16-wide + 4-wide + scalar tails.
+        let mut got_gelu = xs.clone();
+        gelu_tanh_inplace(&mut got_gelu);
+        for (&x, &g) in xs.iter().zip(got_gelu.iter()) {
+            let xd = x as f64;
+            let ref_g = (0.5 * xd * (1.0 + (0.7978845608_f64 * (xd + 0.044715_f64 * xd * xd * xd)).tanh())) as f32;
             assert!(
-                err_bit == 0.0,
-                "packed vs unpacked OC8 GEMM diverged for ({t}, {k}, {m}): max_err={err_bit}"
+                g.is_finite() && (g - ref_g).abs() <= 1e-5 * ref_g.abs().max(1.0),
+                "gelu_tanh mismatch at x={x}: got={g}, ref={ref_g}"
             );
+        }
+
+        let mut got_silu = xs.clone();
+        silu_inplace(&mut got_silu);
+        for (&x, &s) in xs.iter().zip(got_silu.iter()) {
+            let xd = x as f64;
+            let ref_s = (xd / (1.0 + (-xd).exp())) as f32;
+            assert!(
+                s.is_finite() && (s - ref_s).abs() <= 1e-5 * ref_s.abs().max(1.0),
+                "silu mismatch at x={x}: got={s}, ref={ref_s}"
+            );
+        }
+
+        let exp_xs: Vec<f32> = (-120..=120).map(|i| (i as f32) * 0.5).collect();
+        let mut got_exp = vec![0.0f32; exp_xs.len()];
+        exp_slice_f32(&exp_xs, &mut got_exp);
+        for (&x, &e) in exp_xs.iter().zip(got_exp.iter()) {
+            let ref_e = x.exp();
+            if ref_e.is_finite() && ref_e > 1e-35 {
+                let rel = (e - ref_e).abs() / ref_e.max(1e-30);
+                assert!(rel < 2e-6, "exp_slice mismatch at x={x}: got={e}, ref={ref_e}, rel={rel}");
+            }
+        }
+
+        // Softmax row parity across odd cols
+        let mut rng = Rng::new(9876);
+        let (rows, cols) = (17usize, 173usize);
+        let mut mat: Vec<f32> = (0..rows * cols).map(|_| rng.randn() * 3.0).collect();
+        let mut ref_mat = mat.clone();
+        for r in 0..rows {
+            let row = &mut ref_mat[r * cols..(r + 1) * cols];
+            let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut s = 0.0f64;
+            for v in row.iter_mut() {
+                let w = ((*v - m) as f64).exp();
+                *v = w as f32;
+                s += w;
+            }
+            for v in row.iter_mut() {
+                *v = ((*v as f64) / s) as f32;
+            }
+        }
+        softmax_rows_inplace_f32(&mut mat, rows, cols);
+        let max_err = mat
+            .iter()
+            .zip(ref_mat.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-6, "softmax_rows_inplace_f32 max_err={max_err}");
+    }
+
+    #[test]
+    fn test_fast_exp_f32x4_nan_propagation() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let in0 = [f32::NAN, 0.0f32, -100.0f32, 1.0f32];
+            let mut out0 = [0.0f32; 4];
+            // SAFETY: AdvSIMD/NEON mandatory on `aarch64`; arrays have exact length 4.
+            unsafe {
+                vst1q_f32(out0.as_mut_ptr(), fast_exp_f32x4(vld1q_f32(in0.as_ptr())));
+            }
+            assert!(out0[0].is_nan(), "fast_exp_f32x4(NaN) must return NaN, got {}", out0[0]);
+            assert!((out0[1] - 1.0).abs() < 1e-6, "exp(0) mismatch: {}", out0[1]);
+            assert_eq!(out0[2], 0.0, "exp(-100) should underflow to 0.0, got {}", out0[2]);
+            assert!(
+                (out0[3] - std::f32::consts::E).abs() < 1e-6,
+                "exp(1) mismatch: {}",
+                out0[3]
+            );
+
+            let in1 = [-f32::NAN, f32::NEG_INFINITY, -1.0f32, f32::NAN];
+            let mut out1 = [0.0f32; 4];
+            // SAFETY: AdvSIMD/NEON mandatory on `aarch64`; arrays have exact length 4.
+            unsafe {
+                vst1q_f32(out1.as_mut_ptr(), fast_exp_f32x4(vld1q_f32(in1.as_ptr())));
+            }
+            assert!(out1[0].is_nan(), "fast_exp_f32x4(-NaN) must return NaN, got {}", out1[0]);
+            assert_eq!(out1[1], 0.0, "exp(-Inf) must return 0.0, got {}", out1[1]);
+            assert!(
+                (out1[2] - (-1.0f32).exp()).abs() < 1e-6,
+                "exp(-1) mismatch: {}",
+                out1[2]
+            );
+            assert!(out1[3].is_nan(), "fast_exp_f32x4(NaN) lane 3 must return NaN, got {}", out1[3]);
+        }
+
+        // Verify public wrappers (`exp_slice_f32`, `silu_inplace`, `gelu_tanh_inplace`) also
+        // propagate NaN across 16-wide, 4-wide, and scalar tail positions.
+        let mut inp = vec![0.25f32; 21];
+        inp[0] = f32::NAN;
+        inp[7] = -f32::NAN;
+        inp[17] = f32::NAN;
+        inp[20] = f32::NAN;
+        let mut out = vec![0.0f32; inp.len()];
+        exp_slice_f32(&inp, &mut out);
+        for &idx in &[0usize, 7, 17, 20] {
+            assert!(out[idx].is_nan(), "exp_slice_f32 lost NaN at idx={idx}: {}", out[idx]);
+        }
+        assert!((out[1] - 0.25f32.exp()).abs() < 1e-6);
+
+        let mut s_buf = inp.clone();
+        silu_inplace(&mut s_buf);
+        for &idx in &[0usize, 7, 17, 20] {
+            assert!(s_buf[idx].is_nan(), "silu_inplace lost NaN at idx={idx}: {}", s_buf[idx]);
+        }
+
+        let mut g_buf = inp.clone();
+        gelu_tanh_inplace(&mut g_buf);
+        for &idx in &[0usize, 7, 17, 20] {
+            assert!(g_buf[idx].is_nan(), "gelu_tanh_inplace lost NaN at idx={idx}: {}", g_buf[idx]);
         }
     }
 }

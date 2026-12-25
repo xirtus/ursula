@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Ursula Breakthrough · 8-Stage Moonshot Review</title>
+<style>
+  :root {
+    --bg: #05070d; --panel: rgba(13, 19, 34, 0.82); --border: rgba(96, 206, 255, 0.18);
+    --text: #edf4ff; --muted: #8fa5c4; --cyan: #38e1ff; --mint: #3ef0b4; --violet: #a77bff; --amber: #ffbe55;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; color: var(--text); padding: 36px 24px 64px;
+    background:
+      radial-gradient(960px 540px at 12% -5%, rgba(56, 225, 255, 0.17), transparent 60%),
+      radial-gradient(880px 540px at 88% 8%, rgba(167, 123, 255, 0.16), transparent 62%), var(--bg);
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+  }
+  .wrap { max-width: 1140px; margin: 0 auto; }
+  header, section.card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 20px;
+    padding: 26px 30px; backdrop-filter: blur(18px); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+  }
+  section.card { margin-top: 22px; border-radius: 18px; padding: 22px 26px; }
+  .eyebrow { font: 700 11px/1 "SF Mono", ui-monospace, monospace; letter-spacing: 0.14em; text-transform: uppercase; color: var(--cyan); margin-bottom: 10px; }
+  h1 { margin: 0 0 8px; font-size: 30px; letter-spacing: -0.02em; }
+  h2 { margin: 0 0 12px; font-size: 18px; display: flex; align-items: center; gap: 10px; }
+  .subtitle { margin: 0; color: var(--muted); max-width: 840px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-top: 22px; }
+  .kpi { background: rgba(7, 11, 22, 0.78); border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 14px; padding: 14px 16px; }
+  .kpi .val { font: 700 24px/1.15 "SF Mono", ui-monospace, monospace; color: var(--mint); }
+  .kpi .lbl { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .badge { font: 700 10px/1 "SF Mono", ui-monospace, monospace; padding: 4px 9px; border-radius: 999px; background: rgba(62, 240, 180, 0.14); color: var(--mint); border: 1px solid rgba(62, 240, 180, 0.34); }
+  code { font: 12.5px/1.4 "SF Mono", ui-monospace, monospace; background: rgba(255, 255, 255, 0.07); padding: 2px 6px; border-radius: 6px; color: #b7eaff; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { padding: 9px 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); text-align: left; }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .num { font-family: "SF Mono", ui-monospace, monospace; text-align: right; }
+  svg { width: 100%; height: auto; display: block; }
+  footer { margin-top: 28px; color: var(--muted); font-size: 12.5px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="eyebrow">8-Stage Moonshot Pipeline · /moonshot → /maxvalue → /moonshot → /amok → /megawave → /cynic → /moonshot → /kintsugi</div>
+    <h1>Ursula Breakthrough — 11 ms AMX, 11.2 ms Live Streaming, 20 ms Hum-to-Sing &amp; 435 GFLOP/s Zero-Crate Rust</h1>
+    <p class="subtitle">
+      All 4 Wild Bets (<code>M-AMX</code>, <code>M-STREAM</code>, <code>M-SVC</code>, <code>M-MORPH</code>) crystallized cleanly with <strong>0 external Cargo crates</strong>,
+      all 6 Stage-6 Cynic blockers eliminated, <strong>7 new additive C-ABI exports</strong>, <strong>8 native MCP tools</strong>, and <strong>135/135 `--release` tests PASS</strong>.
+    </p>
+    <div class="kpis">
+      <div class="kpi"><div class="val">11.01 ms</div><div class="lbl">0.85s Note E2E Min (77.2× RT)</div></div>
+      <div class="kpi"><div class="val">435 GFLOP/s</div><div class="lbl">3.52s Phrase p50 (0 Crates)</div></div>
+      <div class="kpi"><div class="val">11.25 ms</div><div class="lbl">Streaming VOXVOC02 Live TTFA</div></div>
+      <div class="kpi"><div class="val">20 ms</div><div class="lbl">Studio /api/svc Resident FFI</div></div>
+      <div class="kpi"><div class="val">0.087 ms</div><div class="lbl">3s WAV16 Encode (383.9× Faster)</div></div>
+      <div class="kpi"><div class="val">135 / 135</div><div class="lbl">Rust Release Tests · 0 Warnings</div></div>
+    </div>
+  </header>
+
+  <section class="card">
+    <h2>42.7× End-to-End Speed Evolution on Apple M5 (<code>0.85s</code> Note &amp; <code>3.52s</code> Phrase) <span class="badge">0 CRATES</span></h2>
+    <svg viewBox="0 0 1040 210" role="img" aria-label="Ursula Speed Evolution">
+      <rect x="0" y="0" width="1040" height="210" rx="12" fill="rgba(7,11,22,0.75)"/>
+      <text x="235" y="48" fill="#ebf2fc" font-size="12.5" font-weight="600" text-anchor="end">Stage 2 Single-Thread (p50)</text>
+      <rect x="250" y="34" width="660" height="18" rx="5" fill="#ff6b8b" fill-opacity="0.72"/>
+      <text x="920" y="48" fill="#ffb6c8" font-family="SF Mono, monospace" font-size="11.5">611.8 ms (8.7 GFLOP/s)</text>
+
+      <text x="235" y="96" fill="#ebf2fc" font-size="12.5" font-weight="600" text-anchor="end">Stage 5 Packed 8×8 NEON+MT</text>
+      <rect x="250" y="82" width="97" height="18" rx="5" fill="#ffbe55" fill-opacity="0.82"/>
+      <text x="357" y="96" fill="#ffd995" font-family="SF Mono, monospace" font-size="11.5">89.7 ms p50 / 70.2 ms min (59.1 GFLOP/s)</text>
+
+      <text x="235" y="144" fill="#ebf2fc" font-size="12.5" font-weight="600" text-anchor="end">Stage 3 M-AMX + NEON</text>
+      <rect x="250" y="130" width="22" height="18" rx="5" fill="#38e1ff"/>
+      <text x="282" y="144" fill="#8ceeff" font-family="SF Mono, monospace" font-size="11.5">20.1 ms p50 / 15.9 ms min (263.7 GFLOP/s)</text>
+
+      <text x="235" y="190" fill="#ebf2fc" font-size="12.5" font-weight="700" text-anchor="end">Stage 7–8 AMX + Zero-Alloc Arena</text>
+      <rect x="250" y="176" width="16" height="18" rx="5" fill="#3ef0b4"/>
+      <text x="276" y="190" fill="#3ef0b4" font-family="SF Mono, monospace" font-size="12" font-weight="700">14.4 ms p50 / 11.01 ms min (368.3 GFLOP/s · 77.2× RT · 42.7× Faster!)</text>
+    </svg>
+  </section>
+
+  <section class="card">
+    <h2>4 Crystallized Wild Bets + 7 New C-ABI Exports <span class="badge">ZERO_GAP_SIGNOFF</span></h2>
+    <table>
+      <thead><tr><th>Bet</th><th>Engine / Surface</th><th>Key Verified Numbers</th></tr></thead>
+      <tbody>
+        <tr><td><code>M-AMX</code></td><td><code>nn.rs</code>, <code>vocos.rs</code>, <code>flow2.rs</code></td><td><code>cblas_sgemm$NEWLAPACK</code> (<code>0</code> crates, <code>m&gt;=1</code>), zero-alloc thread-local arenas, NEON HNM/GLU/DWConv, <code>fast_exp_f32x4</code> NaN soundness → <strong><code>11.01 ms</code> <code>T=170</code>, <code>48.66 ms</code> <code>T=704</code> (<code>435.0 GFLOP/s</code>)</strong>.</td></tr>
+        <tr><td><code>M-STREAM</code></td><td><code>vocos.rs</code>, <code>ffi.rs</code>, <code>ursula_ffi.h</code></td><td><code>StreamingVocosOwned</code> (<code>Arc</code>) + <code>ursula_stream_{create,push,flush,destroy}</code> → <strong><code>1.249 ms</code> compute, <code>11.249 ms</code> live TTFA, <code>-59.85 dB</code> seam residual, <code>CLEAN</code></strong>.</td></tr>
+        <tr><td><code>M-SVC</code></td><td><code>svc.rs</code>, <code>presets.rs</code>, <code>mcp.rs</code>, <code>ffi.rs</code>, <code>studio/</code></td><td>Exact <code>40..18000 Hz</code> HTK-Slaney 80-Mel + 4-thread <code>100 Hz</code> F0 (<code>6.28 ms</code>!) + <code>ursula svc</code> + MCP Tool #8 + <code>ursula_svc_pcm</code> + Studio <code>POST /api/svc</code> (<strong><code>20 ms</code> resident FFI, <code>CLEAN</code></strong>).</td></tr>
+        <tr><td><code>M-MORPH</code></td><td><code>flow2.rs</code>, <code>ffi.rs</code>, <code>studio/</code></td><td>Per-frame 2D bilinear vowel/speaker/pitch-bend morph + <code>ursula_engine_synthesize_pcm_v2_morph</code> + opt-in <code>#btnVowelXyMorph</code> + <code>ursula_pcm_to_wav16</code> (<strong><code>0.087 ms</code> WAV16, <code>23.4 ms</code> Studio warm FFI</strong>).</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <footer>Ursula 8-Stage Breakthrough Run · 0 External Rust Crates · 135/135 Release Tests · 20 C-ABI Exports · 8 MCP Tools · Signed 5.7 MB arm64 App</footer>
+</div>
+</body>
+</html>

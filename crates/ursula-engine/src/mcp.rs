@@ -1,13 +1,14 @@
 //! Zero-dependency Pure-Rust Native MCP (Model Context Protocol) JSON-RPC 2.0 stdio server.
 //!
 //! Exposes Ursula's real neural singing, preset vault, prompt-to-sliders compiler, `URSHELL1`
-//! instant voice-shell cloner, ECHOGRAM `E_ih` / `MPM-FFT` WAV verifier, and per-stage
-//! benchmark harness directly to AI agents over newline-delimited JSON-RPC 2.0 (`stdin`/`stdout`).
+//! instant voice-shell cloner, ECHOGRAM `E_ih` / `MPM-FFT` WAV verifier, zero-sample `M-SVC`
+//! hum-to-sing / voice-to-voice & hum-to-instrument transfer, and per-stage benchmark harness
+//! directly to AI agents over newline-delimited JSON-RPC 2.0 (`stdin`/`stdout`).
 //!
 //! Design invariants:
 //! - Strictly 0 external crates (uses only `std` and `crate::*` modules).
 //! - Strictly 0 `unsafe` code and 0 panics on malformed UTF-8, malformed JSON, or bad tool args.
-//! - Zero mocks or stubs: all 7 MCP tools invoke live `ursula_engine` modules end-to-end.
+//! - Zero mocks or stubs: all 8 MCP tools invoke live `ursula_engine` modules end-to-end.
 //! - Deterministic sorted-key compact JSON serialization (`crate::json::to_string_compact`) with
 //!   immediate `stdout.flush()` after every response line.
 
@@ -32,6 +33,7 @@ use crate::presets::{
     compile_prompt_to_sliders, PresetVault, SliderState, VoicePreset,
 };
 use crate::shell::{clone_shell_from_wav, load_shell};
+use crate::svc::{convert_audio_svc, SvcOptions};
 use crate::verify::verify_pcm_to_json;
 use crate::vocos::{
     VocoderCarrierMode, VoxVocosModel, FLAG_PHASE_MOD_NOISE, VOXVOC01_MAGIC, VOXVOC02_MAGIC,
@@ -755,6 +757,101 @@ fn build_tools_list_result() -> JsonValue {
             ],
             &[],
         ),
+        // 8. ursula_svc
+        build_tool_def(
+            "ursula_svc",
+            "Convert any input singing, humming, or instrument WAV through Ursula's zero-sample 48 kHz M-SVC HNM-Vocos vocoder (pitch/formant transfer, vocal or physical instrument carriers, URSHELL1/URSLORA1, prompt sliders, and physics sculpt) and return a live ECHOGRAM acoustic quality receipt.",
+            vec![
+                (
+                    "in_wav".to_string(),
+                    schema_prop(
+                        "string",
+                        "Path to the input mono or stereo WAV file (auto-mixed to mono and resampled to 48 kHz).",
+                    ),
+                ),
+                (
+                    "out_wav".to_string(),
+                    schema_prop(
+                        "string",
+                        "Destination path for the converted 48 kHz mono WAV file.",
+                    ),
+                ),
+                (
+                    "vocoder_path".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional explicit path to VOXVOC02/VOXVOC01 binary model (defaults to models/ursula_vocos_v2_48k.bin).",
+                    ),
+                ),
+                (
+                    "pitch_shift_st".to_string(),
+                    schema_prop(
+                        "number",
+                        "Optional F0 pitch shift in semitones in [-36.0, 36.0] (default 0.0).",
+                    ),
+                ),
+                (
+                    "formant_shift_st".to_string(),
+                    schema_prop(
+                        "number",
+                        "Optional vocal-tract formant warp in semitones (default 0.0).",
+                    ),
+                ),
+                (
+                    "carrier".to_string(),
+                    schema_enum_prop(
+                        "string",
+                        &["default", "flat", "lf", "brass", "bowed", "reed"],
+                        "Optional VOXVOC02 harmonic excitation carrier mode (vocal or hum-to-instrument transfer).",
+                    ),
+                ),
+                (
+                    "phase_mod_noise".to_string(),
+                    schema_prop(
+                        "boolean",
+                        "Enable VOXVOC02 glottal open-phase synchronous noise modulation (default false).",
+                    ),
+                ),
+                (
+                    "physics_preset".to_string(),
+                    schema_enum_prop(
+                        "string",
+                        &["vocal_silk", "operatic_ring", "breathy_intimate", "neutral"],
+                        "Optional post-vocoder physical acoustics sculpt preset.",
+                    ),
+                ),
+                (
+                    "shell_path".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional verified URSHELL1 .shell file path (applies sliders and zero-cost URSLORA1 weight fold).",
+                    ),
+                ),
+                (
+                    "prompt".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional natural-language style prompt stacked onto active sliders.",
+                    ),
+                ),
+                (
+                    "seed".to_string(),
+                    schema_prop(
+                        "integer",
+                        "Deterministic synthesis PRNG seed (default 42).",
+                    ),
+                ),
+                (
+                    "wav_format".to_string(),
+                    schema_enum_prop(
+                        "string",
+                        &["pcm16", "pcm24", "f32"],
+                        "Output WAV encoding format (default pcm16).",
+                    ),
+                ),
+            ],
+            &["in_wav", "out_wav"],
+        ),
     ];
 
     JsonValue::Object(vec![("tools".to_string(), JsonValue::Array(tools))])
@@ -804,6 +901,7 @@ fn handle_tools_call(id: JsonValue, params: Option<&JsonValue>) -> String {
         "ursula_sing" => tool_sing(args),
         "ursula_play_note" => tool_play_note(args),
         "ursula_bench" => tool_bench(args),
+        "ursula_svc" => call_ursula_svc(args),
         unknown => Err(ToolError::InvalidParams(format!(
             "Unknown tool '{unknown}'"
         ))),
@@ -2092,6 +2190,134 @@ fn tool_bench(args: &JsonValue) -> Result<String, ToolError> {
 }
 
 // ============================================================================
+// Tool 8: ursula_svc
+// ============================================================================
+
+fn call_ursula_svc(args: &JsonValue) -> Result<String, ToolError> {
+    let in_wav = req_str_arg(args, "in_wav")?;
+    let out_wav = req_str_arg(args, "out_wav")?;
+    let vocoder_path_opt = opt_str_arg(args, "vocoder_path")?;
+    let pitch_shift_st = opt_f32_arg(args, "pitch_shift_st")?.unwrap_or(0.0);
+    let formant_shift_st = opt_f32_arg(args, "formant_shift_st")?.unwrap_or(0.0);
+    let carrier_str_opt = opt_str_arg(args, "carrier")?;
+    let phase_mod_noise = opt_bool_arg(args, "phase_mod_noise", false)?;
+    let physics_preset_opt = opt_str_arg(args, "physics_preset")?;
+    let shell_path_opt = opt_str_arg(args, "shell_path")?;
+    let prompt_opt = opt_str_arg(args, "prompt")?;
+    let seed = opt_u64_arg(args, "seed")?.unwrap_or(42);
+    let wav_format_opt = opt_str_arg(args, "wav_format")?;
+
+    let carrier_mode = match carrier_str_opt {
+        Some(c) => VocoderCarrierMode::parse(c).map_err(ToolError::InvalidParams)?,
+        None => VocoderCarrierMode::ModelDefault,
+    };
+    if let Some(preset) = physics_preset_opt {
+        let _ = PhysicsSculptParams::from_preset(preset).map_err(ToolError::InvalidParams)?;
+    }
+    let wav_format = match wav_format_opt {
+        Some(fmt) => WavFormat::from_str_name(fmt).map_err(ToolError::InvalidParams)?,
+        None => WavFormat::Pcm16,
+    };
+
+    let wav_in = read_wav_all(in_wav).map_err(ToolError::Execution)?;
+    let mono_in = if wav_in.channels <= 1 {
+        wav_in.samples
+    } else {
+        wav_in.to_mono()
+    };
+
+    let vocoder_path = resolve_vocoder_path(vocoder_path_opt, None)?;
+    let voc_bytes = fs::read(&vocoder_path).map_err(|e| {
+        ToolError::Execution(format!(
+            "failed to read vocoder '{}': {e}",
+            vocoder_path.display()
+        ))
+    })?;
+    let vocoder = VoxVocosModel::from_bytes(&voc_bytes).map_err(ToolError::Execution)?;
+
+    let opts = SvcOptions {
+        pitch_shift_st,
+        formant_shift_st,
+        carrier_mode,
+        phase_mod_noise,
+        physics_preset: physics_preset_opt.map(ToString::to_string),
+        shell_path: shell_path_opt.map(ToString::to_string),
+        prompt: prompt_opt.map(ToString::to_string),
+        seed,
+    };
+
+    let res =
+        convert_audio_svc(&mono_in, wav_in.sample_rate, &vocoder, &opts).map_err(ToolError::Execution)?;
+    write_wav_mono_format(out_wav, &res.samples, res.sample_rate, wav_format)
+        .map_err(ToolError::Execution)?;
+
+    let quality_raw =
+        verify_pcm_to_json(&res.samples, res.sample_rate, 1).map_err(ToolError::Execution)?;
+    let quality = json::parse(&quality_raw).map_err(ToolError::Execution)?;
+
+    let dur_sec = (res.samples.len() as f64) / (res.sample_rate.max(1) as f64);
+    let rtf = (res.elapsed_ms * 1e-3) / dur_sec.max(1e-6);
+
+    let report = JsonValue::Object(vec![
+        ("ok".to_string(), JsonValue::Bool(true)),
+        ("in_wav".to_string(), JsonValue::String(in_wav.to_string())),
+        ("out_wav".to_string(), JsonValue::String(out_wav.to_string())),
+        (
+            "vocoder_path".to_string(),
+            JsonValue::String(vocoder_path.display().to_string()),
+        ),
+        (
+            "sample_rate".to_string(),
+            JsonValue::Number(res.sample_rate as f64),
+        ),
+        ("n_frames".to_string(), JsonValue::Number(res.n_frames as f64)),
+        ("duration_sec".to_string(), JsonValue::Number(round3(dur_sec))),
+        (
+            "wav_format".to_string(),
+            JsonValue::String(wav_format.as_str().to_string()),
+        ),
+        ("elapsed_ms".to_string(), JsonValue::Number(round3(res.elapsed_ms))),
+        ("mel_ms".to_string(), JsonValue::Number(round3(res.mel_ms))),
+        ("f0_ms".to_string(), JsonValue::Number(round3(res.f0_ms))),
+        ("vocode_ms".to_string(), JsonValue::Number(round3(res.vocode_ms))),
+        ("rtf".to_string(), JsonValue::Number(round3(rtf))),
+        (
+            "median_src_f0_hz".to_string(),
+            JsonValue::Number(round3(res.median_src_f0_hz as f64)),
+        ),
+        (
+            "median_dst_f0_hz".to_string(),
+            JsonValue::Number(round3(res.median_dst_f0_hz as f64)),
+        ),
+        (
+            "pitch_shift_st".to_string(),
+            JsonValue::Number(round4(pitch_shift_st)),
+        ),
+        (
+            "formant_shift_st".to_string(),
+            JsonValue::Number(round4(formant_shift_st)),
+        ),
+        (
+            "carrier".to_string(),
+            JsonValue::String(carrier_mode.as_str().to_string()),
+        ),
+        (
+            "phase_mod_noise".to_string(),
+            JsonValue::Bool(phase_mod_noise),
+        ),
+        (
+            "physics_preset".to_string(),
+            physics_preset_opt
+                .map(|p| JsonValue::String(p.to_string()))
+                .unwrap_or(JsonValue::Null),
+        ),
+        ("seed".to_string(), JsonValue::Number(seed as f64)),
+        ("quality".to_string(), quality),
+    ]);
+    Ok(json::to_string_compact(&report))
+}
+
+// ============================================================================
 // Self-Probe Unit Tests
 // ============================================================================
 
@@ -2191,14 +2417,14 @@ mod tests {
             Some(0)
         );
 
-        // 4. tools/list -> all 7 tools with complete inputSchema
+        // 4. tools/list -> all 8 tools with complete inputSchema
         let list_resp = call_and_parse(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
         let tools = list_resp
             .get("result")
             .and_then(|r| r.get("tools"))
             .and_then(JsonValue::as_array)
             .expect("tools array");
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
 
         let expected = [
             "ursula_presets",
@@ -2208,6 +2434,7 @@ mod tests {
             "ursula_sing",
             "ursula_play_note",
             "ursula_bench",
+            "ursula_svc",
         ];
         for name in expected {
             let tool = tools
@@ -2233,6 +2460,37 @@ mod tests {
                     .is_some(),
                 "tool '{name}' inputSchema must have properties object"
             );
+            if name == "ursula_svc" {
+                let req = schema
+                    .get("required")
+                    .and_then(JsonValue::as_array)
+                    .expect("ursula_svc required array");
+                let req_names: Vec<&str> = req.iter().filter_map(JsonValue::as_str).collect();
+                assert_eq!(req_names, vec!["in_wav", "out_wav"]);
+                let props = schema
+                    .get("properties")
+                    .and_then(JsonValue::as_object)
+                    .expect("ursula_svc properties");
+                for key in [
+                    "in_wav",
+                    "out_wav",
+                    "vocoder_path",
+                    "pitch_shift_st",
+                    "formant_shift_st",
+                    "carrier",
+                    "phase_mod_noise",
+                    "physics_preset",
+                    "shell_path",
+                    "prompt",
+                    "seed",
+                    "wav_format",
+                ] {
+                    assert!(
+                        props.iter().any(|(k, _)| k == key),
+                        "ursula_svc schema missing property '{key}'"
+                    );
+                }
+            }
         }
     }
 
@@ -2418,6 +2676,13 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"ursula_play_note","arguments":{"vowel":"aa","midi":60}}}"#,
             r#"{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"ursula_bench","arguments":{"iters":0}}}"#,
             r#"{"jsonrpc":"2.0","id":28,"method":"tools/call","params":"not_an_object"}"#,
+            r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"ursula_svc","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"ursula_svc","arguments":{"in_wav":"a.wav"}}}"#,
+            r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"ursula_svc","arguments":{"out_wav":"b.wav"}}}"#,
+            r#"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"ursula_svc","arguments":{"in_wav":"a.wav","out_wav":"b.wav","carrier":"kazoo"}}}"#,
+            r#"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"ursula_svc","arguments":{"in_wav":"a.wav","out_wav":"b.wav","physics_preset":"bogus_preset"}}}"#,
+            r#"{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"ursula_svc","arguments":{"in_wav":"a.wav","out_wav":"b.wav","wav_format":"mp3"}}}"#,
+            r#"{"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"ursula_svc","arguments":{"in_wav":"a.wav","out_wav":"b.wav","pitch_shift_st":"high"}}}"#,
         ] {
             let r = call_and_parse(req);
             assert_eq!(
@@ -2436,6 +2701,18 @@ mod tests {
         let (err_json, is_err) = extract_tool_payload(&missing_wav);
         assert!(is_err, "missing file should return isError=true");
         assert_eq!(err_json.get("ok").and_then(JsonValue::as_bool), Some(false));
+
+        // 5b. ursula_svc execution error on missing input WAV -> isError: true (no panic)
+        let missing_svc = call_and_parse(
+            r#"{"jsonrpc":"2.0","id":37,"method":"tools/call","params":{"name":"ursula_svc","arguments":{"in_wav":"/nonexistent/ursula_svc_missing.wav","out_wav":"/tmp/ursula_svc_never_written.wav","carrier":"brass","pitch_shift_st":5.0}}}"#,
+        );
+        let (svc_err_json, svc_is_err) = extract_tool_payload(&missing_svc);
+        assert!(svc_is_err, "ursula_svc missing input WAV should return isError=true");
+        assert_eq!(svc_err_json.get("ok").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(
+            svc_err_json.get("tool").and_then(JsonValue::as_str),
+            Some("ursula_svc")
+        );
 
         // 6. Full stdio framing test: invalid UTF-8 line + notification + ping + clean EOF
         let mut input = Vec::new();

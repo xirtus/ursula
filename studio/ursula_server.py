@@ -102,6 +102,7 @@ RETRO_FLOW_PATH = MODELS_DIR / "retro_vocalizer" / "vox_flow_human.bin"
 MAX_CACHED_RENDERS = 240
 RENDER_TIMEOUT_S = 120
 MAX_CLONE_WAV_BYTES = 15 * 1024 * 1024  # 15 MiB decoded WAV cap
+MAX_SVC_WAV_BYTES = 18 * 1024 * 1024  # 18 MiB decoded WAV cap (fits 24 MB HTTP body cap)
 SHELL_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 
 # Explicit synthesis policy defaults (TOP_NOTCH_QUALITY_PLAN.md §2.6, Phase 1 §4).
@@ -691,8 +692,15 @@ def pcm_buffer_to_wav_bytes(
     channels: int,
     *,
     gentle_normalize: bool = False,
+    ffi: Optional["ResidentUrsulaFFI"] = None,
+    use_rust_wav16: bool = True,
 ) -> bytes:
-    """Encode an interleaved f32 PCM C buffer directly into a 44-byte RIFF/WAVE PCM16 buffer in RAM."""
+    """Encode an interleaved f32 PCM C buffer directly into a 44-byte RIFF/WAVE PCM16 buffer in RAM.
+
+    When `libursula_engine.dylib` exports `ursula_pcm_to_wav16`, calls the zero-copy pure-Rust FFI
+    encoder directly (<0.3 ms vs ~13.5 ms Python sample loop), falling back to stdlib Python only
+    on older dylibs that lack the symbol.
+    """
     sr = int(sample_rate)
     ch = int(channels)
     count = int(sample_count)
@@ -706,6 +714,11 @@ def pcm_buffer_to_wav_bytes(
     if count == 0 or not samples_ptr:
         data_bytes = b""
     else:
+        if use_rust_wav16:
+            target_ffi = ffi if ffi is not None else _RESIDENT_FFI_SINGLETON
+            if target_ffi is not None and target_ffi.has_pcm_to_wav16:
+                return target_ffi.pcm_to_wav16_bytes(samples_ptr, count, sr, ch)
+
         raw_f32 = ctypes.string_at(samples_ptr, count * 4)
         f_arr = array.array("f")
         f_arr.frombytes(raw_f32)
@@ -810,6 +823,9 @@ class ResidentUrsulaFFI:
         self._version: Optional[str] = None
         self._available = False
         self._has_synthesize_v2 = False
+        self._has_synthesize_v2_morph = False
+        self._has_pcm_to_wav16 = False
+        self._has_svc_pcm = False
         self._has_verify_pcm_json = False
         self._default_sliders_cache: Optional[Dict[str, Any]] = None
 
@@ -942,6 +958,64 @@ class ResidentUrsulaFFI:
             verify_pcm.restype = ctypes.c_int32
             self._has_verify_pcm_json = True
 
+        # Stage-8 additive FFI symbols (gracefully optional via getattr for forward/backward ABI compat)
+        synth_v2_morph = getattr(lib, "ursula_engine_synthesize_pcm_v2_morph", None)
+        if synth_v2_morph is not None:
+            synth_v2_morph.argtypes = [
+                ctypes.c_void_p,                        # handle
+                ctypes.POINTER(UrsulaSynthOptions),     # opts_ptr
+                ctypes.c_int32,                         # has_vowel_xy
+                ctypes.c_float,                         # vx0
+                ctypes.c_float,                         # vy0
+                ctypes.c_int32,                         # has_vowel_xy_end
+                ctypes.c_float,                         # vx1
+                ctypes.c_float,                         # vy1
+                ctypes.c_float,                         # vowel_xy_mix
+                ctypes.c_float,                         # pb0
+                ctypes.c_float,                         # pb1
+                c_pcm_p,                                # out_pcm
+                ctypes.c_char_p,                        # err_buf
+                ctypes.c_size_t,                        # err_cap
+            ]
+            synth_v2_morph.restype = ctypes.c_int32
+            self._has_synthesize_v2_morph = True
+
+        pcm_to_wav16 = getattr(lib, "ursula_pcm_to_wav16", None)
+        if pcm_to_wav16 is not None:
+            pcm_to_wav16.argtypes = [
+                c_float_p,                          # samples
+                ctypes.c_size_t,                    # sample_count
+                ctypes.c_uint32,                    # sample_rate
+                ctypes.c_uint32,                    # channels
+                ctypes.c_void_p,                    # out_bytes
+                ctypes.c_size_t,                    # out_cap
+                ctypes.POINTER(ctypes.c_size_t),    # out_written
+            ]
+            pcm_to_wav16.restype = ctypes.c_int32
+            self._has_pcm_to_wav16 = True
+
+        svc_pcm = getattr(lib, "ursula_svc_pcm", None)
+        if svc_pcm is not None:
+            svc_pcm.argtypes = [
+                ctypes.c_void_p,    # handle
+                c_float_p,          # input_samples
+                ctypes.c_size_t,    # input_count
+                ctypes.c_uint32,    # input_sr
+                ctypes.c_float,     # pitch_shift_st
+                ctypes.c_float,     # formant_shift_st
+                ctypes.c_char_p,    # carrier_mode
+                ctypes.c_int32,     # phase_mod_noise
+                ctypes.c_char_p,    # physics_preset
+                ctypes.c_char_p,    # shell_path
+                ctypes.c_char_p,    # prompt
+                ctypes.c_uint64,    # seed
+                c_pcm_p,            # out_pcm
+                ctypes.c_char_p,    # err_buf
+                ctypes.c_size_t,    # err_cap
+            ]
+            svc_pcm.restype = ctypes.c_int32
+            self._has_svc_pcm = True
+
         raw_ver = lib.ursula_version()
         if not raw_ver:
             raise RuntimeError(f"ursula_version() returned NULL from {path}")
@@ -958,8 +1032,67 @@ class ResidentUrsulaFFI:
         return self._available and self._has_synthesize_v2
 
     @property
+    def has_synthesize_v2_morph(self) -> bool:
+        return self._available and self._has_synthesize_v2_morph
+
+    @property
+    def has_pcm_to_wav16(self) -> bool:
+        return self._available and self._has_pcm_to_wav16
+
+    @property
+    def has_svc_pcm(self) -> bool:
+        return self._available and self._has_svc_pcm
+
+    @property
     def has_verify_pcm_json(self) -> bool:
         return self._available and self._has_verify_pcm_json
+
+    def pcm_to_wav16_bytes(
+        self,
+        samples_ptr: Any,
+        sample_count: int,
+        sample_rate: int,
+        channels: int,
+    ) -> bytes:
+        """Encode interleaved f32 PCM to 44-byte RIFF/WAVE PCM16 bytes in Rust (<0.3 ms)."""
+        if not self.has_pcm_to_wav16 or self._lib is None:
+            raise RuntimeError("Resident libursula_engine.dylib does not export ursula_pcm_to_wav16.")
+        sr = int(sample_rate)
+        ch = int(channels)
+        usable = int(sample_count)
+        if ch == 2 and (usable & 1):
+            usable -= 1
+        out_cap = 44 + max(0, usable) * 2 + 64
+        out_buf = ctypes.create_string_buffer(out_cap)
+        out_written = ctypes.c_size_t(0)
+        rc = self._lib.ursula_pcm_to_wav16(
+            samples_ptr,
+            usable,
+            sr,
+            ch,
+            out_buf,
+            out_cap,
+            ctypes.byref(out_written),
+        )
+        if rc == URSULA_ERR_BUFFER_TOO_SMALL and out_written.value > out_cap:
+            out_cap = int(out_written.value) + 64
+            out_buf = ctypes.create_string_buffer(out_cap)
+            out_written = ctypes.c_size_t(0)
+            rc = self._lib.ursula_pcm_to_wav16(
+                samples_ptr,
+                usable,
+                sr,
+                ch,
+                out_buf,
+                out_cap,
+                ctypes.byref(out_written),
+            )
+        if rc != URSULA_OK:
+            raise RuntimeError(f"ursula_pcm_to_wav16 failed (rc={rc})")
+        written = int(out_written.value)
+        if written < 44 or written > out_cap:
+            raise RuntimeError(f"ursula_pcm_to_wav16 returned invalid byte count: {written}")
+        return out_buf.raw[:written]
 
     @property
     def version(self) -> Optional[str]:
@@ -1157,7 +1290,7 @@ class ResidentUrsulaFFI:
                 quality = _extract_quality_summary(ver)
 
         wav_bytes = pcm_buffer_to_wav_bytes(
-            pcm.samples, sc, sr, ch, gentle_normalize=gentle_normalize,
+            pcm.samples, sc, sr, ch, gentle_normalize=gentle_normalize, ffi=self,
         )
         return {
             "wav_bytes": wav_bytes,
@@ -1203,10 +1336,26 @@ class ResidentUrsulaFFI:
         shell_path: Optional[str] = None,
         preset_id: Optional[str] = None,
         prompt: Optional[str] = None,
+        vowel_xy: Optional[List[float]] = None,
+        vowel_xy_end: Optional[List[float]] = None,
+        vowel_xy_mix: float = 1.0,
+        pb0: float = 0.0,
+        pb1: float = 0.0,
         gentle_normalize: bool = True,
     ) -> Dict[str, Any]:
-        """Run unified v2 in-RAM synthesis (lyrics/phonemes/note + carrier/phase_mod/lang/physics) at 0 ms warm reload."""
-        if not self.has_synthesize_v2:
+        """Run unified v2 / v2_morph in-RAM synthesis (lyrics/phonemes/note + carrier/phase_mod/lang/physics/morph) at 0 ms warm reload."""
+        wants_morph = (
+            vowel_xy is not None
+            or vowel_xy_end is not None
+            or abs(float(pb0)) > 1e-6
+            or abs(float(pb1)) > 1e-6
+        )
+        if wants_morph:
+            if not self.has_synthesize_v2_morph:
+                raise RuntimeError(
+                    "Resident libursula_engine.dylib does not export ursula_engine_synthesize_pcm_v2_morph."
+                )
+        elif not self.has_synthesize_v2:
             raise RuntimeError("Resident libursula_engine.dylib does not export ursula_engine_synthesize_pcm_v2.")
         with self.borrow_engine(flow_path, vocoder_path) as (handle, load_ms, cache_hit):
             assert self._lib is not None
@@ -1256,21 +1405,112 @@ class ResidentUrsulaFFI:
             pcm = UrsulaPcmBuffer()
             err_buf = ctypes.create_string_buffer(1024)
             try:
-                rc = self._lib.ursula_engine_synthesize_pcm_v2(
+                if wants_morph:
+                    has_vxy = 1 if vowel_xy is not None else 0
+                    vx0 = float(vowel_xy[0]) if vowel_xy is not None else 0.0
+                    vy0 = float(vowel_xy[1]) if vowel_xy is not None else 0.0
+                    has_vxy_end = 1 if vowel_xy_end is not None else 0
+                    vx1 = float(vowel_xy_end[0]) if vowel_xy_end is not None else vx0
+                    vy1 = float(vowel_xy_end[1]) if vowel_xy_end is not None else vy0
+                    mix = max(0.0, min(1.0, float(vowel_xy_mix)))
+                    rc = self._lib.ursula_engine_synthesize_pcm_v2_morph(
+                        ctypes.c_void_p(handle),
+                        ctypes.byref(opts),
+                        has_vxy,
+                        vx0,
+                        vy0,
+                        has_vxy_end,
+                        vx1,
+                        vy1,
+                        mix,
+                        float(pb0),
+                        float(pb1),
+                        ctypes.byref(pcm),
+                        err_buf,
+                        len(err_buf),
+                    )
+                    if rc != URSULA_OK:
+                        msg = err_buf.value.decode("utf-8", errors="replace").strip()
+                        raise RuntimeError(f"ursula_engine_synthesize_pcm_v2_morph failed (rc={rc}): {msg}")
+                else:
+                    rc = self._lib.ursula_engine_synthesize_pcm_v2(
+                        ctypes.c_void_p(handle),
+                        ctypes.byref(opts),
+                        ctypes.byref(pcm),
+                        err_buf,
+                        len(err_buf),
+                    )
+                    if rc != URSULA_OK:
+                        msg = err_buf.value.decode("utf-8", errors="replace").strip()
+                        raise RuntimeError(f"ursula_engine_synthesize_pcm_v2 failed (rc={rc}): {msg}")
+                return self._finish_pcm_buffer(
+                    pcm,
+                    physics_preset or DEFAULT_PHYSICS_PRESET,
+                    apply_physics=False,
+                    gentle_normalize=gentle_normalize,
+                    load_ms=load_ms,
+                    cache_hit=cache_hit,
+                )
+            finally:
+                self._lib.ursula_engine_free_pcm(ctypes.byref(pcm))
+
+    def svc_pcm(
+        self,
+        *,
+        flow_path: str,
+        vocoder_path: str,
+        input_samples: array.array,
+        input_sr: int,
+        pitch_shift_st: float = 0.0,
+        formant_shift_st: float = 0.0,
+        carrier_mode: Optional[str] = DEFAULT_CARRIER_MODE,
+        phase_mod_noise: bool = False,
+        physics_preset: Optional[str] = DEFAULT_PHYSICS_PRESET,
+        shell_path: Optional[str] = None,
+        prompt: Optional[str] = None,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """Run zero-disk in-RAM Singing Voice / Hum-to-Instrument Conversion via `ursula_svc_pcm`."""
+        if not self.has_svc_pcm:
+            raise RuntimeError("Resident libursula_engine.dylib does not export ursula_svc_pcm.")
+        n_samples = len(input_samples)
+        if n_samples <= 0:
+            raise ValueError("Input audio contains 0 samples.")
+        c_in = (ctypes.c_float * n_samples).from_buffer(input_samples)
+        with self.borrow_engine(flow_path, vocoder_path) as (handle, load_ms, cache_hit):
+            assert self._lib is not None
+            b_carrier = _encode_optional_cstr(carrier_mode)
+            b_physics = _encode_optional_cstr(physics_preset)
+            b_shell = _encode_optional_cstr(shell_path)
+            b_prompt = _encode_optional_cstr(prompt)
+            pcm = UrsulaPcmBuffer()
+            err_buf = ctypes.create_string_buffer(1024)
+            try:
+                rc = self._lib.ursula_svc_pcm(
                     ctypes.c_void_p(handle),
-                    ctypes.byref(opts),
+                    c_in,
+                    n_samples,
+                    int(input_sr),
+                    float(pitch_shift_st),
+                    float(formant_shift_st),
+                    b_carrier,
+                    1 if phase_mod_noise else 0,
+                    b_physics,
+                    b_shell,
+                    b_prompt,
+                    int(seed),
                     ctypes.byref(pcm),
                     err_buf,
                     len(err_buf),
                 )
                 if rc != URSULA_OK:
                     msg = err_buf.value.decode("utf-8", errors="replace").strip()
-                    raise RuntimeError(f"ursula_engine_synthesize_pcm_v2 failed (rc={rc}): {msg}")
+                    raise RuntimeError(f"ursula_svc_pcm failed (rc={rc}): {msg}")
                 return self._finish_pcm_buffer(
                     pcm,
                     physics_preset or DEFAULT_PHYSICS_PRESET,
                     apply_physics=False,
-                    gentle_normalize=gentle_normalize,
+                    gentle_normalize=False,
                     load_ms=load_ms,
                     cache_hit=cache_hit,
                 )
@@ -1934,6 +2174,7 @@ def build_presets_response() -> Dict[str, Any]:
     routing_policy["physics_cli_supported"] = cli_flags["physics"]
     routing_policy["carrier_cli_supported"] = cli_flags["carrier"]
     routing_policy["phase_mod_noise_cli_supported"] = cli_flags["phase_mod_noise"]
+    routing_policy["vowel_xy_cli_supported"] = cli_flags["vowel_xy"]
     routing_policy["default_physics_preset"] = DEFAULT_PHYSICS_PRESET
     routing_policy["physics_presets"] = list(PHYSICS_PRESETS)
     routing_policy["default_carrier"] = DEFAULT_CARRIER_MODE
@@ -1958,6 +2199,7 @@ def build_presets_response() -> Dict[str, Any]:
             "physics_cli_supported": cli_flags["physics"],
             "carrier_cli_supported": cli_flags["carrier"],
             "phase_mod_noise_cli_supported": cli_flags["phase_mod_noise"],
+            "vowel_xy_cli_supported": cli_flags["vowel_xy"],
         },
         "slider_registry": vault.get("slider_registry", {}),
         "total_presets": len(enriched_presets),
@@ -1967,7 +2209,7 @@ def build_presets_response() -> Dict[str, Any]:
 
 
 def get_cli_supported_flags() -> Dict[str, bool]:
-    """Detect optional flags (--wav-format, --preset, --prompt, --shell, --physics, --carrier, --phase-mod-noise) advertised by the ursula binary."""
+    """Detect optional flags (--wav-format, --preset, --prompt, --shell, --physics, --carrier, --phase-mod-noise, --vowel-xy) advertised by the ursula binary."""
     global _CLI_FLAGS_CACHE
     empty = {
         "wav_format": False,
@@ -1977,6 +2219,7 @@ def get_cli_supported_flags() -> Dict[str, bool]:
         "physics": False,
         "carrier": False,
         "phase_mod_noise": False,
+        "vowel_xy": False,
     }
     try:
         st = URSULA_BIN.stat()
@@ -2003,7 +2246,8 @@ def get_cli_supported_flags() -> Dict[str, bool]:
         has_physics = bool(re.search(r"(?:^|\s)--physics(?:\s|$|=)", help_text))
         has_carrier = bool(re.search(r"(?:^|\s)--carrier(?:\s|$|=)", help_text))
         has_pmn = bool(re.search(r"(?:^|\s)--phase-mod-noise(?:\s|$|=)", help_text))
-        if not (has_shell and has_physics and has_carrier and has_pmn):
+        has_vowel_xy = bool(re.search(r"(?:^|\s)--vowel-xy(?:\s|$|=)", help_text))
+        if not (has_shell and has_physics and has_carrier and has_pmn and has_vowel_xy):
             proc_sing = subprocess.run(
                 [str(URSULA_BIN), "sing", "--help"],
                 stdout=subprocess.PIPE,
@@ -2021,10 +2265,13 @@ def get_cli_supported_flags() -> Dict[str, bool]:
                 has_carrier = bool(re.search(r"(?:^|\s)--carrier(?:\s|$|=)", sing_help))
             if not has_pmn:
                 has_pmn = bool(re.search(r"(?:^|\s)--phase-mod-noise(?:\s|$|=)", sing_help))
+            if not has_vowel_xy:
+                has_vowel_xy = bool(re.search(r"(?:^|\s)--vowel-xy(?:\s|$|=)", sing_help))
         flags["shell"] = has_shell
         flags["physics"] = has_physics
         flags["carrier"] = has_carrier
         flags["phase_mod_noise"] = has_pmn
+        flags["vowel_xy"] = has_vowel_xy
     except (OSError, subprocess.SubprocessError):
         flags = dict(empty)
     _CLI_FLAGS_CACHE = (key[0], key[1], flags)
@@ -2145,6 +2392,37 @@ def resolve_phase_mod_noise(
     }
 
 
+def resolve_vowel_xy(
+    vowel_xy_req: Any,
+    cli_supported: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Validate optional continuous 2D vowel morph coordinate [x, y] in [0, 1]^2 and gate --vowel-xy on CLI support."""
+    if vowel_xy_req is None:
+        return {
+            "vowel_xy": None,
+            "cli_flag": None,
+            "vowel_xy_cli_passed": False,
+        }
+    if not isinstance(vowel_xy_req, (list, tuple)) or len(vowel_xy_req) != 2:
+        raise ValueError("Invalid vowel_xy: expected a 2-element array [x, y] of finite numbers in [0, 1].")
+    coords: List[float] = []
+    for raw in vowel_xy_req:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError("Invalid vowel_xy: coordinates x and y must be finite numbers in [0, 1].")
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError("Invalid vowel_xy: coordinates x and y must be finite numbers in [0, 1].")
+        coords.append(round(max(0.0, min(1.0, val)), 4))
+    if cli_supported is None:
+        cli_supported = get_cli_supported_flags()["vowel_xy"]
+    pass_cli = bool(cli_supported)
+    return {
+        "vowel_xy": coords,
+        "cli_flag": ["--vowel-xy", f"{coords[0]:.4f},{coords[1]:.4f}"] if pass_cli else None,
+        "vowel_xy_cli_passed": pass_cli,
+    }
+
+
 def resolve_lang(lang_req: Any) -> Optional[str]:
     """Validate optional explicit language hint (auto|en|ja|sv)."""
     if lang_req is None:
@@ -2262,9 +2540,13 @@ def detect_active_models() -> Dict[str, Any]:
         "physics_cli_supported": cli_flags["physics"],
         "carrier_cli_supported": cli_flags["carrier"],
         "phase_mod_noise_cli_supported": cli_flags["phase_mod_noise"],
+        "vowel_xy_cli_supported": cli_flags["vowel_xy"],
         "binary_available": URSULA_BIN.is_file() and os.access(URSULA_BIN, os.X_OK),
         "ffi_available": ffi.available,
         "ffi_v2_available": ffi.has_synthesize_v2,
+        "ffi_v2_morph_available": ffi.has_synthesize_v2_morph,
+        "ffi_pcm_to_wav16_available": ffi.has_pcm_to_wav16,
+        "ffi_svc_pcm_available": ffi.has_svc_pcm,
         "ffi_verify_available": ffi.has_verify_pcm_json,
         "ffi_version": ffi.version,
         "ffi_dylib_path": str(ffi.dylib_path),
@@ -2744,6 +3026,369 @@ def run_clone_shell_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     return res
 
 
+def _decode_wav_bytes_to_mono_f32(wav_bytes: bytes) -> Tuple[array.array, int]:
+    """Pure-stdlib RIFF/WAVE decoder (PCM16, PCM24, IEEE f32) returning mono `array('f')` + sample_rate."""
+    if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        raise ValueError("Input audio is not a valid RIFF/WAVE (.wav) file.")
+    fmt_tag: Optional[int] = None
+    nch = 0
+    sr = 0
+    bits = 0
+    data_chunk: Optional[bytes] = None
+    pos = 12
+    total = len(wav_bytes)
+    while pos + 8 <= total:
+        cid = wav_bytes[pos:pos + 4]
+        csz = struct.unpack_from("<I", wav_bytes, pos + 4)[0]
+        pos += 8
+        end = min(total, pos + csz)
+        if cid == b"fmt " and (end - pos) >= 16:
+            fmt_tag, nch, sr, _byte_rate, _block_align, bits = struct.unpack_from("<HHIIHH", wav_bytes, pos)
+            if fmt_tag == 0xFFFE and (end - pos) >= 40:
+                subfmt = struct.unpack_from("<H", wav_bytes, pos + 24)[0]
+                fmt_tag = subfmt
+        elif cid == b"data":
+            data_chunk = wav_bytes[pos:end]
+            break
+        pos += csz + (csz & 1)
+
+    if fmt_tag is None or data_chunk is None:
+        raise ValueError("WAV file is missing required 'fmt ' or 'data' chunk.")
+    if nch < 1 or nch > 8:
+        raise ValueError(f"Unsupported WAV channel count: {nch} (expected 1..8).")
+    if sr < 8000 or sr > 192000:
+        raise ValueError(f"Unsupported WAV sample rate: {sr} Hz (expected 8000..192000).")
+
+    mono = array.array("f")
+    if fmt_tag == 1 and bits == 16:
+        frame_bytes = nch * 2
+        n_frames = len(data_chunk) // frame_bytes
+        if n_frames <= 0:
+            raise ValueError("WAV data chunk contains 0 audio frames.")
+        s16 = array.array("h")
+        s16.frombytes(data_chunk[:n_frames * frame_bytes])
+        if sys.byteorder == "big":
+            s16.byteswap()
+        inv = 1.0 / 32768.0
+        if nch == 1:
+            mono.extend(s * inv for s in s16)
+        else:
+            inv_ch = inv / float(nch)
+            for i in range(0, len(s16), nch):
+                mono.append(sum(s16[i:i + nch]) * inv_ch)
+    elif fmt_tag == 1 and bits == 24:
+        frame_bytes = nch * 3
+        n_frames = len(data_chunk) // frame_bytes
+        if n_frames <= 0:
+            raise ValueError("WAV data chunk contains 0 audio frames.")
+        inv = 1.0 / 8388608.0
+        inv_ch = inv / float(nch)
+        mv = memoryview(data_chunk)
+        for fi in range(n_frames):
+            acc = 0
+            base = fi * frame_bytes
+            for c in range(nch):
+                o = base + c * 3
+                val = mv[o] | (mv[o + 1] << 8) | (mv[o + 2] << 16)
+                if val & 0x800000:
+                    val -= 0x1000000
+                acc += val
+            mono.append(acc * inv_ch)
+    elif fmt_tag == 3 and bits == 32:
+        frame_bytes = nch * 4
+        n_frames = len(data_chunk) // frame_bytes
+        if n_frames <= 0:
+            raise ValueError("WAV data chunk contains 0 audio frames.")
+        f32 = array.array("f")
+        f32.frombytes(data_chunk[:n_frames * frame_bytes])
+        if sys.byteorder == "big":
+            f32.byteswap()
+        if nch == 1:
+            mono.extend((s if math.isfinite(s) else 0.0) for s in f32)
+        else:
+            inv_ch = 1.0 / float(nch)
+            for i in range(0, len(f32), nch):
+                acc = 0.0
+                for s in f32[i:i + nch]:
+                    if math.isfinite(s):
+                        acc += s
+                mono.append(acc * inv_ch)
+    else:
+        raise ValueError(
+            f"Unsupported WAV encoding (format_tag={fmt_tag}, bits_per_sample={bits}); "
+            "supported: PCM16, PCM24, IEEE float32."
+        )
+    if sys.byteorder == "big":
+        mono.byteswap()
+    return mono, int(sr)
+
+
+def run_svc_request(
+    payload: Dict[str, Any],
+    *,
+    raw_wav_bytes: Optional[bytes] = None,
+) -> Dict[str, Any]:
+    """Run Singing Voice / Hum-to-Sing / Hum-to-Instrument Conversion via resident FFI or `ursula svc` CLI."""
+    models = detect_active_models()
+    ffi = get_resident_ffi()
+
+    if raw_wav_bytes is not None:
+        wav_bytes = raw_wav_bytes
+    else:
+        wav_b64 = payload.get("wav_base64")
+        if not isinstance(wav_b64, str) or not wav_b64.strip():
+            raise ValueError("Provide raw RIFF/WAVE bytes or JSON field 'wav_base64'.")
+        b64_clean = wav_b64.strip()
+        if "," in b64_clean and b64_clean.lower().startswith("data:"):
+            b64_clean = b64_clean.split(",", 1)[1].strip()
+        if len(b64_clean) > int(MAX_SVC_WAV_BYTES * 1.4) + 1024:
+            raise ValueError("Decoded WAV exceeds 18 MB limit.")
+        try:
+            wav_bytes = base64.b64decode(b64_clean, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"Invalid base64 WAV payload: {exc}") from exc
+
+    if not wav_bytes:
+        raise ValueError("Input WAV payload is empty.")
+    if len(wav_bytes) > MAX_SVC_WAV_BYTES:
+        raise ValueError(
+            f"Input WAV size ({len(wav_bytes)} bytes) exceeds 18 MB cap ({MAX_SVC_WAV_BYTES} bytes)."
+        )
+    if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        raise ValueError("Uploaded file is not a valid RIFF/WAVE (.wav) file.")
+
+    voc_req = payload.get("vocoder") or "studio_v2"
+    voc_mode, voc_info = select_vocoder(models, str(voc_req))
+    if voc_mode == "retro":
+        raise ValueError("SVC requires HNM-Vocos 48 kHz vocoder ('studio_v2' or 'studio_v1'), not 'retro'.")
+
+    wav_fmt_info = resolve_wav_format(
+        payload.get("wav_format"),
+        cli_supported=models["wav_format_cli_supported"],
+    )
+    physics_info = resolve_physics_preset(
+        payload.get("physics"),
+        cli_supported=models["physics_cli_supported"],
+    )
+    carrier_req = payload.get("carrier") if "carrier" in payload else payload.get("carrier_mode")
+    carrier_info = resolve_carrier_mode(
+        carrier_req,
+        cli_supported=models["carrier_cli_supported"],
+    )
+    pmn_info = resolve_phase_mod_noise(
+        payload.get("phase_mod_noise"),
+        cli_supported=models["phase_mod_noise_cli_supported"],
+    )
+
+    pitch_shift_st = clamp_float(payload.get("pitch_shift_st", 0.0), -24.0, 24.0, 0.0)
+    formant_shift_st = clamp_float(payload.get("formant_shift_st", 0.0), -12.0, 12.0, 0.0)
+    seed = clamp_int(payload.get("seed", 42), 0, 2**63 - 1, 42)
+    nocache = bool(payload.get("nocache", False))
+
+    raw_prompt = payload.get("prompt")
+    if raw_prompt is not None and not isinstance(raw_prompt, str):
+        raise ValueError("Field 'prompt' must be a string.")
+    prompt_text = raw_prompt.strip() if isinstance(raw_prompt, str) and raw_prompt.strip() else None
+
+    shell_req = payload.get("shell_id") if payload.get("shell_id") is not None else payload.get("shell")
+    shell_resolved = resolve_shell_path(shell_req, must_exist=True)
+    shell_id = shell_resolved[0] if shell_resolved is not None else None
+    shell_path = shell_resolved[1] if shell_resolved is not None else None
+
+    use_ffi_svc = bool(ffi.has_svc_pcm and wav_fmt_info["wav_format"] == "pcm16")
+    if not use_ffi_svc and not models["binary_available"]:
+        raise RuntimeError(
+            f"Neither resident ursula_svc_pcm ({ffi.dylib_path}) nor CLI binary ({URSULA_BIN}) is available."
+        )
+
+    RENDERS_DIR.mkdir(parents=True, exist_ok=True)
+    in_sha = hashlib.sha256(wav_bytes).hexdigest()[:24]
+    cache_dict: Dict[str, Any] = {
+        "op": "svc",
+        "in_sha": in_sha,
+        "voc": voc_info["filename"],
+        "wav_format": wav_fmt_info["wav_format"],
+        "pitch_shift_st": round(pitch_shift_st, 3),
+        "formant_shift_st": round(formant_shift_st, 3),
+        "carrier": carrier_info["carrier"],
+        "phase_mod_noise": pmn_info["phase_mod_noise"],
+        "physics": physics_info["physics"],
+        "seed": seed,
+    }
+    if prompt_text:
+        cache_dict["prompt"] = prompt_text
+    if shell_path is not None:
+        cache_dict["shell_id"] = shell_id
+        cache_dict["shell_mtime"] = shell_path.stat().st_mtime_ns
+    h = hashlib.sha256(json.dumps(cache_dict, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    out_wav = RENDERS_DIR / f"svc_{h}.wav"
+
+    if out_wav.is_file() and out_wav.stat().st_size > 44 and not nocache:
+        wav_meta = inspect_and_gentle_normalize_wav(out_wav)
+        cached_quality = _get_cached_quality_summary(out_wav.name)
+        if cached_quality is None and ffi.has_verify_pcm_json:
+            cached_quality = ffi.verify_wav_file(out_wav)
+            _cache_quality_summary(out_wav.name, cached_quality)
+        return {
+            "ok": True,
+            "backend": "disk_cache",
+            "audio_url": f"/renders/{out_wav.name}",
+            "duration_s": wav_meta["duration_s"],
+            "elapsed_ms": 1,
+            "engine": f"SVC+{voc_info['magic']}",
+            "vocoder": voc_mode,
+            "pitch_shift_st": round(pitch_shift_st, 3),
+            "formant_shift_st": round(formant_shift_st, 3),
+            "carrier": carrier_info["carrier"],
+            "phase_mod_noise": pmn_info["phase_mod_noise"],
+            "physics": physics_info["physics"],
+            "shell_id": shell_id,
+            "prompt": prompt_text,
+            "seed": seed,
+            "wav_format": wav_fmt_info["wav_format"],
+            "sample_rate": wav_meta["sample_rate"],
+            "channels": wav_meta["channels"],
+            "file_bytes": wav_meta["file_bytes"],
+            "quality": cached_quality,
+            "cached": True,
+        }
+
+    if use_ffi_svc:
+        mono_in, in_sr = _decode_wav_bytes_to_mono_f32(wav_bytes)
+        t0 = time.perf_counter()
+        ffi_res = ffi.svc_pcm(
+            flow_path=models["active_flow"]["path"],
+            vocoder_path=voc_info["path"],
+            input_samples=mono_in,
+            input_sr=in_sr,
+            pitch_shift_st=pitch_shift_st,
+            formant_shift_st=formant_shift_st,
+            carrier_mode=carrier_info["carrier"],
+            phase_mod_noise=pmn_info["phase_mod_noise"],
+            physics_preset=physics_info["physics"],
+            shell_path=str(shell_path) if shell_path is not None else None,
+            prompt=prompt_text,
+            seed=seed,
+        )
+        _atomic_write_bytes(out_wav, ffi_res["wav_bytes"])
+        _cache_quality_summary(out_wav.name, ffi_res.get("quality"))
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
+        prune_renders_dir()
+        return {
+            "ok": True,
+            "backend": "resident_ffi",
+            "model_load_ms": ffi_res["model_load_ms"],
+            "handle_cache_hit": ffi_res["handle_cache_hit"],
+            "audio_url": f"/renders/{out_wav.name}",
+            "duration_s": round(float(ffi_res["duration_s"]), 3),
+            "elapsed_ms": elapsed_ms,
+            "engine": f"SVC+{voc_info['magic']}",
+            "vocoder": voc_mode,
+            "pitch_shift_st": round(pitch_shift_st, 3),
+            "formant_shift_st": round(formant_shift_st, 3),
+            "carrier": carrier_info["carrier"],
+            "phase_mod_noise": pmn_info["phase_mod_noise"],
+            "physics": physics_info["physics"],
+            "shell_id": shell_id,
+            "prompt": prompt_text,
+            "seed": seed,
+            "wav_format": wav_fmt_info["wav_format"],
+            "sample_rate": ffi_res["sample_rate"],
+            "channels": ffi_res["channels"],
+            "file_bytes": ffi_res["file_bytes"],
+            "quality": ffi_res.get("quality"),
+            "cached": False,
+        }
+
+    # CLI fallback: `ursula svc <in.wav> <vocoder.bin> <out.wav> ... --json`
+    cli_meta: Dict[str, Any] = {}
+    with tempfile.TemporaryDirectory(prefix="ursula_svc_") as td:
+        tmp_in = Path(td) / "input.wav"
+        tmp_out = Path(td) / "output.wav"
+        tmp_in.write_bytes(wav_bytes)
+        cmd: List[str] = [
+            str(URSULA_BIN), "svc",
+            str(tmp_in),
+            voc_info["path"],
+            str(tmp_out),
+            "--pitch-shift", f"{pitch_shift_st:.3f}",
+            "--formant-shift", f"{formant_shift_st:.3f}",
+            "--seed", str(seed),
+            "--json",
+        ]
+        if carrier_info["carrier"] != DEFAULT_CARRIER_MODE:
+            cmd.extend(["--carrier", carrier_info["carrier"]])
+        if pmn_info["phase_mod_noise"]:
+            cmd.append("--phase-mod-noise")
+        if physics_info["physics"] != DEFAULT_PHYSICS_PRESET:
+            cmd.extend(["--physics", physics_info["physics"]])
+        if shell_path is not None:
+            cmd.extend(["--shell", str(shell_path)])
+        if prompt_text:
+            cmd.extend(["--prompt", prompt_text])
+        if wav_fmt_info["cli_flag"]:
+            cmd.extend(wav_fmt_info["cli_flag"])
+
+        t0 = time.perf_counter()
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=RENDER_TIMEOUT_S,
+            check=False,
+        )
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
+        if proc.returncode != 0 or not tmp_out.is_file():
+            err_msg = (proc.stderr or proc.stdout or f"ursula svc exited with code {proc.returncode}").strip()
+            raise RuntimeError(f"SVC failed: {err_msg}")
+        _atomic_write_bytes(out_wav, tmp_out.read_bytes())
+        stdout_str = (proc.stdout or "").strip()
+        if stdout_str:
+            for line in reversed(stdout_str.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            cli_meta = obj
+                            break
+                    except json.JSONDecodeError:
+                        pass
+
+    wav_meta = inspect_and_gentle_normalize_wav(out_wav)
+    cli_quality = ffi.verify_wav_file(out_wav) if ffi.has_verify_pcm_json else None
+    _cache_quality_summary(out_wav.name, cli_quality)
+    prune_renders_dir()
+    res: Dict[str, Any] = {
+        "ok": True,
+        "backend": "cli_subprocess",
+        "audio_url": f"/renders/{out_wav.name}",
+        "duration_s": wav_meta["duration_s"],
+        "elapsed_ms": elapsed_ms,
+        "engine": f"SVC+{voc_info['magic']}",
+        "vocoder": voc_mode,
+        "pitch_shift_st": round(pitch_shift_st, 3),
+        "formant_shift_st": round(formant_shift_st, 3),
+        "carrier": carrier_info["carrier"],
+        "phase_mod_noise": pmn_info["phase_mod_noise"],
+        "physics": physics_info["physics"],
+        "shell_id": shell_id,
+        "prompt": prompt_text,
+        "seed": seed,
+        "wav_format": wav_fmt_info["wav_format"],
+        "sample_rate": wav_meta["sample_rate"],
+        "channels": wav_meta["channels"],
+        "file_bytes": wav_meta["file_bytes"],
+        "quality": cli_quality,
+        "cached": False,
+    }
+    for k in ("median_src_f0_hz", "median_dst_f0_hz"):
+        if k in cli_meta:
+            res[k] = cli_meta[k]
+    return res
+
+
 def is_valid_phoneme_seq(text: str) -> bool:
     toks = [t.strip().lower().rstrip("012") for t in text.strip().split() if t.strip()]
     return bool(toks) and all(t in VALID_PHONEMES_42 for t in toks)
@@ -2764,6 +3409,7 @@ def append_optional_cli_flags(
     carrier_info: Dict[str, Any],
     pmn_info: Dict[str, Any],
     double_track: bool,
+    vowel_xy_info: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """Single authoritative CLI flag builder shared by /api/sing and /api/play-note."""
     if extended_slider_flags:
@@ -2782,6 +3428,8 @@ def append_optional_cli_flags(
         cmd.extend(carrier_info["cli_flag"])
     if pmn_info["cli_flag"]:
         cmd.extend(pmn_info["cli_flag"])
+    if vowel_xy_info and vowel_xy_info.get("cli_flag"):
+        cmd.extend(vowel_xy_info["cli_flag"])
     if double_track:
         cmd.append("--double-track")
     return cmd
@@ -2906,15 +3554,19 @@ def _is_ffi_synthesis_eligible(
     lang: Optional[str] = None,
     refine_steps: int,
     refine_sigma: float,
+    vowel_xy_cli_passed: bool = False,
 ) -> bool:
     """Return True when the request is 100% supported by resident in-RAM FFI.
 
-    With Stage-8 `ursula_engine_synthesize_pcm_v2`, ALL `pcm16` non-retro requests
-    (including custom carriers, `phase_mod_noise`, `phonemes_score`, `lang`, and `physics`)
-    run in RAM at 0.0 ms warm reload. Only `pcm24`/`f32`/`retro` (or custom refine_sigma)
-    need CLI fallback. Older v1-only dylibs gracefully fall back for v2-only options.
+    With Stage-8 `ursula_engine_synthesize_pcm_v2` (+ `ursula_engine_synthesize_pcm_v2_morph`),
+    ALL `pcm16` non-retro requests (including custom carriers, `phase_mod_noise`, `phonemes_score`,
+    `lang`, `physics`, and `vowel_xy` when v2_morph is exported) run in RAM at 0.0 ms warm reload.
+    Only `pcm24`/`f32`/`retro`, custom refine_sigma, or `--vowel-xy` on pre-morph dylibs fall back
+    to the `ursula` CLI. Older v1-only dylibs gracefully fall back for v2-only options.
     """
     if not ffi.available:
+        return False
+    if vowel_xy_cli_passed and not ffi.has_synthesize_v2_morph:
         return False
     if voc_mode == "retro":
         return False
@@ -2968,6 +3620,17 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         payload.get("phase_mod_noise"),
         cli_supported=models["phase_mod_noise_cli_supported"],
     )
+    vowel_xy_info = resolve_vowel_xy(
+        payload.get("vowel_xy"),
+        cli_supported=models["vowel_xy_cli_supported"],
+    )
+    vowel_xy_end_info = resolve_vowel_xy(
+        payload.get("vowel_xy_end"),
+        cli_supported=models["vowel_xy_cli_supported"],
+    )
+    vowel_xy_mix = clamp_float(payload.get("vowel_xy_mix", 1.0), 0.0, 1.0, 1.0)
+    pb0 = clamp_float(payload.get("pitch_bend_start", 0.0), -24.0, 24.0, 0.0)
+    pb1 = clamp_float(payload.get("pitch_bend_end", pb0), -24.0, 24.0, pb0)
 
     lyrics = str(payload.get("lyrics", "")).strip()
     midi_csv = str(payload.get("midi_csv", "")).strip()
@@ -3002,11 +3665,26 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         lang=lang,
         refine_steps=refine_steps,
         refine_sigma=refine_sigma,
+        vowel_xy_cli_passed=vowel_xy_info["vowel_xy_cli_passed"],
     )
     if not use_ffi and not models["binary_available"]:
         raise RuntimeError(f"Pure-Rust binary not found at {URSULA_BIN}")
 
     use_ffi_v2 = bool(use_ffi and ffi.has_synthesize_v2)
+    use_ffi_v2_morph = bool(
+        use_ffi
+        and ffi.has_synthesize_v2_morph
+        and (
+            vowel_xy_info["vowel_xy"] is not None
+            or vowel_xy_end_info["vowel_xy"] is not None
+            or abs(pb0) > 1e-6
+            or abs(pb1) > 1e-6
+        )
+    )
+    pass_vowel_xy_eff = bool(
+        vowel_xy_info["vowel_xy"] is not None
+        and (use_ffi_v2_morph or vowel_xy_info["vowel_xy_cli_passed"])
+    )
     pass_preset_cli = bool(preset_id and (use_ffi or models["preset_cli_supported"]))
     pass_prompt_cli = bool(prompt_text and (use_ffi or models["prompt_cli_supported"]))
     pass_shell_cli = bool(shell_path is not None and (use_ffi or models["shell_cli_supported"]))
@@ -3060,6 +3738,15 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         cache_dict["carrier"] = carrier_info["carrier"]
     if pass_pmn_eff:
         cache_dict["phase_mod_noise"] = True
+    if pass_vowel_xy_eff and vowel_xy_info["vowel_xy"] is not None:
+        cache_dict["vowel_xy"] = vowel_xy_info["vowel_xy"]
+    if use_ffi_v2_morph:
+        if vowel_xy_end_info["vowel_xy"] is not None:
+            cache_dict["vowel_xy_end"] = vowel_xy_end_info["vowel_xy"]
+        if abs(vowel_xy_mix - 1.0) > 1e-6:
+            cache_dict["vowel_xy_mix"] = round(vowel_xy_mix, 4)
+        if abs(pb0) > 1e-6 or abs(pb1) > 1e-6:
+            cache_dict["pb"] = [round(pb0, 3), round(pb1, 3)]
     cache_spec = json.dumps(cache_dict, sort_keys=True)
     h = hashlib.sha256(cache_spec.encode("utf-8")).hexdigest()[:16]
     out_wav = RENDERS_DIR / f"sing_{voice['slug']}_{h}.wav"
@@ -3094,6 +3781,8 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "carrier_cli_passed": pass_carrier_eff,
             "phase_mod_noise": pmn_info["phase_mod_noise"],
             "phase_mod_noise_cli_passed": pass_pmn_eff,
+            "vowel_xy": vowel_xy_info["vowel_xy"],
+            "vowel_xy_cli_passed": pass_vowel_xy_eff,
             "sliders": controls["sliders"],
             "matched_rules": controls["matched_rules"],
             "preset_cli_passed": pass_preset_cli,
@@ -3149,6 +3838,11 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
                 shell_path=str(shell_path) if shell_path is not None else None,
                 preset_id=preset_id,
                 prompt=fprompt,
+                vowel_xy=vowel_xy_info["vowel_xy"] if use_ffi_v2_morph else None,
+                vowel_xy_end=vowel_xy_end_info["vowel_xy"] if use_ffi_v2_morph else None,
+                vowel_xy_mix=vowel_xy_mix,
+                pb0=pb0 if use_ffi_v2_morph else 0.0,
+                pb1=pb1 if use_ffi_v2_morph else 0.0,
                 gentle_normalize=True,
             )
         else:
@@ -3184,7 +3878,7 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "ok": True,
             "backend": "resident_ffi",
-            "ffi_abi": "v2" if use_ffi_v2 else "v1",
+            "ffi_abi": "v2_morph" if use_ffi_v2_morph else ("v2" if use_ffi_v2 else "v1"),
             "model_load_ms": ffi_res["model_load_ms"],
             "handle_cache_hit": ffi_res["handle_cache_hit"],
             "audio_url": f"/renders/{out_wav.name}",
@@ -3207,6 +3901,8 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "carrier_cli_passed": pass_carrier_eff,
             "phase_mod_noise": pmn_info["phase_mod_noise"],
             "phase_mod_noise_cli_passed": pass_pmn_eff,
+            "vowel_xy": vowel_xy_info["vowel_xy"],
+            "vowel_xy_cli_passed": pass_vowel_xy_eff,
             "sliders": controls["sliders"],
             "matched_rules": controls["matched_rules"],
             "preset_cli_passed": pass_preset_cli,
@@ -3261,6 +3957,7 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         carrier_info=carrier_info,
         pmn_info=pmn_info,
         double_track=double_track,
+        vowel_xy_info=vowel_xy_info,
     )
 
     t0 = time.perf_counter()
@@ -3309,6 +4006,8 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         "carrier_cli_passed": carrier_info["carrier_cli_passed"],
         "phase_mod_noise": pmn_info["phase_mod_noise"],
         "phase_mod_noise_cli_passed": pmn_info["phase_mod_noise_cli_passed"],
+        "vowel_xy": vowel_xy_info["vowel_xy"],
+        "vowel_xy_cli_passed": vowel_xy_info["vowel_xy_cli_passed"],
         "sliders": controls["sliders"],
         "matched_rules": controls["matched_rules"],
         "preset_cli_passed": pass_preset_cli,
@@ -3364,6 +4063,17 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         payload.get("phase_mod_noise"),
         cli_supported=models["phase_mod_noise_cli_supported"],
     )
+    vowel_xy_info = resolve_vowel_xy(
+        payload.get("vowel_xy"),
+        cli_supported=models["vowel_xy_cli_supported"],
+    )
+    vowel_xy_end_info = resolve_vowel_xy(
+        payload.get("vowel_xy_end"),
+        cli_supported=models["vowel_xy_cli_supported"],
+    )
+    vowel_xy_mix = clamp_float(payload.get("vowel_xy_mix", 1.0), 0.0, 1.0, 1.0)
+    pb0 = clamp_float(payload.get("pitch_bend_start", 0.0), -24.0, 24.0, 0.0)
+    pb1 = clamp_float(payload.get("pitch_bend_end", pb0), -24.0, 24.0, pb0)
 
     phoneme_raw = str(payload.get("phoneme", "aa")).strip() or "aa"
     lyric_word = str(payload.get("word", "")).strip()
@@ -3395,11 +4105,26 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         lang=lang,
         refine_steps=refine_steps,
         refine_sigma=refine_sigma,
+        vowel_xy_cli_passed=vowel_xy_info["vowel_xy_cli_passed"],
     )
     if not use_ffi and not models["binary_available"]:
         raise RuntimeError(f"Pure-Rust binary not found at {URSULA_BIN}")
 
     use_ffi_v2 = bool(use_ffi and ffi.has_synthesize_v2)
+    use_ffi_v2_morph = bool(
+        use_ffi
+        and ffi.has_synthesize_v2_morph
+        and (
+            vowel_xy_info["vowel_xy"] is not None
+            or vowel_xy_end_info["vowel_xy"] is not None
+            or abs(pb0) > 1e-6
+            or abs(pb1) > 1e-6
+        )
+    )
+    pass_vowel_xy_eff = bool(
+        vowel_xy_info["vowel_xy"] is not None
+        and (use_ffi_v2_morph or vowel_xy_info["vowel_xy_cli_passed"])
+    )
     pass_preset_cli = bool(preset_id and (use_ffi or models["preset_cli_supported"]))
     pass_prompt_cli = bool(prompt_text and (use_ffi or models["prompt_cli_supported"]))
     pass_shell_cli = bool(shell_path is not None and (use_ffi or models["shell_cli_supported"]))
@@ -3477,6 +4202,15 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         cache_dict["carrier"] = carrier_info["carrier"]
     if pass_pmn_eff:
         cache_dict["phase_mod_noise"] = True
+    if pass_vowel_xy_eff and vowel_xy_info["vowel_xy"] is not None:
+        cache_dict["vowel_xy"] = vowel_xy_info["vowel_xy"]
+    if use_ffi_v2_morph:
+        if vowel_xy_end_info["vowel_xy"] is not None:
+            cache_dict["vowel_xy_end"] = vowel_xy_end_info["vowel_xy"]
+        if abs(vowel_xy_mix - 1.0) > 1e-6:
+            cache_dict["vowel_xy_mix"] = round(vowel_xy_mix, 4)
+        if abs(pb0) > 1e-6 or abs(pb1) > 1e-6:
+            cache_dict["pb"] = [round(pb0, 3), round(pb1, 3)]
     cache_spec = json.dumps(cache_dict, sort_keys=True)
     h = hashlib.sha256(cache_spec.encode("utf-8")).hexdigest()[:16]
     out_wav = RENDERS_DIR / f"note_{voice['slug']}_m{midi}_{h}.wav"
@@ -3511,6 +4245,8 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "carrier_cli_passed": pass_carrier_eff,
             "phase_mod_noise": pmn_info["phase_mod_noise"],
             "phase_mod_noise_cli_passed": pass_pmn_eff,
+            "vowel_xy": vowel_xy_info["vowel_xy"],
+            "vowel_xy_cli_passed": pass_vowel_xy_eff,
             "sliders": controls["sliders"],
             "matched_rules": controls["matched_rules"],
             "preset_cli_passed": pass_preset_cli,
@@ -3569,6 +4305,11 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
                     shell_path=str(shell_path) if shell_path is not None else None,
                     preset_id=preset_id,
                     prompt=fprompt,
+                    vowel_xy=vowel_xy_info["vowel_xy"] if use_ffi_v2_morph else None,
+                    vowel_xy_end=vowel_xy_end_info["vowel_xy"] if use_ffi_v2_morph else None,
+                    vowel_xy_mix=vowel_xy_mix,
+                    pb0=pb0 if use_ffi_v2_morph else 0.0,
+                    pb1=pb1 if use_ffi_v2_morph else 0.0,
                     gentle_normalize=True,
                 )
             else:
@@ -3597,6 +4338,11 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
                     shell_path=str(shell_path) if shell_path is not None else None,
                     preset_id=preset_id,
                     prompt=fprompt,
+                    vowel_xy=vowel_xy_info["vowel_xy"] if use_ffi_v2_morph else None,
+                    vowel_xy_end=vowel_xy_end_info["vowel_xy"] if use_ffi_v2_morph else None,
+                    vowel_xy_mix=vowel_xy_mix,
+                    pb0=pb0 if use_ffi_v2_morph else 0.0,
+                    pb1=pb1 if use_ffi_v2_morph else 0.0,
                     gentle_normalize=True,
                 )
         elif use_lyric_sing:
@@ -3657,7 +4403,7 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "ok": True,
             "backend": "resident_ffi",
-            "ffi_abi": "v2" if use_ffi_v2 else "v1",
+            "ffi_abi": "v2_morph" if use_ffi_v2_morph else ("v2" if use_ffi_v2 else "v1"),
             "model_load_ms": ffi_res["model_load_ms"],
             "handle_cache_hit": ffi_res["handle_cache_hit"],
             "audio_url": f"/renders/{out_wav.name}",
@@ -3680,6 +4426,8 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "carrier_cli_passed": pass_carrier_eff,
             "phase_mod_noise": pmn_info["phase_mod_noise"],
             "phase_mod_noise_cli_passed": pass_pmn_eff,
+            "vowel_xy": vowel_xy_info["vowel_xy"],
+            "vowel_xy_cli_passed": pass_vowel_xy_eff,
             "sliders": controls["sliders"],
             "matched_rules": controls["matched_rules"],
             "preset_cli_passed": pass_preset_cli,
@@ -3748,6 +4496,7 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         carrier_info=carrier_info,
         pmn_info=pmn_info,
         double_track=double_track,
+        vowel_xy_info=vowel_xy_info,
     )
 
     t0 = time.perf_counter()
@@ -3796,6 +4545,8 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         "carrier_cli_passed": carrier_info["carrier_cli_passed"],
         "phase_mod_noise": pmn_info["phase_mod_noise"],
         "phase_mod_noise_cli_passed": pmn_info["phase_mod_noise_cli_passed"],
+        "vowel_xy": vowel_xy_info["vowel_xy"],
+        "vowel_xy_cli_passed": vowel_xy_info["vowel_xy_cli_passed"],
         "sliders": controls["sliders"],
         "matched_rules": controls["matched_rules"],
         "preset_cli_passed": pass_preset_cli,
@@ -3889,6 +4640,7 @@ def build_voices_response() -> Dict[str, Any]:
             "physics_cli_supported": models["physics_cli_supported"],
             "carrier_cli_supported": models["carrier_cli_supported"],
             "phase_mod_noise_cli_supported": models["phase_mod_noise_cli_supported"],
+            "vowel_xy_cli_supported": models["vowel_xy_cli_supported"],
             "default_physics_preset": DEFAULT_PHYSICS_PRESET,
             "physics_presets": list(PHYSICS_PRESETS),
             "default_carrier": DEFAULT_CARRIER_MODE,
@@ -4064,10 +4816,14 @@ class UrsulaStudioHandler(http.server.BaseHTTPRequestHandler):
                     "physics_cli_supported": models["physics_cli_supported"],
                     "carrier_cli_supported": models["carrier_cli_supported"],
                     "phase_mod_noise_cli_supported": models["phase_mod_noise_cli_supported"],
+                    "vowel_xy_cli_supported": models["vowel_xy_cli_supported"],
                     "vocoders": models["vocoders"],
                     "binary_available": models["binary_available"],
                     "ffi_available": models["ffi_available"],
                     "ffi_v2_available": models["ffi_v2_available"],
+                    "ffi_v2_morph_available": models["ffi_v2_morph_available"],
+                    "ffi_pcm_to_wav16_available": models["ffi_pcm_to_wav16_available"],
+                    "ffi_svc_pcm_available": models["ffi_svc_pcm_available"],
                     "ffi_verify_available": models["ffi_verify_available"],
                     "ffi_version": models["ffi_version"],
                     "ffi_cached_handles": models["ffi_cached_handles"],
@@ -4102,11 +4858,52 @@ class UrsulaStudioHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             clen = int(self.headers.get("Content-Length", "0"))
-            max_body = 24_000_000 if path == "/api/clone-shell" else 2_000_000
+            max_body = 24_000_000 if path in ("/api/clone-shell", "/api/svc") else 2_000_000
             if clen > max_body:
                 self._send_json({"ok": False, "error": "Payload too large"}, status=413)
                 return
             raw_body = self.rfile.read(clen) if clen > 0 else b"{}"
+
+            if path == "/api/svc":
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                is_raw_wav = (
+                    ctype.startswith("audio/")
+                    or ctype == "application/octet-stream"
+                    or (len(raw_body) >= 4 and raw_body[:4] == b"RIFF")
+                )
+                if is_raw_wav:
+                    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+
+                    def _q(name: str) -> Optional[str]:
+                        vals = qs.get(name)
+                        return vals[0] if vals else None
+
+                    svc_payload: Dict[str, Any] = {}
+                    for k in ("pitch_shift_st", "formant_shift_st", "carrier", "carrier_mode", "physics", "shell", "shell_id", "prompt", "seed", "vocoder", "wav_format"):
+                        v = _q(k)
+                        if v is not None:
+                            svc_payload[k] = v
+                    pmn_q = _q("phase_mod_noise")
+                    if pmn_q is not None:
+                        pmn_l = pmn_q.strip().lower()
+                        if pmn_l in ("1", "true", "yes", "on"):
+                            svc_payload["phase_mod_noise"] = True
+                        elif pmn_l in ("0", "false", "no", "off"):
+                            svc_payload["phase_mod_noise"] = False
+                        else:
+                            raise ValueError("Invalid phase_mod_noise query param: expected true or false.")
+                    nc_q = _q("nocache")
+                    if nc_q is not None and nc_q.strip().lower() in ("1", "true", "yes"):
+                        svc_payload["nocache"] = True
+                    res = run_svc_request(svc_payload, raw_wav_bytes=raw_body)
+                else:
+                    payload = json.loads(raw_body.decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        raise ValueError("Request body must be a JSON object.")
+                    res = run_svc_request(payload)
+                self._send_json(res, status=200)
+                return
+
             payload = json.loads(raw_body.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("Request body must be a JSON object.")
@@ -4469,6 +5266,45 @@ def _self_test() -> None:
     for bad_pmn in ("true", 1, ["yes"], {}):
         _expect_error(ValueError, lambda b=bad_pmn: resolve_phase_mod_noise(b, cli_supported=True), f"bad pmn={bad_pmn!r}")
 
+    # 9b. Verify continuous vowel_xy validation, clamping, CLI flag gating, and FFI routing gate
+    assert resolve_vowel_xy(None, cli_supported=True) == {
+        "vowel_xy": None, "cli_flag": None, "vowel_xy_cli_passed": False,
+    }
+    vxy_on = resolve_vowel_xy([0.42, 0.78], cli_supported=True)
+    assert vxy_on == {
+        "vowel_xy": [0.42, 0.78],
+        "cli_flag": ["--vowel-xy", "0.4200,0.7800"],
+        "vowel_xy_cli_passed": True,
+    }, vxy_on
+    vxy_off = resolve_vowel_xy([0.42, 0.78], cli_supported=False)
+    assert vxy_off == {
+        "vowel_xy": [0.42, 0.78],
+        "cli_flag": None,
+        "vowel_xy_cli_passed": False,
+    }, vxy_off
+    vxy_clamp = resolve_vowel_xy([-0.25, 1.75], cli_supported=True)
+    assert vxy_clamp["vowel_xy"] == [0.0, 1.0] and vxy_clamp["cli_flag"] == ["--vowel-xy", "0.0000,1.0000"], vxy_clamp
+    for bad_vxy in ("0.5,0.5", [0.5], [0.1, 0.2, 0.3], [True, 0.5], [0.5, float("nan")], [float("inf"), 0.0], {"x": 0.5}):
+        _expect_error(ValueError, lambda b=bad_vxy: resolve_vowel_xy(b, cli_supported=True), f"bad vowel_xy={bad_vxy!r}")
+    vxy_cmd: List[str] = ["ursula", "play-note"]
+    append_optional_cli_flags(
+        vxy_cmd,
+        extended_slider_flags=[],
+        wav_fmt_info=resolve_wav_format("pcm16", cli_supported=False),
+        preset_id=None,
+        pass_preset_cli=False,
+        prompt_text=None,
+        pass_prompt_cli=False,
+        shell_path=None,
+        pass_shell_cli=False,
+        physics_info=resolve_physics_preset("neutral", cli_supported=False),
+        carrier_info=resolve_carrier_mode("default", cli_supported=False),
+        pmn_info=resolve_phase_mod_noise(False, cli_supported=False),
+        double_track=False,
+        vowel_xy_info=vxy_on,
+    )
+    assert "--vowel-xy" in vxy_cmd and "0.4200,0.7800" in vxy_cmd, vxy_cmd
+
     # 10. Verify strict local-origin CORS allowlist & cross-origin POST rejection
     for good_origin in (
         "http://127.0.0.1:8787",
@@ -4650,6 +5486,104 @@ def _self_test() -> None:
         live_ffi, voc_mode="retro", wav_format="pcm16", carrier="default",
         phase_mod_noise=False, phonemes_score="", lang=None, refine_steps=0, refine_sigma=0.08,
     ) is False
+    assert _is_ffi_synthesis_eligible(
+        live_ffi, voc_mode="studio_v2", wav_format="pcm16", carrier="default",
+        phase_mod_noise=False, phonemes_score="", lang=None, refine_steps=0, refine_sigma=0.08,
+        vowel_xy_cli_passed=True,
+    ) is live_ffi.has_synthesize_v2_morph
+    assert _is_ffi_synthesis_eligible(
+        live_ffi, voc_mode="studio_v2", wav_format="pcm16", carrier="default",
+        phase_mod_noise=False, phonemes_score="", lang=None, refine_steps=0, refine_sigma=0.08,
+        vowel_xy_cli_passed=False,
+    ) is True
+
+    # 12. Blocker #1 hard regression assertions: default /api/sing and /api/play-note (without vowel_xy)
+    # MUST execute via resident_ffi with 0.0 ms warm model_load_ms (never kicked to CLI subprocess!).
+    sing_cold = run_sing_request({
+        "singer": 0,
+        "lyrics": "show me the sea",
+        "midi_csv": "64,67,69,67",
+        "tempo": 116,
+        "seed": 42,
+        "nocache": True,
+    })
+    assert sing_cold["ok"] is True and sing_cold["backend"] == "resident_ffi", sing_cold
+    assert sing_cold["vowel_xy"] is None and sing_cold["vowel_xy_cli_passed"] is False, sing_cold
+    assert isinstance(sing_cold.get("quality"), dict), sing_cold
+
+    sing_warm = run_sing_request({
+        "singer": 0,
+        "lyrics": "show me the sea",
+        "midi_csv": "64,67,69,67",
+        "tempo": 116,
+        "seed": 43,
+        "nocache": True,
+    })
+    assert sing_warm["ok"] is True and sing_warm["backend"] == "resident_ffi", sing_warm
+    assert sing_warm["model_load_ms"] == 0.0 and sing_warm["handle_cache_hit"] is True, sing_warm
+    assert sing_warm["vowel_xy"] is None and sing_warm["vowel_xy_cli_passed"] is False, sing_warm
+
+    note_warm = run_play_note_request({
+        "singer": 0,
+        "mode": "phoneme",
+        "phoneme": "aa",
+        "midi": 64,
+        "duration_s": 0.35,
+        "seed": 44,
+        "nocache": True,
+    })
+    assert note_warm["ok"] is True and note_warm["backend"] == "resident_ffi", note_warm
+    assert note_warm["model_load_ms"] == 0.0 and note_warm["handle_cache_hit"] is True, note_warm
+    assert note_warm["vowel_xy"] is None and note_warm["vowel_xy_cli_passed"] is False, note_warm
+
+    # If Stage-8 ursula_engine_synthesize_pcm_v2_morph is present, verify vowel_xy ALSO stays resident_ffi @ 0.0 ms!
+    if live_ffi.has_synthesize_v2_morph:
+        note_morph = run_play_note_request({
+            "singer": 0,
+            "mode": "phoneme",
+            "phoneme": "aa",
+            "midi": 64,
+            "duration_s": 0.35,
+            "vowel_xy": [0.75, 0.25],
+            "seed": 45,
+            "nocache": True,
+        })
+        assert note_morph["ok"] is True and note_morph["backend"] == "resident_ffi", note_morph
+        assert note_morph["ffi_abi"] == "v2_morph" and note_morph["model_load_ms"] == 0.0, note_morph
+
+    # 13. Verify _decode_wav_bytes_to_mono_f32 (PCM16 + f32) & POST /api/svc (base64 + raw WAV + guards)
+    dec_mono, dec_sr = _decode_wav_bytes_to_mono_f32(warm_wav)
+    assert dec_sr == 48000 and len(dec_mono) > 1000, (dec_sr, len(dec_mono))
+    f32_data = struct.pack("<4f", 0.0, 0.5, -0.5, 0.25)
+    f32_fmt = struct.pack("<4sIHHIIHH", b"fmt ", 16, 3, 2, 48000, 48000 * 8, 8, 32)
+    f32_wav = struct.pack("<4sI4s", b"RIFF", 4 + len(f32_fmt) + 8 + len(f32_data), b"WAVE") + f32_fmt + struct.pack("<4sI", b"data", len(f32_data)) + f32_data
+    dec_f32, dec_f32_sr = _decode_wav_bytes_to_mono_f32(f32_wav)
+    assert dec_f32_sr == 48000 and len(dec_f32) == 2 and abs(dec_f32[0] - 0.25) < 1e-5, (dec_f32_sr, list(dec_f32))
+
+    _expect_error(ValueError, lambda: run_svc_request({}), "svc missing input")
+    _expect_error(ValueError, lambda: run_svc_request({"wav_base64": "not-base64!!!"}), "svc bad base64")
+    _expect_error(ValueError, lambda: run_svc_request({}, raw_wav_bytes=b"NOT_A_WAV" * 10), "svc non-wav")
+    _expect_error(ValueError, lambda: run_svc_request({"vocoder": "retro"}, raw_wav_bytes=warm_wav), "svc retro rejected")
+    _expect_error(ValueError, lambda: run_svc_request({"shell": "../etc/passwd"}, raw_wav_bytes=warm_wav), "svc bad shell")
+
+    svc_raw_res = run_svc_request(
+        {"pitch_shift_st": 2.0, "formant_shift_st": 0.5, "carrier": "default", "seed": 42, "nocache": True},
+        raw_wav_bytes=warm_wav,
+    )
+    assert svc_raw_res["ok"] is True and svc_raw_res["backend"] in ("resident_ffi", "cli_subprocess"), svc_raw_res
+    assert svc_raw_res["audio_url"].startswith("/renders/svc_") and svc_raw_res["file_bytes"] > 44, svc_raw_res
+    assert isinstance(svc_raw_res.get("quality"), dict), svc_raw_res
+    if live_ffi.has_svc_pcm:
+        assert svc_raw_res["backend"] == "resident_ffi" and svc_raw_res["model_load_ms"] == 0.0, svc_raw_res
+
+    svc_b64_res = run_svc_request({
+        "wav_base64": base64.b64encode(warm_wav).decode("ascii"),
+        "pitch_shift_st": 2.0,
+        "formant_shift_st": 0.5,
+        "carrier": "default",
+        "seed": 42,
+    })
+    assert svc_b64_res["ok"] is True and svc_b64_res["audio_url"] == svc_raw_res["audio_url"], svc_b64_res
 
     # Real disk check via build_voices_response & detect_active_models
     vr = build_voices_response()
@@ -4664,12 +5598,18 @@ def _self_test() -> None:
         assert "VOXVOC02-OMNI-SUPER-v2" in vr["vocoders"]["studio_v2"]["label"]
         assert "93.7/100" in vr["vocoders"]["studio_v2"]["label"]
         assert "8/8 CLEAN" in vr["vocoders"]["studio_v2"]["label"]
-    # Cross-check studio/index.html vocoder branding consistency (no stale VOXVOC02-P2 contradiction)
+    # Cross-check studio/index.html vocoder branding + Blocker #1 vowel_xy gating + /api/svc UI hook
     index_html_path = STUDIO_DIR / "index.html"
     if index_html_path.is_file():
         html_src = index_html_path.read_text(encoding="utf-8")
         assert VOCODER_V2_LABEL in html_src, f"studio/index.html missing canonical label {VOCODER_V2_LABEL!r}"
         assert "VOXVOC02-P2" not in html_src, "stale VOXVOC02-P2 branding still present in studio/index.html"
+        assert "vowelXyEnabled: false" in html_src, "studio/index.html missing default vowelXyEnabled: false"
+        assert 'id="btnVowelXyMorph"' in html_src, "studio/index.html missing #btnVowelXyMorph toggle pill"
+        assert not re.search(r"^\s*vowel_xy:\s*getClampedVowelXY\(\),", html_src, re.M), (
+            "unconditional vowel_xy: getClampedVowelXY() sabotage still present in studio/index.html!"
+        )
+        assert "/api/svc" in html_src, "studio/index.html missing /api/svc UI hook"
     for v in vr["voices"]:
         if v["id"] <= BASE_22_MAX_SINGER_ID:
             assert v["flow_model"] == "ursula_flow2_22.bin" and v["preview"] is False, v
@@ -4681,9 +5621,13 @@ def _self_test() -> None:
         f"SELF-TEST PASS: 0..21->ursula_flow2_22.bin, 22..28->ursula_flow2_29.bin (preview), "
         f"voices_json_sync=29/29, presets=18/18, prompt_compiler=ok(resident_ffi+clamped), "
         f"resident_ffi=ok(v{ffi_test.version},abi=v2,opts={ctypes.sizeof(UrsulaSynthOptions)}B,"
+        f"v2_morph={live_ffi.has_synthesize_v2_morph},wav16={live_ffi.has_pcm_to_wav16},svc_pcm={live_ffi.has_svc_pcm},"
         f"cold={cold_total_ms:.1f}ms[load={cold_res['model_load_ms']:.1f}ms],"
         f"warm={warm_total_ms:.1f}ms[load=0.0ms],wav={len(warm_wav)}B,"
         f"verify={q_warm['echogram_status']}/{q_warm['echogram_void_score']:.1f}/peak={q_warm['peak_dbfs']:.1f}dBFS,cleanup=0), "
+        f"default_sing_ffi=ok(warm_load=0.0ms), default_note_ffi=ok(warm_load=0.0ms), "
+        f"svc_api=ok(backend={svc_raw_res['backend']},elapsed={svc_raw_res['elapsed_ms']}ms,"
+        f"verify={svc_raw_res['quality']['echogram_status']}), "
         f"vocoder_routing=ok(default={vr['default_vocoder']},label={VOCODER_V2_LABEL}), "
         f"extended_sliders=4/4, carrier_allowlist=6/6, cors_local_only=ok, "
         f"shell_id_guard=ok, physics_allowlist=ok, overrides/allowlist/wav_format/f32-hdr ok, "
@@ -4694,7 +5638,8 @@ def _self_test() -> None:
         f"shell:{vr['routing_policy']['shell_cli_supported']},"
         f"physics:{vr['routing_policy']['physics_cli_supported']},"
         f"carrier:{vr['routing_policy']['carrier_cli_supported']},"
-        f"phase_mod_noise:{vr['routing_policy']['phase_mod_noise_cli_supported']}}}",
+        f"phase_mod_noise:{vr['routing_policy']['phase_mod_noise_cli_supported']},"
+        f"vowel_xy:{vr['routing_policy']['vowel_xy_cli_supported']}}}",
         flush=True,
     )
 

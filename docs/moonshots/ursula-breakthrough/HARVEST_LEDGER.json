@@ -1,0 +1,266 @@
+{
+  "schema": "ursula/moonshot/harvest-ledger/v1",
+  "moonshot": "ursula-breakthrough",
+  "repo": "/Users/xmacbookm5/Projects/ursula",
+  "git_commit": "6d59cca",
+  "cargo_external_deps": 0,
+  "models_verified_on_disk": [
+    {
+      "path": "models/ursula_vocos_v2_48k.bin",
+      "magic": "VOXVOC02",
+      "size_mb": 19.9,
+      "header": {
+        "n_mels": 80,
+        "dim": 384,
+        "hidden_dim": 1152,
+        "n_blocks": 10,
+        "dw_kernel": 7,
+        "embed_kernel": 7,
+        "n_fft": 1024,
+        "hop_length": 240,
+        "sample_rate": 48000,
+        "n_harmonics": 256,
+        "in_channels": 82,
+        "head_out_dim": 2052,
+        "flags": 3
+      }
+    },
+    {
+      "path": "models/ursula_flow2_29.bin",
+      "magic": "VOXFLOW2",
+      "size_mb": 12.5,
+      "header": {
+        "n_singers": 29,
+        "n_phonemes": 42,
+        "singer_dim": 32,
+        "ph_dim": 32,
+        "d_model": 256,
+        "n_heads": 4,
+        "ff_dim": 768,
+        "conv_k": 15,
+        "n_layers": 6,
+        "ref_ch": 192,
+        "ref_blocks": 4,
+        "n_mels": 80,
+        "sample_rate": 48000,
+        "hop_length": 240
+      }
+    }
+  ],
+  "wild_bets": [
+    {
+      "id": "M-AMX",
+      "title": "Zero-Crate Apple Silicon AMX cblas_sgemm + Unified Packed NEON Fallback",
+      "retrain_required": false,
+      "new_crates_required": 0,
+      "target_metric": "2.5x-6x Vocos speedup (~0.02-0.04x RTF) and 2x-4x Flow2 speedup (~0.06-0.10x RTF) on macOS Apple Silicon; bit-safe (<1e-4) vs scalar/NEON",
+      "key_design_invariants": [
+        "Link Accelerate.framework via #[cfg(target_os = \"macos\")] #[link(name = \"Accelerate\", kind = \"framework\")] with 0 Cargo crates",
+        "Call cblas_sgemm(CblasRowMajor=101, CblasNoTrans=111, CblasTrans=112, T, M, K, 1.0, X, K, W, K, 0.0, Y, M) directly on unpacked row-major W[M, K] + fused NEON row bias add",
+        "Gate AMX dispatch at t_frames >= 8 && m >= 16 && k >= 16 && macs >= 131_072 (sweep 64K..512K in bench.rs); keep small/skinny layers (e.g. pros_head M=3) and non-macOS on packed NEON",
+        "Never wrap cblas_sgemm in std::thread::scope (prevents Accelerate GCD/AMX oversubscription)",
+        "Route Conformer Q@K^T and P@V through cblas_sgemm when t_frames >= 64 to crush O(T^2) phrase latency",
+        "Provide URSULA_DISABLE_AMX=1 runtime override for deterministic NEON A/B parity tests"
+      ],
+      "harvested_components": [
+        {
+          "component": "linear_frame_major_packed_f32 & linear_frame_major_f32",
+          "file": "crates/ursula-engine/src/nn.rs",
+          "lines": "1084-1180, 1624-1739",
+          "reuse_mode": "extend_with_amx_fastpath",
+          "notes": "Already validates dims and implements 8x8/4x8/1x8 outer-product NEON + scalar fallback"
+        },
+        {
+          "component": "Vocos Linear::forward_frame_major & embed_conv_frame_major_packed",
+          "file": "crates/ursula-engine/src/vocos.rs",
+          "lines": "942-990, 1751-1804, 2508-2538",
+          "reuse_mode": "wire_amx_dispatch",
+          "notes": "Hotspot: 10x ConvNeXt (384<->1152) + head (384->2052) + embed_conv (574->384); skip OC8 packing when AMX handles layer"
+        },
+        {
+          "component": "Flow2 linear_frame_major_packed_parallel & attention_single_head",
+          "file": "crates/ursula-engine/src/flow2.rs",
+          "lines": "1759-1826, 2314-2526",
+          "reuse_mode": "unify_and_wire_amx",
+          "notes": "Deduplicate packed NEON kernel into nn.rs; route QKV/Out/PW1/PW2/FFN and T>=64 attention Q@K^T & P@V to AMX"
+        },
+        {
+          "component": "Reproducible per-stage benchmark & MAC estimator",
+          "file": "crates/ursula-engine/src/bench.rs",
+          "lines": "150-240",
+          "reuse_mode": "direct_verification_gate",
+          "notes": "Measures note & phrase_mode (T~700) p50/p99 RTF and effective GFLOP/s"
+        }
+      ],
+      "new_code_surface": [
+        "crates/ursula-engine/src/nn.rs (macOS Accelerate FFI + threshold-gated sgemm + bias add + attention GEMM helper)"
+      ]
+    },
+    {
+      "id": "M-SVC",
+      "title": "Zero-Sample Pure-Rust Hum-to-Sing / Voice-to-Voice & Hum-to-Instrument Transfer",
+      "retrain_required": false,
+      "new_crates_required": 0,
+      "target_metric": "Bit-matched (<1e-5) 48 kHz Slaney log-Mel vs python/mel.py, <30 ms analysis, real-time 48 kHz Voice-to-Voice and Hum-to-Brass/Bowed/Reed resynthesis",
+      "key_design_invariants": [
+        "Match python/mel.py exactly: sr=48000, n_fft=1024, hop=240, pad=392 reflect, periodic Hann, linear |STFT|, 80-bin HTK (2595*log10(1+f/700)) over [40, 18000] Hz, Slaney norm 2/(f_right-f_left), ln(max(mel, 1e-5))",
+        "Extract 200 Hz F0 via zero-alloc verify::PitchEstimator (MPM-FFT) with -48 dBFS RMS gate + 3-frame median octave-glitch filter",
+        "Apply pitch shift (explicit semitones or auto-match to target UrsulaShell.fingerprint.f0_median_hz), formant shift (exact 40..18000 Hz mel grid), and bounded +/-6 dB 7-band URSHELL1 spectral envelope transfer",
+        "Resynthesize via VOXVOC02-OMNI-SUPER-v2 with selectable VocoderCarrierMode (ModelDefault/Flat/Lf/Brass/Bowed/Reed), optional URSLORA1 fold, and optional physics_sculpt"
+      ],
+      "harvested_components": [
+        {
+          "component": "Exact 48 kHz Mel contract (reference spec & 440 Hz checksum)",
+          "file": "python/mel.py",
+          "lines": "29-182",
+          "reuse_mode": "parity_oracle",
+          "notes": "Locked across VOXFLOW2 and VOXVOC02-OMNI-SUPER-v2 (confirmed at train_vocos_v2_omni_echogram.py:643,845)"
+        },
+        {
+          "component": "vocos::stft_reflect & FftPlan",
+          "file": "crates/ursula-engine/src/vocos.rs",
+          "lines": "322-455, 647-686",
+          "reuse_mode": "direct_reuse",
+          "notes": "Exact reflect_pad_1d(392) + periodic Hann(1024) + packed N/2 RFFT returning bin-major [513, T]"
+        },
+        {
+          "component": "verify::PitchEstimator & compute_quality_metrics",
+          "file": "crates/ursula-engine/src/verify.rs",
+          "lines": "285-530, 584-690",
+          "reuse_mode": "direct_reuse",
+          "notes": "Zero-alloc 4096-pt Wiener-Khinchin MPM-FFT F0 tracker + 7-band energy analyzer"
+        },
+        {
+          "component": "presets::apply_formant_shift_to_mel, apply_slider_expression_to_f0 & apply_slider_dsp",
+          "file": "crates/ursula-engine/src/presets.rs",
+          "lines": "1750-1880, 1922-2010, 2024-2075",
+          "reuse_mode": "reuse_with_grid_fix",
+          "notes": "Kintsugi catch: presets.rs:2039 uses 0..24 kHz mel grid instead of training 40..18000 Hz; add exact training-grid mode"
+        },
+        {
+          "component": "shell::UrsulaShell, load_shell & clone_shell_from_wav",
+          "file": "crates/ursula-engine/src/shell.rs",
+          "lines": "67-140, 395-450, 640-780",
+          "reuse_mode": "direct_reuse",
+          "notes": "Provides target f0_median_hz, 7-band spectral profile, auto-calibrated sliders, and optional lora_blocks"
+        },
+        {
+          "component": "VocoderCarrierMode + BurgersBrassCarrier / BowedHelmholtzCarrier / ReedBeatingCarrier + apply_physics_sculpt",
+          "file": "crates/ursula-engine/src/vocos.rs",
+          "lines": "92-120, 2335-2377, 2456-2625, 2772",
+          "reuse_mode": "direct_reuse",
+          "notes": "Also draws physical carriers directly from crates/ursula-engine/src/physics.rs:658-920, 1066"
+        },
+        {
+          "component": "wav::read_wav_mono & write_wav_mono_format",
+          "file": "crates/ursula-engine/src/wav.rs",
+          "lines": "69-100",
+          "reuse_mode": "direct_reuse",
+          "notes": "Zero-dep PCM16/PCM24/F32 WAV I/O"
+        }
+      ],
+      "new_code_surface": [
+        "crates/ursula-engine/src/svc.rs (mel_48k_slaney + extract_f0_200hz + svc_convert_pcm + URSHELL1 envelope transfer)",
+        "crates/ursula-engine/src/main.rs (ursula svc CLI subcommand)",
+        "crates/ursula-engine/src/ffi.rs (ursula_engine_svc_pcm C-ABI entry point)"
+      ]
+    },
+    {
+      "id": "M-MORPH",
+      "title": "True Continuous Frame-Rate Timbre, Vowel & Pitch-Curve Morphing",
+      "retrain_required": false,
+      "new_crates_required": 0,
+      "target_metric": "Click-free 200 Hz mid-note speaker-simplex morph, continuous 2D bilinear XY vowel morph (replacing Studio 4-quadrant snap), and continuous pitch/breath/tension automation with bit-exact None bypass",
+      "key_design_invariants": [
+        "Flow2Params.morph: Option<MorphControl> defaults to None for 100% bit-exact zero-overhead legacy parity",
+        "Interpolate singer_blend keyframes per frame t into row[s_off..s_off+32] (normalized simplex weights summing to 1.0)",
+        "Compute 2D bilinear vowel blend across corners TL=aa(2), TR=iy(12), BL=eh(8), BR=uw(16) on active vowel frames, updating prev_ph/next_ph smoothly on sustained vowels for triphone consistency",
+        "Apply per-frame pitch_bend_st(u) to both score_f0_hz[t] and row[sc_off] (log2(f0/220)) plus breath(u)/tension(u) into row[sc_off+7..=8]",
+        "Wire Studio XY pad (x, y) directly through /api/play-note and /api/sing so audio matches Three.js bilinearProfile(x, y)"
+      ],
+      "harvested_components": [
+        {
+          "component": "VoxFlow2Model::infer_score & resolve_singer_embedding",
+          "file": "crates/ursula-engine/src/flow2.rs",
+          "lines": "146-171, 695-745, 1050-1190",
+          "reuse_mode": "extend_in_place",
+          "notes": "Frame-major [T, 139] conditioning loop at lines 1150-1188 already runs at 200 Hz and feeds directly into infer_frame_feats_frame_major"
+        },
+        {
+          "component": "42-phoneme table & vowel classifier",
+          "file": "crates/ursula-engine/src/g2p.rs",
+          "lines": "20-50",
+          "reuse_mode": "direct_reuse",
+          "notes": "Exact corner IDs: aa=2, eh=8, iy=12, ow=13, uw=16; is_vowel_id covers 2..=17"
+        },
+        {
+          "component": "Studio 2D XY Morph Pad & Three.js bilinearProfile",
+          "file": "studio/index.html",
+          "lines": "6196-6263, 6657-6681, 7696-7735",
+          "reuse_mode": "replace_quadrant_snap_with_continuous_xy",
+          "notes": "Currently quantizes (x,y) to 5 discrete tokens at lines 6214-6230 while Three.js already uses continuous bilinearProfile(x,y) at line 7735"
+        },
+        {
+          "component": "Studio server /api/play-note & /api/sing CLI flag builder",
+          "file": "studio/ursula_server.py",
+          "lines": "2768-2820, 4126-4135",
+          "reuse_mode": "add_morph_params",
+          "notes": "Pass --vowel-xy / --morph-json cleanly into ursula CLI or FFI"
+        }
+      ],
+      "new_code_surface": [
+        "crates/ursula-engine/src/flow2.rs (MorphControl struct + keyframe interpolation inside infer_score)",
+        "crates/ursula-engine/src/main.rs & ffi.rs (--vowel-xy / --morph-json CLI & FFI hooks)",
+        "studio/index.html & studio/ursula_server.py (continuous 2D XY morph payload & live blend readout)"
+      ]
+    },
+    {
+      "id": "M-STREAM",
+      "title": "Zero-Retrain Chunked Overlap-Add Streaming VOXVOC02 (<20 ms TTFA)",
+      "retrain_required": false,
+      "new_crates_required": 0,
+      "target_metric": "<20 ms live TTFA (~16.8 ms mic / <3 ms score playback), <-60 dB chunk-boundary discontinuity, exact sample count T*240, zero retraining on VOXVOC02-OMNI-SUPER-v2",
+      "key_design_invariants": [
+        "Persist f64 cycles accumulator, prev_f0_hz, Rng state, and optional Brass/Bowed/Reed carrier struct across chunks (zero phase jump)",
+        "Persist 392-sample (stft_pad) past tail of s_harm & s_noise and generate carrier through R_ctx=2 (480 >= 392) future frames so carrier STFT never sees reflect-padded chunk edges",
+        "Persist 784-sample (n_fft - hop) OLA wav_pad and env tails; emit finalized samples after all 5 overlapping frames {t-2..=t+2} accumulate",
+        "Maintain L_ctx input ring buffer (16..32 frames, 0 ms latency) + variable first-chunk C_first=1, R_ctx=2 (15 ms lookahead + 0.5-2.0 ms compute = <18 ms TTFA) transitioning to C=2..4 steady state",
+        "Fixed calibrated carrier RMS normalization in streaming physics modes (no per-chunk RMS step) + exact flush() drain"
+      ],
+      "harvested_components": [
+        {
+          "component": "VoxVocosModel cached STFT plan, DWConv w_kc cache, and packed weights",
+          "file": "crates/ursula-engine/src/vocos.rs",
+          "lines": "1537-1665, 1930-1960",
+          "reuse_mode": "direct_reuse",
+          "notes": "Zero per-chunk setup cost; thread-safe OnceLock caches"
+        },
+        {
+          "component": "eval_f0_and_base_phasor & NEON complex phasor ladder",
+          "file": "crates/ursula-engine/src/vocos.rs",
+          "lines": "1211-1470",
+          "reuse_mode": "refactor_for_persistent_cycles",
+          "notes": "Pass &mut f64 cycles and prev_f0 into carrier generator instead of local let mut cycles = 0.0"
+        },
+        {
+          "component": "stft_unit_phasor_frame_major & HNM-iSTFT OLA loop",
+          "file": "crates/ursula-engine/src/vocos.rs",
+          "lines": "733-775, 2574-2625",
+          "reuse_mode": "stateful_ring_extension",
+          "notes": "Replace reflect_pad_1d(392) with true [hist_392 | chunk | lookahead_480] slice and persist 784-sample OLA tail"
+        },
+        {
+          "component": "ConvNeXtBlock::forward_frame_major_inplace_packed",
+          "file": "crates/ursula-engine/src/vocos.rs",
+          "lines": "1142-1166",
+          "reuse_mode": "direct_reuse",
+          "notes": "Runs on W = L_ctx + C + R_ctx (~19-22 frames) with preallocated StreamingVocos scratch buffers (0 heap allocs per chunk after init)"
+        }
+      ],
+      "new_code_surface": [
+        "crates/ursula-engine/src/vocos.rs (StreamingVocosConfig + StreamingVocos::new / push_frames / flush / reset)",
+        "crates/ursula-engine/src/ffi.rs (streaming C-ABI handle for live AU/VST3/UrsulaGlass audio callbacks)"
+      ]
+    }
+  ]
+}
