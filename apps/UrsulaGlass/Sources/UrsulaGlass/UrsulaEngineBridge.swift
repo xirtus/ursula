@@ -37,6 +37,35 @@ enum VocoderKind: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+// MARK: - Physics Acoustics Sculpt Selection
+
+enum PhysicsPreset: String, CaseIterable, Identifiable, Sendable {
+    case neutral = "neutral"
+    case vocalSilk = "vocal_silk"
+    case operaticRing = "operatic_ring"
+    case breathyIntimate = "breathy_intimate"
+
+    var id: String { rawValue }
+
+    var displayLabel: String {
+        switch self {
+        case .neutral: return "Neutral"
+        case .vocalSilk: return "Vocal Silk"
+        case .operaticRing: return "Operatic Ring"
+        case .breathyIntimate: return "Breathy Intimate"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .neutral: return "NEUTRAL"
+        case .vocalSilk: return "VOCAL SILK"
+        case .operaticRing: return "OPERATIC RING"
+        case .breathyIntimate: return "BREATHY"
+        }
+    }
+}
+
 // MARK: - Expression Sliders
 
 struct ExpressionSliders: Sendable, Equatable {
@@ -213,11 +242,12 @@ struct PromptCompileResult: Sendable {
 }
 
 struct SynthesisResult: Sendable {
-    let wavURL: URL
+    let wavURL: URL?
     let elapsedSec: Double
     let audioDurationSec: Double
     let rtf: Double
     let vocoder: VocoderKind
+    let usedPCMStream: Bool
 }
 
 private struct PromptToSlidersJSON: Decodable {
@@ -321,9 +351,18 @@ private struct FFISingOutcome: Sendable {
     let usedEx: Bool
 }
 
+private struct FFIPcmPayload: Sendable {
+    let interleaved: [Float]
+    let frameCount: Int
+    let sampleRate: Double
+    let channelCount: Int
+    let reloaded: Bool
+}
+
 private actor UrsulaFFIActor {
     private static let statusOK: Int32 = 0
     private static let statusBufferTooSmall: Int32 = -7
+    private static let maxCachedHandles: Int = 3
 
     private typealias UrsulaVersionFn = @convention(c) () -> UnsafePointer<CChar>?
     private typealias UrsulaEngineCreateFn = @convention(c) (
@@ -369,6 +408,30 @@ private actor UrsulaFFIActor {
         UnsafeMutablePointer<CChar>?,
         size_t
     ) -> Int32
+    private typealias UrsulaEngineSingPcmFn = @convention(c) (
+        OpaquePointer?,
+        UInt32,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        Float,
+        Float,
+        Float,
+        Float,
+        Float,
+        Float,
+        Float,
+        Float,
+        UInt64,
+        Int32,
+        Int32,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafeMutableRawPointer?,
+        UnsafeMutablePointer<CChar>?,
+        size_t
+    ) -> Int32
+    private typealias UrsulaEngineFreePcmFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
     private typealias UrsulaCloneShellJsonFn = @convention(c) (
         UnsafePointer<CChar>?,
         UnsafePointer<CChar>?,
@@ -382,7 +445,7 @@ private actor UrsulaFFIActor {
         size_t
     ) -> Int32
 
-    private struct EngineKey: Equatable {
+    private struct EngineKey: Hashable {
         let flowPath: String
         let vocoderPath: String
     }
@@ -405,20 +468,27 @@ private actor UrsulaFFIActor {
     private var fnDestroy: UrsulaEngineDestroyFn?
     private var fnSingWav: UrsulaEngineSingWavFn?
     private var fnSingWavEx: UrsulaEngineSingWavExFn?
+    private var fnSingPcm: UrsulaEngineSingPcmFn?
+    private var fnFreePcm: UrsulaEngineFreePcmFn?
     private var fnCloneShellJson: UrsulaCloneShellJsonFn?
     private var fnPromptToSlidersJson: UrsulaPromptToSlidersJsonFn?
 
-    private var cachedKey: EngineKey?
-    private var cachedEngine: SendableOpaquePointer?
+    // Bounded LRU multi-model handle cache for 0 ms A/B vocoder switching.
+    private var cachedEngines: [EngineKey: SendableOpaquePointer] = [:]
+    private var cacheLRUOrder: [EngineKey] = []
 
     init(repoRoot: URL) {
         self.repoRoot = repoRoot
     }
 
     deinit {
-        if let engine = cachedEngine?.raw, let destroy = fnDestroy {
-            destroy(engine)
+        if let destroy = fnDestroy {
+            for entry in cachedEngines.values {
+                destroy(entry.raw)
+            }
         }
+        cachedEngines.removeAll()
+        cacheLRUOrder.removeAll()
         if let handle = dylibHandle?.raw {
             dlclose(handle)
         }
@@ -467,29 +537,47 @@ private actor UrsulaFFIActor {
             if let symSingWavEx = dlsym(handle, "ursula_engine_sing_wav_ex") {
                 self.fnSingWavEx = unsafeBitCast(symSingWavEx, to: UrsulaEngineSingWavExFn.self)
             }
+            if let symSingPcm = dlsym(handle, "ursula_engine_sing_pcm"),
+               let symFreePcm = dlsym(handle, "ursula_engine_free_pcm") {
+                self.fnSingPcm = unsafeBitCast(symSingPcm, to: UrsulaEngineSingPcmFn.self)
+                self.fnFreePcm = unsafeBitCast(symFreePcm, to: UrsulaEngineFreePcmFn.self)
+            }
             return true
         }
         return false
     }
 
-    func canSingInProcess(sliders: ExpressionSliders, doubleTrack: Bool) -> Bool {
-        guard !doubleTrack, ensureLoaded() else { return false }
+    func canSingPcmInProcess(physicsPreset: PhysicsPreset) -> Bool {
+        physicsPreset == .neutral && ensureLoaded() && fnSingPcm != nil && fnFreePcm != nil
+    }
+
+    func canSingInProcess(sliders: ExpressionSliders, doubleTrack: Bool, physicsPreset: PhysicsPreset) -> Bool {
+        guard physicsPreset == .neutral, !doubleTrack, ensureLoaded() else { return false }
         if fnSingWavEx != nil {
             return true
         }
         return sliders.hasNeutralExtendedSliders
     }
 
+    private func touchCacheKey(_ key: EngineKey) {
+        if let idx = cacheLRUOrder.firstIndex(of: key) {
+            cacheLRUOrder.remove(at: idx)
+        }
+        cacheLRUOrder.append(key)
+    }
+
     private func ensureEngine(flowPath: String, vocoderPath: String) throws -> (OpaquePointer, Bool) {
         let key = EngineKey(flowPath: flowPath, vocoderPath: vocoderPath)
-        if cachedKey == key, let existing = cachedEngine?.raw {
+        if let existing = cachedEngines[key]?.raw {
+            touchCacheKey(key)
             return (existing, false)
         }
 
-        if let old = cachedEngine?.raw {
-            fnDestroy?(old)
-            cachedEngine = nil
-            cachedKey = nil
+        if cachedEngines.count >= Self.maxCachedHandles, let oldestKey = cacheLRUOrder.first {
+            cacheLRUOrder.removeFirst()
+            if let evicted = cachedEngines.removeValue(forKey: oldestKey)?.raw {
+                fnDestroy?(evicted)
+            }
         }
 
         guard let create = fnCreate else {
@@ -510,9 +598,117 @@ private actor UrsulaFFIActor {
             throw EngineBridgeError.ffiError(msg.isEmpty ? "failed to create resident engine handle" : msg)
         }
 
-        cachedEngine = SendableOpaquePointer(raw: validHandle)
-        cachedKey = key
+        cachedEngines[key] = SendableOpaquePointer(raw: validHandle)
+        touchCacheKey(key)
         return (validHandle, true)
+    }
+
+    func singPcm(
+        flowPath: String,
+        vocoderPath: String,
+        singerID: UInt32,
+        lyrics: String,
+        midiCSV: String,
+        tempo: Float,
+        sliders: ExpressionSliders,
+        cleanStudio: Float,
+        seed: UInt64,
+        doubleTrack: Bool,
+        refineSteps: Int32,
+        shellPath: String?,
+        presetID: String?,
+        prompt: String?,
+        physicsPreset: PhysicsPreset
+    ) throws -> FFIPcmPayload? {
+        guard canSingPcmInProcess(physicsPreset: physicsPreset),
+              let singPcm = fnSingPcm,
+              let freePcm = fnFreePcm else {
+            return nil
+        }
+
+        let (engine, reloaded) = try ensureEngine(flowPath: flowPath, vocoderPath: vocoderPath)
+        var errBuf = [CChar](repeating: 0, count: 1024)
+        // Exact C ABI layout of UrsulaPcmBuffer:
+        // offset 0:  float* samples (8 bytes)
+        // offset 8:  size_t sample_count (8 bytes)
+        // offset 16: uint32_t sample_rate (4 bytes)
+        // offset 20: uint32_t channels (4 bytes)
+        let pcmRaw = UnsafeMutableRawPointer.allocate(byteCount: 24, alignment: 8)
+        pcmRaw.initializeMemory(as: UInt8.self, repeating: 0, count: 24)
+        defer {
+            freePcm(pcmRaw)
+            pcmRaw.deallocate()
+        }
+
+        let status: Int32 = lyrics.withCString { lyricsPtr in
+            midiCSV.withCString { midiPtr in
+                Self.withOptionalCString(shellPath) { shellPtr in
+                    Self.withOptionalCString(presetID) { presetPtr in
+                        Self.withOptionalCString(prompt) { promptPtr in
+                            errBuf.withUnsafeMutableBufferPointer { errPtr in
+                                singPcm(
+                                    engine,
+                                    singerID,
+                                    lyricsPtr,
+                                    midiPtr,
+                                    tempo,
+                                    Float(sliders.breath),
+                                    Float(sliders.tension),
+                                    cleanStudio,
+                                    Float(sliders.chest),
+                                    Float(sliders.air),
+                                    Float(sliders.brightness),
+                                    Float(sliders.fry),
+                                    seed,
+                                    doubleTrack ? 1 : 0,
+                                    refineSteps,
+                                    shellPtr,
+                                    presetPtr,
+                                    promptPtr,
+                                    pcmRaw,
+                                    errPtr.baseAddress,
+                                    errPtr.count
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        guard status == Self.statusOK else {
+            let msg = Self.decodeCString(errBuf)
+            throw EngineBridgeError.ffiError(msg.isEmpty ? "PCM synthesis failed (code \(status))" : msg)
+        }
+
+        let samplesPtr = pcmRaw.load(fromByteOffset: 0, as: UnsafeMutablePointer<Float>?.self)
+        let sampleCount = pcmRaw.load(fromByteOffset: 8, as: size_t.self)
+        let sampleRateU32 = pcmRaw.load(fromByteOffset: 16, as: UInt32.self)
+        let channelsU32 = pcmRaw.load(fromByteOffset: 20, as: UInt32.self)
+
+        let channelCount = Int(channelsU32)
+        let sampleRate = Double(sampleRateU32)
+        guard let samplesPtr,
+              sampleCount > 0,
+              sampleRate > 0,
+              channelCount == 1 || channelCount == 2 else {
+            throw EngineBridgeError.ffiError("ursula_engine_sing_pcm returned an empty or invalid PCM buffer")
+        }
+
+        let frameCount = sampleCount / channelCount
+        guard frameCount > 0 else {
+            throw EngineBridgeError.ffiError("ursula_engine_sing_pcm returned zero audio frames")
+        }
+
+        let usableCount = frameCount * channelCount
+        let copied = Array(UnsafeBufferPointer(start: samplesPtr, count: usableCount))
+        return FFIPcmPayload(
+            interleaved: copied,
+            frameCount: frameCount,
+            sampleRate: sampleRate,
+            channelCount: channelCount,
+            reloaded: reloaded
+        )
     }
 
     func singWav(
@@ -528,9 +724,10 @@ private actor UrsulaFFIActor {
         presetID: String?,
         prompt: String?,
         outWavPath: String,
-        doubleTrack: Bool
+        doubleTrack: Bool,
+        physicsPreset: PhysicsPreset
     ) throws -> FFISingOutcome? {
-        guard canSingInProcess(sliders: sliders, doubleTrack: doubleTrack) else {
+        guard canSingInProcess(sliders: sliders, doubleTrack: doubleTrack, physicsPreset: physicsPreset) else {
             return nil
         }
 
@@ -766,8 +963,15 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
     @Published private(set) var presets: [UrsulaPreset] = []
     @Published private(set) var voices: [UrsulaVoice] = []
 
+    private enum ActivePlaybackMode {
+        case none
+        case pcmEngine
+        case wavPlayer
+    }
+
     @Published var selectedPreset: UrsulaPreset?
     @Published var selectedVocoder: VocoderKind = .omniEcho
+    @Published var selectedPhysics: PhysicsPreset = .neutral
     @Published var sliders: ExpressionSliders = ExpressionSliders()
     @Published var activeShell: ClonedShellInfo?
 
@@ -779,9 +983,11 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
     @Published private(set) var lastRTF: Double?
     @Published private(set) var lastMatchedRules: [String] = []
     @Published private(set) var lastRenderedWAV: URL?
+    @Published private(set) var hasPlayableAudio: Bool = false
+    @Published private(set) var isDiskFreePCM: Bool = false
     @Published private(set) var errorBanner: String?
 
-    // Live AVAudioPlayer transport & 60 Hz meter state
+    // Live AVAudioEngine / AVAudioPlayer transport & 60 Hz meter state
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var audioLevel: Double = 0.0
     @Published private(set) var currentTime: TimeInterval = 0.0
@@ -789,7 +995,17 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     private let executor = ProcessExecutor()
     private let ffi: UrsulaFFIActor
+    private var playbackMode: ActivePlaybackMode = .none
     private var audioPlayer: AVAudioPlayer?
+    private let audioEngine = AVAudioEngine()
+    private let playerNode = AVAudioPlayerNode()
+    private var isPlayerNodeAttached: Bool = false
+    private var connectedFormat: AVAudioFormat?
+    private var currentPCMBuffer: AVAudioPCMBuffer?
+    private var pcmBaseFrame: AVAudioFramePosition = 0
+    private var pcmGeneration: UInt64 = 0
+    private var pcmIsPaused: Bool = false
+    private var pcmNeedsReschedule: Bool = false
     private var meterTimer: Timer?
     private var smoothedLevel: Double = 0.0
 
@@ -881,14 +1097,15 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
         statusText = "SHELL CLEARED · PRESET ACTIVE"
     }
 
-    // MARK: - Synthesize 48 kHz WAV
+    // MARK: - Synthesize 48 kHz Audio (Zero-Disk PCM FFI + WAV / CLI Fallbacks)
 
     @discardableResult
     func synthesize(
         lyrics: String,
         midiCSV: String,
         prompt: String = "",
-        doubleTrack: Bool = false
+        doubleTrack: Bool = false,
+        seed: UInt64 = 0
     ) async -> SynthesisResult? {
         guard !isSynthesizing else { return nil }
 
@@ -915,16 +1132,24 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
             return nil
         }
 
-        let outDir = fm.temporaryDirectory.appendingPathComponent("ursula-glass-renders", isDirectory: true)
-        try? fm.createDirectory(at: outDir, withIntermediateDirectories: true)
-        let outWAV = outDir.appendingPathComponent("ursula_\(Int(Date().timeIntervalSince1970 * 1000)).wav")
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let activeSliders = sliders
         let activePresetID = activeShell == nil ? preset?.id : nil
         let activeShellPath = activeShell?.shellPath
+        let activePhysics = selectedPhysics
 
-        let willUseFFI = await ffi.canSingInProcess(sliders: activeSliders, doubleTrack: doubleTrack)
-        if !willUseFFI {
+        let willUsePCM = await ffi.canSingPcmInProcess(physicsPreset: activePhysics)
+        let willUseFFIWav: Bool
+        if willUsePCM {
+            willUseFFIWav = false
+        } else {
+            willUseFFIWav = await ffi.canSingInProcess(
+                sliders: activeSliders,
+                doubleTrack: doubleTrack,
+                physicsPreset: activePhysics
+            )
+        }
+        if !willUsePCM && !willUseFFIWav {
             guard fm.isExecutableFile(atPath: binaryURL.path) else {
                 errorBanner = EngineBridgeError.binaryNotFound(binaryURL.path).localizedDescription
                 return nil
@@ -933,14 +1158,65 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
 
         isSynthesizing = true
         errorBanner = nil
-        statusText = willUseFFI
-            ? "RENDERING · \(selectedVocoder.shortLabel) · FFI…"
-            : "RENDERING · \(selectedVocoder.shortLabel)…"
+        if willUsePCM {
+            statusText = "RENDERING · \(selectedVocoder.shortLabel) · FFI PCM…"
+        } else if willUseFFIWav {
+            statusText = "RENDERING · \(selectedVocoder.shortLabel) · FFI…"
+        } else if activePhysics != .neutral {
+            statusText = "RENDERING · \(selectedVocoder.shortLabel) · \(activePhysics.shortLabel)…"
+        } else {
+            statusText = "RENDERING · \(selectedVocoder.shortLabel)…"
+        }
 
         let start = CFAbsoluteTimeGetCurrent()
         do {
-            var usedFFI = false
-            if willUseFFI,
+            // 1. Primary path: Zero-disk in-RAM PCM streaming via ursula_engine_sing_pcm + AVAudioEngine
+            if willUsePCM,
+               let payload = try await ffi.singPcm(
+                   flowPath: flowURL.path,
+                   vocoderPath: vocoderURL.path,
+                   singerID: UInt32(max(voiceID, 0)),
+                   lyrics: trimmedLyrics,
+                   midiCSV: trimmedMidi,
+                   tempo: 120.0,
+                   sliders: activeSliders,
+                   cleanStudio: 1.0,
+                   seed: seed,
+                   doubleTrack: doubleTrack,
+                   refineSteps: 0,
+                   shellPath: activeShellPath,
+                   presetID: activePresetID,
+                   prompt: trimmedPrompt.isEmpty ? nil : trimmedPrompt,
+                   physicsPreset: activePhysics
+               ) {
+                let elapsed = CFAbsoluteTimeGetCurrent() - start
+                let audioDuration = try loadAndPlayPCM(payload: payload)
+                let rtf = audioDuration > 0.001 ? elapsed / audioDuration : 0.0
+
+                self.lastRenderedWAV = nil
+                self.hasPlayableAudio = true
+                self.isDiskFreePCM = true
+                self.lastRTF = rtf
+                self.statusText = String(format: "%.2fx RTF · %@ · FFI PCM · 0ms disk-free", rtf, selectedVocoder.shortLabel)
+                self.isSynthesizing = false
+
+                return SynthesisResult(
+                    wavURL: nil,
+                    elapsedSec: elapsed,
+                    audioDurationSec: audioDuration,
+                    rtf: rtf,
+                    vocoder: selectedVocoder,
+                    usedPCMStream: true
+                )
+            }
+
+            // 2. Fallback paths: ursula_engine_sing_wav_ex or CLI `ursula sing` (also used for non-neutral physics sculpt)
+            let outDir = fm.temporaryDirectory.appendingPathComponent("ursula-glass-renders", isDirectory: true)
+            try? fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+            let outWAV = outDir.appendingPathComponent("ursula_\(Int(Date().timeIntervalSince1970 * 1000)).wav")
+
+            var usedFFIWav = false
+            if willUseFFIWav,
                let _ = try await ffi.singWav(
                    flowPath: flowURL.path,
                    vocoderPath: vocoderURL.path,
@@ -954,9 +1230,10 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
                    presetID: activePresetID,
                    prompt: trimmedPrompt.isEmpty ? nil : trimmedPrompt,
                    outWavPath: outWAV.path,
-                   doubleTrack: doubleTrack
+                   doubleTrack: doubleTrack,
+                   physicsPreset: activePhysics
                ) {
-                usedFFI = true
+                usedFFIWav = true
             } else {
                 guard fm.isExecutableFile(atPath: binaryURL.path) else {
                     throw EngineBridgeError.binaryNotFound(binaryURL.path)
@@ -984,6 +1261,10 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
                     "--wav-format", "pcm16",
                     "--presets-file", presetsFileURL.path
                 ]
+
+                if activePhysics != .neutral {
+                    args.append(contentsOf: ["--physics", activePhysics.rawValue])
+                }
 
                 if let activePresetID {
                     args.append(contentsOf: ["--preset", activePresetID])
@@ -1018,9 +1299,13 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
             let rtf = audioDuration > 0.001 ? elapsed / audioDuration : 0.0
 
             self.lastRenderedWAV = outWAV
+            self.hasPlayableAudio = true
+            self.isDiskFreePCM = false
             self.lastRTF = rtf
-            if usedFFI {
+            if usedFFIWav {
                 self.statusText = String(format: "%.2fx RTF · %@ · FFI · 0ms reload", rtf, selectedVocoder.shortLabel)
+            } else if activePhysics != .neutral {
+                self.statusText = String(format: "%.2fx RTF · %@ · %@ · %.2fs", rtf, selectedVocoder.shortLabel, activePhysics.shortLabel, audioDuration)
             } else {
                 self.statusText = String(format: "%.2fx RTF · %@ · %.2fs", rtf, selectedVocoder.shortLabel, audioDuration)
             }
@@ -1031,7 +1316,8 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
                 elapsedSec: elapsed,
                 audioDurationSec: audioDuration,
                 rtf: rtf,
-                vocoder: selectedVocoder
+                vocoder: selectedVocoder,
+                usedPCMStream: false
             )
         } catch {
             self.isSynthesizing = false
@@ -1238,16 +1524,192 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
         }
     }
 
-    // MARK: - AVAudioPlayer & 60 Hz Live Metering
+    // MARK: - Zero-Disk AVAudioEngine PCM & AVAudioPlayer Transport + 60 Hz Metering
+
+    @discardableResult
+    private func loadAndPlayPCM(payload: FFIPcmPayload) throws -> TimeInterval {
+        stopPlayback()
+        audioPlayer = nil
+
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: payload.sampleRate,
+            channels: AVAudioChannelCount(payload.channelCount),
+            interleaved: false
+        ) else {
+            throw EngineBridgeError.ffiError("failed to create AVAudioFormat for \(Int(payload.sampleRate)) Hz / \(payload.channelCount)ch")
+        }
+
+        guard let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: AVAudioFrameCount(payload.frameCount)
+        ), let channelData = buffer.floatChannelData else {
+            throw EngineBridgeError.ffiError("failed to allocate AVAudioPCMBuffer (\(payload.frameCount) frames)")
+        }
+
+        let chCount = payload.channelCount
+        let frameCount = payload.frameCount
+        payload.interleaved.withUnsafeBufferPointer { srcPtr in
+            guard let src = srcPtr.baseAddress else { return }
+            if chCount == 1 {
+                channelData[0].update(from: src, count: frameCount)
+            } else {
+                for ch in 0..<chCount {
+                    let dst = channelData[ch]
+                    for frame in 0..<frameCount {
+                        dst[frame] = src[frame * chCount + ch]
+                    }
+                }
+            }
+        }
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+
+        if !isPlayerNodeAttached {
+            audioEngine.attach(playerNode)
+            isPlayerNodeAttached = true
+        }
+        if connectedFormat?.sampleRate != format.sampleRate || connectedFormat?.channelCount != format.channelCount {
+            playerNode.stop()
+            audioEngine.disconnectNodeOutput(playerNode)
+            audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: format)
+            connectedFormat = format
+        }
+
+        self.currentPCMBuffer = buffer
+        self.playbackMode = .pcmEngine
+        self.duration = Double(frameCount) / payload.sampleRate
+        self.currentTime = 0
+        self.pcmBaseFrame = 0
+        self.pcmIsPaused = false
+        self.pcmNeedsReschedule = false
+
+        try scheduleAndPlayPCM(fromFrame: 0, autoPlay: true)
+        return self.duration
+    }
+
+    private func ensureAudioEngineRunning() throws {
+        if !audioEngine.isRunning {
+            audioEngine.prepare()
+            try audioEngine.start()
+        }
+    }
+
+    private func makePCMSlice(from startFrame: AVAudioFramePosition) -> AVAudioPCMBuffer? {
+        guard let source = currentPCMBuffer, let srcData = source.floatChannelData else {
+            return nil
+        }
+        let totalFrames = AVAudioFramePosition(source.frameLength)
+        let clampedStart = min(max(startFrame, 0), max(totalFrames - 1, 0))
+        if clampedStart == 0 {
+            return source
+        }
+        let remaining = Int(totalFrames - clampedStart)
+        guard remaining > 0,
+              let slice = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: AVAudioFrameCount(remaining)),
+              let dstData = slice.floatChannelData else {
+            return nil
+        }
+        let chCount = Int(source.format.channelCount)
+        let offset = Int(clampedStart)
+        for ch in 0..<chCount {
+            dstData[ch].update(from: srcData[ch].advanced(by: offset), count: remaining)
+        }
+        slice.frameLength = AVAudioFrameCount(remaining)
+        return slice
+    }
+
+    private func scheduleAndPlayPCM(fromFrame startFrame: AVAudioFramePosition, autoPlay: Bool) throws {
+        guard let buffer = currentPCMBuffer else { return }
+        let sampleRate = buffer.format.sampleRate
+        let totalFrames = AVAudioFramePosition(buffer.frameLength)
+        let clampedStart = min(max(startFrame, 0), max(totalFrames - 1, 0))
+        guard let scheduled = makePCMSlice(from: clampedStart) else { return }
+
+        pcmGeneration &+= 1
+        let gen = pcmGeneration
+        playerNode.stop()
+        pcmBaseFrame = clampedStart
+        currentTime = sampleRate > 0 ? Double(clampedStart) / sampleRate : 0
+
+        try ensureAudioEngineRunning()
+
+        playerNode.scheduleBuffer(
+            scheduled,
+            at: nil,
+            options: [],
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.pcmGeneration == gen, self.playbackMode == .pcmEngine else { return }
+                self.isPlaying = false
+                self.pcmIsPaused = false
+                self.pcmNeedsReschedule = true
+                self.pcmBaseFrame = 0
+                self.currentTime = self.duration
+                self.stopMeterTimer(resetLevel: true)
+            }
+        }
+
+        if autoPlay {
+            playerNode.play()
+            self.pcmIsPaused = false
+            self.pcmNeedsReschedule = false
+            self.isPlaying = true
+            startMeterTimer()
+        } else {
+            self.pcmIsPaused = false
+            self.pcmNeedsReschedule = false
+            self.isPlaying = false
+            stopMeterTimer(resetLevel: true)
+        }
+    }
+
+    private func currentPCMFrame() -> AVAudioFramePosition {
+        guard let buffer = currentPCMBuffer else { return 0 }
+        let totalFrames = AVAudioFramePosition(buffer.frameLength)
+        guard let nodeTime = playerNode.lastRenderTime,
+              let playerTime = playerNode.playerTime(forNodeTime: nodeTime) else {
+            return min(max(pcmBaseFrame, 0), totalFrames)
+        }
+        return min(max(pcmBaseFrame + max(playerTime.sampleTime, 0), 0), totalFrames)
+    }
+
+    private func computePCMLevel(atFrame centerFrame: AVAudioFramePosition) -> Double {
+        guard let buffer = currentPCMBuffer, let channelData = buffer.floatChannelData else {
+            return 0.0
+        }
+        let totalFrames = Int(buffer.frameLength)
+        guard totalFrames > 0 else { return 0.0 }
+        let chCount = Int(buffer.format.channelCount)
+        let windowFrames = min(max(Int(buffer.format.sampleRate * 0.025), 256), 2048)
+        let start = min(max(Int(centerFrame) - windowFrames / 4, 0), max(totalFrames - 1, 0))
+        let end = min(start + windowFrames, totalFrames)
+        let count = end - start
+        guard count > 0 else { return 0.0 }
+
+        var sumSq: Double = 0.0
+        for ch in 0..<chCount {
+            let ptr = channelData[ch]
+            for idx in start..<end {
+                let s = Double(ptr[idx])
+                sumSq += s * s
+            }
+        }
+        let rms = sqrt(sumSq / Double(count * chCount))
+        let db = 20.0 * log10(max(rms, 1e-6))
+        return min(max((db + 54.0) / 50.0, 0.0), 1.0)
+    }
 
     @discardableResult
     func loadAndPlay(url: URL) throws -> TimeInterval {
         stopPlayback()
+        currentPCMBuffer = nil
         let player = try AVAudioPlayer(contentsOf: url)
         player.delegate = self
         player.isMeteringEnabled = true
         player.prepareToPlay()
         self.audioPlayer = player
+        self.playbackMode = .wavPlayer
         self.duration = player.duration
         self.currentTime = 0
         player.play()
@@ -1257,34 +1719,98 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
     }
 
     func togglePlayPause() {
-        guard let player = audioPlayer else { return }
-        if player.isPlaying {
-            player.pause()
-            isPlaying = false
-            stopMeterTimer(resetLevel: true)
-        } else {
-            if player.currentTime >= player.duration - 0.02 {
-                player.currentTime = 0
+        switch playbackMode {
+        case .pcmEngine:
+            guard currentPCMBuffer != nil else { return }
+            if isPlaying {
+                let frame = currentPCMFrame()
+                if let sr = currentPCMBuffer?.format.sampleRate, sr > 0 {
+                    currentTime = Double(frame) / sr
+                }
+                playerNode.pause()
+                isPlaying = false
+                pcmIsPaused = true
+                stopMeterTimer(resetLevel: true)
+            } else if pcmIsPaused {
+                do {
+                    try ensureAudioEngineRunning()
+                    playerNode.play()
+                    pcmIsPaused = false
+                    isPlaying = true
+                    startMeterTimer()
+                } catch {
+                    errorBanner = "Audio engine failed to resume: \(error.localizedDescription)"
+                }
+            } else {
+                let startFrame = pcmNeedsReschedule ? 0 : pcmBaseFrame
+                do {
+                    try scheduleAndPlayPCM(fromFrame: startFrame, autoPlay: true)
+                } catch {
+                    errorBanner = "Audio engine failed to play: \(error.localizedDescription)"
+                }
             }
-            player.play()
-            isPlaying = true
-            startMeterTimer()
+        case .wavPlayer:
+            guard let player = audioPlayer else { return }
+            if player.isPlaying {
+                player.pause()
+                isPlaying = false
+                stopMeterTimer(resetLevel: true)
+            } else {
+                if player.currentTime >= player.duration - 0.02 {
+                    player.currentTime = 0
+                }
+                player.play()
+                isPlaying = true
+                startMeterTimer()
+            }
+        case .none:
+            break
         }
     }
 
     func stopPlayback() {
-        audioPlayer?.stop()
-        audioPlayer?.currentTime = 0
+        switch playbackMode {
+        case .pcmEngine:
+            pcmGeneration &+= 1
+            playerNode.stop()
+            pcmBaseFrame = 0
+            pcmIsPaused = false
+            pcmNeedsReschedule = false
+        case .wavPlayer:
+            audioPlayer?.stop()
+            audioPlayer?.currentTime = 0
+        case .none:
+            if isPlayerNodeAttached {
+                pcmGeneration &+= 1
+                playerNode.stop()
+            }
+            audioPlayer?.stop()
+            audioPlayer?.currentTime = 0
+        }
         isPlaying = false
         currentTime = 0
         stopMeterTimer(resetLevel: true)
     }
 
     func seek(to fraction: Double) {
-        guard let player = audioPlayer, player.duration > 0 else { return }
         let clamped = min(max(fraction, 0.0), 1.0)
-        player.currentTime = clamped * player.duration
-        currentTime = player.currentTime
+        switch playbackMode {
+        case .pcmEngine:
+            guard let buffer = currentPCMBuffer else { return }
+            let targetFrame = AVAudioFramePosition(clamped * Double(buffer.frameLength))
+            let resume = isPlaying
+            do {
+                try scheduleAndPlayPCM(fromFrame: targetFrame, autoPlay: resume)
+            } catch {
+                errorBanner = "Audio seek failed: \(error.localizedDescription)"
+            }
+        case .wavPlayer:
+            guard let player = audioPlayer, player.duration > 0 else { return }
+            player.currentTime = clamped * player.duration
+            currentTime = player.currentTime
+        case .none:
+            break
+        }
     }
 
     private func startMeterTimer() {
@@ -1308,19 +1834,34 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
     }
 
     private func sampleAudioMeter() {
-        guard let player = audioPlayer, player.isPlaying else {
-            isPlaying = false
-            smoothedLevel *= 0.82
-            audioLevel = smoothedLevel < 0.005 ? 0.0 : smoothedLevel
-            if audioLevel == 0.0 {
-                stopMeterTimer(resetLevel: true)
+        let normalized: Double
+        switch playbackMode {
+        case .pcmEngine:
+            guard isPlaying, let buffer = currentPCMBuffer else {
+                decayOrStopMeter()
+                return
             }
+            let frame = currentPCMFrame()
+            let sr = buffer.format.sampleRate
+            if sr > 0 {
+                self.currentTime = min(Double(frame) / sr, self.duration)
+            }
+            normalized = computePCMLevel(atFrame: frame)
+        case .wavPlayer:
+            guard let player = audioPlayer, player.isPlaying else {
+                isPlaying = false
+                decayOrStopMeter()
+                return
+            }
+            player.updateMeters()
+            let powerDb = Double(player.averagePower(forChannel: 0)) // typically -60 ... 0 dB
+            normalized = min(max((powerDb + 54.0) / 50.0, 0.0), 1.0)
+            self.currentTime = player.currentTime
+        case .none:
+            decayOrStopMeter()
             return
         }
 
-        player.updateMeters()
-        let powerDb = Double(player.averagePower(forChannel: 0)) // typically -60 ... 0 dB
-        let normalized = min(max((powerDb + 54.0) / 50.0, 0.0), 1.0)
         // Fast attack, smooth liquid decay
         if normalized > smoothedLevel {
             smoothedLevel = smoothedLevel * 0.45 + normalized * 0.55
@@ -1328,7 +1869,14 @@ final class UrsulaEngineBridge: NSObject, ObservableObject, AVAudioPlayerDelegat
             smoothedLevel = smoothedLevel * 0.84 + normalized * 0.16
         }
         self.audioLevel = smoothedLevel
-        self.currentTime = player.currentTime
+    }
+
+    private func decayOrStopMeter() {
+        smoothedLevel *= 0.82
+        audioLevel = smoothedLevel < 0.005 ? 0.0 : smoothedLevel
+        if audioLevel == 0.0 {
+            stopMeterTimer(resetLevel: true)
+        }
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {

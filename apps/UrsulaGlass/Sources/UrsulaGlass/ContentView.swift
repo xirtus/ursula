@@ -564,16 +564,71 @@ struct ContentView: View {
             .padding(12)
             .glassPanel(cornerRadius: 16)
 
-            // 6 Glass Expression Sliders (3 x 2 Grid)
+            // 6 Glass Expression Sliders (3 x 2 Grid) + Physics Acoustics Sculpt Selector
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
+                HStack(spacing: 10) {
                     Text("GLASS EXPRESSION MATRIX")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.54))
-                    Spacer()
+                        .lineLimit(1)
+
+                    Spacer(minLength: 6)
+
+                    // Compact Dark Liquid Glass Physics Sculpt Selector
+                    HStack(spacing: 3) {
+                        Text("PHYSICS")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.42))
+                            .padding(.leading, 6)
+                            .padding(.trailing, 3)
+
+                        ForEach(PhysicsPreset.allCases) { preset in
+                            let isSelected = bridge.selectedPhysics == preset
+                            let accent = physicsAccent(for: preset)
+                            Button {
+                                withAnimation(.snappy(duration: 0.18)) {
+                                    bridge.selectedPhysics = preset
+                                }
+                            } label: {
+                                Text(preset.displayLabel)
+                                    .font(.system(size: 10, weight: isSelected ? .semibold : .medium, design: .rounded))
+                                    .foregroundStyle(isSelected ? .white : .white.opacity(0.58))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        Group {
+                                            if isSelected {
+                                                Capsule()
+                                                    .fill(
+                                                        LinearGradient(
+                                                            colors: [
+                                                                accent.opacity(0.48),
+                                                                Color(red: 0.42, green: 0.30, blue: 0.84).opacity(0.42)
+                                                            ],
+                                                            startPoint: .leading,
+                                                            endPoint: .trailing
+                                                        )
+                                                    )
+                                                    .overlay(Capsule().strokeBorder(accent.opacity(0.75), lineWidth: 1))
+                                                    .shadow(color: accent.opacity(0.35), radius: 6)
+                                            } else {
+                                                Capsule().fill(.clear)
+                                            }
+                                        }
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(3)
+                    .background(.black.opacity(0.30), in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.11), lineWidth: 1))
+
                     Text("MODE: \(bridge.sliders.mode.uppercased())")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Color(red: 0.56, green: 0.88, blue: 1.0).opacity(0.85))
+                        .lineLimit(1)
                 }
 
                 LazyVGrid(
@@ -710,7 +765,7 @@ struct ContentView: View {
                         .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
-                .disabled(bridge.lastRenderedWAV == nil)
+                .disabled(!bridge.hasPlayableAudio)
 
                 Button {
                     bridge.stopPlayback()
@@ -722,7 +777,7 @@ struct ContentView: View {
                         .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
-                .disabled(bridge.lastRenderedWAV == nil)
+                .disabled(!bridge.hasPlayableAudio)
             }
 
             // Scrubber + Timecode
@@ -793,6 +848,15 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Reveal rendered 48 kHz WAV in Finder")
+            } else if bridge.isDiskFreePCM {
+                Text("RAM PCM")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Color(red: 0.36, green: 0.96, blue: 0.84))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color(red: 0.14, green: 0.42, blue: 0.40).opacity(0.32), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color(red: 0.36, green: 0.96, blue: 0.84).opacity(0.45), lineWidth: 1))
+                    .help("Zero-disk in-RAM PCM streaming via AVAudioEngine")
             }
         }
         .padding(.horizontal, 14)
@@ -801,6 +865,19 @@ struct ContentView: View {
     }
 
     // MARK: - Helpers
+
+    private func physicsAccent(for preset: PhysicsPreset) -> Color {
+        switch preset {
+        case .neutral:
+            return Color(red: 0.32, green: 0.82, blue: 1.0)
+        case .vocalSilk:
+            return Color(red: 0.36, green: 0.96, blue: 0.82)
+        case .operaticRing:
+            return Color(red: 0.98, green: 0.72, blue: 0.34)
+        case .breathyIntimate:
+            return Color(red: 0.88, green: 0.48, blue: 0.98)
+        }
+    }
 
     private func formatTime(_ seconds: TimeInterval) -> String {
         let total = max(0, Int(seconds.rounded(.down)))

@@ -67,6 +67,8 @@ DEFAULT_REFINE_STEPS = 0
 DEFAULT_REFINE_SIGMA = 0.08  # Aligned with Rust CLI Flow2Params::default()
 DEFAULT_WAV_FORMAT = "pcm16"
 ALLOWED_WAV_FORMATS: Tuple[str, ...] = ("pcm16", "pcm24", "f32")
+DEFAULT_PHYSICS_PRESET = "neutral"
+PHYSICS_PRESETS: Tuple[str, ...] = ("neutral", "vocal_silk", "operatic_ring", "breathy_intimate")
 
 # Per-voice model routing allowlist (TOP_NOTCH_QUALITY_PLAN.md Phase 1 §1).
 # Base voices (0..=21) route to ursula_flow2_22.bin to avoid the measured
@@ -1035,6 +1037,9 @@ def build_presets_response() -> Dict[str, Any]:
     routing_policy["preset_cli_supported"] = cli_flags["preset"]
     routing_policy["prompt_cli_supported"] = cli_flags["prompt"]
     routing_policy["shell_cli_supported"] = cli_flags["shell"]
+    routing_policy["physics_cli_supported"] = cli_flags["physics"]
+    routing_policy["default_physics_preset"] = DEFAULT_PHYSICS_PRESET
+    routing_policy["physics_presets"] = list(PHYSICS_PRESETS)
 
     return {
         "ok": True,
@@ -1052,6 +1057,7 @@ def build_presets_response() -> Dict[str, Any]:
             "preset_cli_supported": cli_flags["preset"],
             "prompt_cli_supported": cli_flags["prompt"],
             "shell_cli_supported": cli_flags["shell"],
+            "physics_cli_supported": cli_flags["physics"],
         },
         "slider_registry": vault.get("slider_registry", {}),
         "total_presets": len(enriched_presets),
@@ -1061,9 +1067,9 @@ def build_presets_response() -> Dict[str, Any]:
 
 
 def get_cli_supported_flags() -> Dict[str, bool]:
-    """Detect optional flags (--wav-format, --preset, --prompt, --shell) advertised by the ursula binary."""
+    """Detect optional flags (--wav-format, --preset, --prompt, --shell, --physics) advertised by the ursula binary."""
     global _CLI_FLAGS_CACHE
-    empty = {"wav_format": False, "preset": False, "prompt": False, "shell": False}
+    empty = {"wav_format": False, "preset": False, "prompt": False, "shell": False, "physics": False}
     try:
         st = URSULA_BIN.stat()
         key = (st.st_mtime_ns, st.st_size)
@@ -1086,7 +1092,8 @@ def get_cli_supported_flags() -> Dict[str, bool]:
         flags["preset"] = bool(re.search(r"(?:^|\s)--preset(?:\s|$|=)", help_text))
         flags["prompt"] = bool(re.search(r"(?:^|\s)--prompt(?:\s|$|=)", help_text))
         has_shell = bool(re.search(r"(?:^|\s)--shell(?:\s|$|=)", help_text))
-        if not has_shell:
+        has_physics = bool(re.search(r"(?:^|\s)--physics(?:\s|$|=)", help_text))
+        if not has_shell or not has_physics:
             proc_sing = subprocess.run(
                 [str(URSULA_BIN), "sing", "--help"],
                 stdout=subprocess.PIPE,
@@ -1096,8 +1103,12 @@ def get_cli_supported_flags() -> Dict[str, bool]:
                 check=False,
             )
             sing_help = (proc_sing.stdout or "") + "\n" + (proc_sing.stderr or "")
-            has_shell = bool(re.search(r"(?:^|\s)--shell(?:\s|$|=)", sing_help))
+            if not has_shell:
+                has_shell = bool(re.search(r"(?:^|\s)--shell(?:\s|$|=)", sing_help))
+            if not has_physics:
+                has_physics = bool(re.search(r"(?:^|\s)--physics(?:\s|$|=)", sing_help))
         flags["shell"] = has_shell
+        flags["physics"] = has_physics
     except (OSError, subprocess.SubprocessError):
         flags = dict(empty)
     _CLI_FLAGS_CACHE = (key[0], key[1], flags)
@@ -1143,6 +1154,33 @@ def resolve_wav_format(
     }
 
 
+def resolve_physics_preset(
+    physics_req: Any,
+    cli_supported: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Validate optional physics sculpt preset and gate --physics on CLI support."""
+    if physics_req is None or (isinstance(physics_req, str) and not physics_req.strip()):
+        preset = DEFAULT_PHYSICS_PRESET
+    elif not isinstance(physics_req, str):
+        raise ValueError(
+            f"Invalid physics preset '{physics_req}'. Allowed: {', '.join(PHYSICS_PRESETS)}."
+        )
+    else:
+        preset = physics_req.strip().lower()
+    if preset not in PHYSICS_PRESETS:
+        raise ValueError(
+            f"Unknown physics preset '{physics_req}'. Allowed: {', '.join(PHYSICS_PRESETS)}."
+        )
+    if cli_supported is None:
+        cli_supported = get_cli_supported_flags()["physics"]
+    pass_cli = bool(preset != "neutral" and cli_supported)
+    return {
+        "physics": preset,
+        "cli_flag": ["--physics", preset] if pass_cli else None,
+        "physics_cli_passed": pass_cli,
+    }
+
+
 def detect_active_models() -> Dict[str, Any]:
     """Inspect available VOXFLOW2 models, preferring ursula_flow2_22.bin as the base default."""
     m29 = inspect_flow2_header(FLOW2_29_PATH)
@@ -1184,6 +1222,7 @@ def detect_active_models() -> Dict[str, Any]:
         "preset_cli_supported": cli_flags["preset"],
         "prompt_cli_supported": cli_flags["prompt"],
         "shell_cli_supported": cli_flags["shell"],
+        "physics_cli_supported": cli_flags["physics"],
         "binary_available": URSULA_BIN.is_file() and os.access(URSULA_BIN, os.X_OK),
         "ab_room_available": (STUDIO_DIR / "ursula_ab.html").is_file(),
     }
@@ -1673,6 +1712,12 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         payload.get("wav_format"),
         cli_supported=models["wav_format_cli_supported"],
     )
+    physics_info = resolve_physics_preset(
+        payload.get("physics"),
+        cli_supported=models["physics_cli_supported"],
+    )
+    physics_preset = physics_info["physics"]
+    pass_physics_cli = physics_info["physics_cli_passed"]
 
     lyrics = str(payload.get("lyrics", "")).strip()
     midi_csv = str(payload.get("midi_csv", "")).strip()
@@ -1726,6 +1771,8 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     if pass_shell_cli and shell_path is not None:
         cache_dict["shell_id"] = shell_id
         cache_dict["shell_mtime"] = shell_path.stat().st_mtime_ns
+    if pass_physics_cli:
+        cache_dict["physics"] = physics_preset
     cache_spec = json.dumps(cache_dict, sort_keys=True)
     h = hashlib.sha256(cache_spec.encode("utf-8")).hexdigest()[:16]
     out_wav = RENDERS_DIR / f"sing_{voice['slug']}_{h}.wav"
@@ -1749,11 +1796,13 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "preset_id": preset_id,
             "prompt": prompt_text,
             "shell_id": shell_id,
+            "physics": physics_preset,
             "sliders": controls["sliders"],
             "matched_rules": controls["matched_rules"],
             "preset_cli_passed": pass_preset_cli,
             "prompt_cli_passed": pass_prompt_cli,
             "shell_cli_passed": pass_shell_cli,
+            "physics_cli_passed": pass_physics_cli,
             "refine_steps": refine_steps,
             "refine_sigma": round(refine_sigma, 3),
             "wav_format": wav_fmt_info["wav_format"],
@@ -1793,6 +1842,8 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         cmd.extend(["--prompt", str(prompt_text)])
     if pass_shell_cli and shell_path is not None:
         cmd.extend(["--shell", str(shell_path)])
+    if physics_info["cli_flag"]:
+        cmd.extend(physics_info["cli_flag"])
     if double_track:
         cmd.append("--double-track")
 
@@ -1833,11 +1884,13 @@ def run_sing_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         "preset_id": preset_id,
         "prompt": prompt_text,
         "shell_id": shell_id,
+        "physics": physics_preset,
         "sliders": controls["sliders"],
         "matched_rules": controls["matched_rules"],
         "preset_cli_passed": pass_preset_cli,
         "prompt_cli_passed": pass_prompt_cli,
         "shell_cli_passed": pass_shell_cli,
+        "physics_cli_passed": pass_physics_cli,
         "refine_steps": refine_steps,
         "refine_sigma": round(refine_sigma, 3),
         "wav_format": wav_fmt_info["wav_format"],
@@ -1872,6 +1925,12 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         payload.get("wav_format"),
         cli_supported=models["wav_format_cli_supported"],
     )
+    physics_info = resolve_physics_preset(
+        payload.get("physics"),
+        cli_supported=models["physics_cli_supported"],
+    )
+    physics_preset = physics_info["physics"]
+    pass_physics_cli = physics_info["physics_cli_passed"]
 
     phoneme_raw = str(payload.get("phoneme", "aa")).strip() or "aa"
     lyric_word = str(payload.get("word", "")).strip()
@@ -1945,6 +2004,8 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     if pass_shell_cli and shell_path is not None:
         cache_dict["shell_id"] = shell_id
         cache_dict["shell_mtime"] = shell_path.stat().st_mtime_ns
+    if pass_physics_cli:
+        cache_dict["physics"] = physics_preset
     cache_spec = json.dumps(cache_dict, sort_keys=True)
     h = hashlib.sha256(cache_spec.encode("utf-8")).hexdigest()[:16]
     out_wav = RENDERS_DIR / f"note_{voice['slug']}_m{midi}_{h}.wav"
@@ -1968,11 +2029,13 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             "preset_id": preset_id,
             "prompt": prompt_text,
             "shell_id": shell_id,
+            "physics": physics_preset,
             "sliders": controls["sliders"],
             "matched_rules": controls["matched_rules"],
             "preset_cli_passed": pass_preset_cli,
             "prompt_cli_passed": pass_prompt_cli,
             "shell_cli_passed": pass_shell_cli,
+            "physics_cli_passed": pass_physics_cli,
             "refine_steps": refine_steps,
             "refine_sigma": round(refine_sigma, 3),
             "wav_format": wav_fmt_info["wav_format"],
@@ -2026,6 +2089,8 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         cmd.extend(["--prompt", str(prompt_text)])
     if pass_shell_cli and shell_path is not None:
         cmd.extend(["--shell", str(shell_path)])
+    if physics_info["cli_flag"]:
+        cmd.extend(physics_info["cli_flag"])
     if double_track:
         cmd.append("--double-track")
 
@@ -2066,11 +2131,13 @@ def run_play_note_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         "preset_id": preset_id,
         "prompt": prompt_text,
         "shell_id": shell_id,
+        "physics": physics_preset,
         "sliders": controls["sliders"],
         "matched_rules": controls["matched_rules"],
         "preset_cli_passed": pass_preset_cli,
         "prompt_cli_passed": pass_prompt_cli,
         "shell_cli_passed": pass_shell_cli,
+        "physics_cli_passed": pass_physics_cli,
         "refine_steps": refine_steps,
         "refine_sigma": round(refine_sigma, 3),
         "wav_format": wav_fmt_info["wav_format"],
@@ -2154,6 +2221,9 @@ def build_voices_response() -> Dict[str, Any]:
             "preset_cli_supported": models["preset_cli_supported"],
             "prompt_cli_supported": models["prompt_cli_supported"],
             "shell_cli_supported": models["shell_cli_supported"],
+            "physics_cli_supported": models["physics_cli_supported"],
+            "default_physics_preset": DEFAULT_PHYSICS_PRESET,
+            "physics_presets": list(PHYSICS_PRESETS),
             "default_vocoder": models["default_vocoder"],
         },
         "n_singers": n_singers,
@@ -2301,10 +2371,13 @@ class UrsulaStudioHandler(http.server.BaseHTTPRequestHandler):
                     "default_refine_steps": DEFAULT_REFINE_STEPS,
                     "default_refine_sigma": DEFAULT_REFINE_SIGMA,
                     "default_wav_format": DEFAULT_WAV_FORMAT,
+                    "default_physics_preset": DEFAULT_PHYSICS_PRESET,
+                    "physics_presets": list(PHYSICS_PRESETS),
                     "wav_format_cli_supported": models["wav_format_cli_supported"],
                     "preset_cli_supported": models["preset_cli_supported"],
                     "prompt_cli_supported": models["prompt_cli_supported"],
                     "shell_cli_supported": models["shell_cli_supported"],
+                    "physics_cli_supported": models["physics_cli_supported"],
                     "vocoders": models["vocoders"],
                     "binary_available": models["binary_available"],
                     "ab_room_available": models["ab_room_available"],
@@ -2460,8 +2533,27 @@ def _self_test() -> None:
         meta = inspect_and_gentle_normalize_wav(p)
         assert meta["wav_format"] == "f32" and meta["sample_rate"] == 48000 and meta["n_samples"] == 4
 
-    # 1. Verify DEFAULT_REFINE_SIGMA matches Rust Flow2Params::default()
+    # 1. Verify DEFAULT_REFINE_STEPS and DEFAULT_REFINE_SIGMA defaults
+    assert DEFAULT_REFINE_STEPS == 0, DEFAULT_REFINE_STEPS
     assert DEFAULT_REFINE_SIGMA == 0.08, DEFAULT_REFINE_SIGMA
+
+    # 1b. Verify Physics Sculpt preset allowlist & CLI flag gating
+    assert PHYSICS_PRESETS == ("neutral", "vocal_silk", "operatic_ring", "breathy_intimate"), PHYSICS_PRESETS
+    assert resolve_physics_preset(None, cli_supported=True) == {
+        "physics": "neutral", "cli_flag": None, "physics_cli_passed": False,
+    }
+    assert resolve_physics_preset("", cli_supported=True)["physics"] == "neutral"
+    for pp in PHYSICS_PRESETS:
+        pr_on = resolve_physics_preset(pp, cli_supported=True)
+        assert pr_on["physics"] == pp
+        if pp == "neutral":
+            assert pr_on["cli_flag"] is None and pr_on["physics_cli_passed"] is False
+        else:
+            assert pr_on["cli_flag"] == ["--physics", pp] and pr_on["physics_cli_passed"] is True
+        pr_off = resolve_physics_preset(pp, cli_supported=False)
+        assert pr_off["physics"] == pp and pr_off["cli_flag"] is None and pr_off["physics_cli_passed"] is False
+    for bad_pp in ("unknown", "silk", "operatic", "../vocal_silk", "neutral\x00", True, 123, ["vocal_silk"]):
+        _expect_error(ValueError, lambda b=bad_pp: resolve_physics_preset(b, cli_supported=True), f"bad physics={bad_pp!r}")
 
     # 2. Verify VOICE_ROSTER matches models/voices.json with ZERO drift across all 29 IDs
     with VOICES_JSON_PATH.open("r", encoding="utf-8") as vf:
@@ -2622,13 +2714,14 @@ def _self_test() -> None:
     print(
         f"SELF-TEST PASS: 0..21->ursula_flow2_22.bin, 22..28->ursula_flow2_29.bin (preview), "
         f"voices_json_sync=29/29, presets=18/18, prompt_compiler=ok(deterministic+clamped), "
-        f"vocoder_routing=ok(default={vr['default_vocoder']}), shell_id_guard=ok, "
+        f"vocoder_routing=ok(default={vr['default_vocoder']}), shell_id_guard=ok, physics_allowlist=ok, "
         f"overrides/allowlist/wav_format/f32-hdr ok, "
         f"DEFAULT_REFINE_STEPS={DEFAULT_REFINE_STEPS}, DEFAULT_REFINE_SIGMA={DEFAULT_REFINE_SIGMA}, "
         f"cli_flags={{wav_format:{vr['routing_policy']['wav_format_cli_supported']},"
         f"preset:{vr['routing_policy']['preset_cli_supported']},"
         f"prompt:{vr['routing_policy']['prompt_cli_supported']},"
-        f"shell:{vr['routing_policy']['shell_cli_supported']}}}",
+        f"shell:{vr['routing_policy']['shell_cli_supported']},"
+        f"physics:{vr['routing_policy']['physics_cli_supported']}}}",
         flush=True,
     )
 
@@ -2665,7 +2758,7 @@ def main() -> None:
         f"  Defaults    : refine_steps={DEFAULT_REFINE_STEPS}, refine_sigma={DEFAULT_REFINE_SIGMA}, "
         f"wav_format={DEFAULT_WAV_FORMAT} (wav_flag={models['wav_format_cli_supported']}, "
         f"preset_flag={models['preset_cli_supported']}, prompt_flag={models['prompt_cli_supported']}, "
-        f"shell_flag={models['shell_cli_supported']})\n"
+        f"shell_flag={models['shell_cli_supported']}, physics_flag={models['physics_cli_supported']})\n"
         f"  Vocoders    : VOXVOC02-P2={models['vocoders']['studio_v2']['available']} | "
         f"VOXVOC01={models['vocoders']['studio_v1']['available']} | "
         f"Retro 1MB={models['vocoders']['retro_lofi']['available']}\n"

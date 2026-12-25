@@ -987,9 +987,12 @@ def resolve_device(requested: str) -> torch.device:
 
 def train_meanflow(args: argparse.Namespace) -> None:
     import train_flow_acoustic as _tfa
+    import train_flow_human as _tfh
     vox_root = Path(args.vox_root) if args.vox_root else VOX_ROOT
     vox_flow_dir = Path(args.cache_dir) if args.cache_dir else (vox_root / "neural" / "nsf_flow")
     _tfa.REF_DIR = vox_root / "ref"
+    open_manifest = vox_root / "ref" / "open_singers" / "open_corpus_manifest.json"
+    _tfh.OPEN_MANIFEST_PATH = open_manifest
     from train_flow2_conformer import (
         Flow2StratifiedBatcher,
         VoxFlow2Conformer,
@@ -998,7 +1001,7 @@ def train_meanflow(args: argparse.Namespace) -> None:
         verify_voxflow2_roundtrip,
     )
     from train_flow_acoustic import discover_corpus as discover_synthv_corpus
-    from train_flow_human import OPEN_MANIFEST_PATH, discover_human_corpus
+    from train_flow_human import discover_human_corpus
 
     device = resolve_device(args.device)
     torch.manual_seed(args.seed)
@@ -1039,7 +1042,7 @@ def train_meanflow(args: argparse.Namespace) -> None:
     suno_cache = vox_flow_dir / "cache_suno"
 
     sv_jobs = discover_synthv_corpus()
-    hu_jobs = discover_human_corpus(OPEN_MANIFEST_PATH)
+    hu_jobs = discover_human_corpus(open_manifest)
     train_items: List[Dict[str, Any]] = []
     val_items: List[Dict[str, Any]] = []
 

@@ -2595,6 +2595,70 @@
     color: #fef08a;
     box-shadow: 0 0 14px rgba(245, 158, 11, 0.30);
   }
+  .physics-sculpt-group {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 6px;
+    border-top: 1px solid rgba(148, 175, 210, 0.10);
+  }
+  .physics-ab-cluster {
+    display: inline-flex;
+    align-items: center;
+    background: linear-gradient(180deg, #070c16, #0a111f);
+    border: 1px solid rgba(16, 185, 129, 0.26);
+    box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.55);
+    border-radius: 999px;
+    padding: 3px;
+    gap: 2px;
+    flex-wrap: wrap;
+  }
+  .phys-ab-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-dim);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 4px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+  }
+  .phys-ab-btn:hover { color: #fff; }
+  .phys-ab-btn.active {
+    background: linear-gradient(180deg, rgba(16, 185, 129, 0.22), rgba(6, 95, 70, 0.28));
+    border-color: rgba(52, 211, 153, 0.72);
+    color: #d1fae5;
+    box-shadow: 0 0 12px rgba(16, 185, 129, 0.24);
+  }
+  .phys-ab-btn.silk.active {
+    background: linear-gradient(180deg, rgba(34, 211, 238, 0.24), rgba(14, 116, 144, 0.28));
+    border-color: rgba(34, 211, 238, 0.78);
+    color: #cffafe;
+    box-shadow: 0 0 14px rgba(34, 211, 238, 0.28);
+  }
+  .phys-ab-btn.opera.active {
+    background: linear-gradient(180deg, rgba(192, 132, 252, 0.26), rgba(107, 33, 168, 0.28));
+    border-color: rgba(192, 132, 252, 0.78);
+    color: #f3e8ff;
+    box-shadow: 0 0 14px rgba(168, 85, 247, 0.30);
+  }
+  .phys-ab-btn.breathy.active {
+    background: linear-gradient(180deg, rgba(251, 191, 36, 0.22), rgba(146, 64, 14, 0.26));
+    border-color: rgba(251, 191, 36, 0.76);
+    color: #fef3c7;
+    box-shadow: 0 0 14px rgba(245, 158, 11, 0.26);
+  }
+  .physics-hint {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-muted);
+  }
   .clone-shell-row {
     width: 100%;
     display: flex;
@@ -2748,9 +2812,9 @@
         <button class="voc-ab-btn" id="btnVocRetro" onclick="setVocoderMode('retro')" title="VOXNSF01 1 MB Retro Vocalizer">VOXNSF01 Retro</button>
       </div>
 
-      <div class="vocoder-status-pill" id="vocoderStatusPill" title="Active Neural-Acoustic Vocoder Status">
+      <div class="vocoder-status-pill" id="vocoderStatusPill" title="Active Neural-Acoustic Vocoder &amp; Physics Sculpt Status">
         <span class="voc-dot"></span>
-        <span id="vocoderStatusText">VOXVOC02-OMNI-ECHO 48k · 8/8 CLEAN</span>
+        <span id="vocoderStatusText">VOXVOC02-OMNI-SUPER-v2 · 93.7/100 8/8 CLEAN</span>
       </div>
 
       <!-- Right Status, Utilities & Live Stereo Vertical LED Peak Meter -->
@@ -2967,6 +3031,16 @@
             <button class="mini-btn" onclick="clearVoicePresetAndPrompt()" title="Clear active preset & prompt DSP post-chain">Reset</button>
           </div>
           <div class="prompt-readout" id="promptReadout" style="display:none;"></div>
+          <div class="physics-sculpt-group" role="group" aria-label="Physics Sculpt Presets" title="Dang–Honda 4.6 kHz piriform notch + Levine–Schwinger lip radiation + envelope air">
+            <span class="preset-prompt-label" style="color:#6ee7b7;">∿ Physics Sculpt</span>
+            <div class="physics-ab-cluster">
+              <button type="button" class="phys-ab-btn active" id="btnPhysNeutral" onclick="setPhysicsPreset('neutral')" title="Bypass Physics Sculpt (bit-exact vocoder output)">Off</button>
+              <button type="button" class="phys-ab-btn silk" id="btnPhysSilk" onclick="setPhysicsPreset('vocal_silk')" title="Vocal Silk: Dang–Honda 4.6 kHz piriform notch + Levine–Schwinger lip radiation + envelope air">Vocal Silk</button>
+              <button type="button" class="phys-ab-btn opera" id="btnPhysOpera" onclick="setPhysicsPreset('operatic_ring')" title="Operatic Ring: Dang–Honda 4.6 kHz piriform notch + Levine–Schwinger lip radiation + envelope air">Operatic Ring</button>
+              <button type="button" class="phys-ab-btn breathy" id="btnPhysBreathy" onclick="setPhysicsPreset('breathy_intimate')" title="Breathy Intimate: Dang–Honda 4.6 kHz piriform notch + Levine–Schwinger lip radiation + envelope air">Breathy Intimate</button>
+            </div>
+            <span class="physics-hint">Dang–Honda 4.6 kHz piriform notch · Levine–Schwinger lip radiation · envelope air</span>
+          </div>
           <div class="clone-shell-row" id="cloneShellDropZone"
                ondragover="event.preventDefault(); this.classList.add('dragover','drag-over');"
                ondragleave="if(!this.contains(event.relatedTarget)){ this.classList.remove('dragover','drag-over'); }"
@@ -3486,6 +3560,7 @@ const state = {
   selectedVoiceId: 0,
   voiceFilter: 'all',
   vocoderMode: 'studio_v2', // 'studio_v2' | 'studio_v1' | 'retro'
+  physicsPreset: 'neutral', // 'neutral' | 'vocal_silk' | 'operatic_ring' | 'breathy_intimate'
   activeTab: 'phrase',
   kbMode: 'vowel',       // 'vowel' | 'lyric'
   kbPhoneme: 'aa',
@@ -4980,6 +5055,48 @@ function toggleVocoderMode() {
   setVocoderMode(order[(idx + 1) % order.length]);
 }
 
+const PHYSICS_PRESET_META = {
+  neutral: { btnId: 'btnPhysNeutral', label: 'Off' },
+  vocal_silk: { btnId: 'btnPhysSilk', label: 'Vocal Silk' },
+  operatic_ring: { btnId: 'btnPhysOpera', label: 'Operatic Ring' },
+  breathy_intimate: { btnId: 'btnPhysBreathy', label: 'Breathy Intimate' },
+};
+
+function updateVocoderStatusPill() {
+  const norm = state.vocoderMode;
+  const statusPill = document.getElementById('vocoderStatusPill');
+  const statusText = document.getElementById('vocoderStatusText');
+  if (!statusPill || !statusText) return;
+  statusPill.classList.toggle('mode-v1', norm === 'studio_v1');
+  statusPill.classList.toggle('mode-retro', norm === 'retro');
+  const baseText = norm === 'retro'
+    ? 'VOXNSF01-RETRO 1MB · LO-FI'
+    : (norm === 'studio_v1'
+      ? 'VOXVOC01-LEGACY 48k · A/B'
+      : 'VOXVOC02-OMNI-SUPER-v2 · 93.7/100 8/8 CLEAN');
+  const phys = state.physicsPreset && state.physicsPreset !== 'neutral'
+    ? PHYSICS_PRESET_META[state.physicsPreset]
+    : null;
+  statusText.textContent = phys ? `${baseText} · ${phys.label}` : baseText;
+}
+
+function setPhysicsPreset(preset) {
+  const norm = String(preset || 'neutral').trim().toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(PHYSICS_PRESET_META, norm)) {
+    return;
+  }
+  state.physicsPreset = norm;
+  for (const [key, meta] of Object.entries(PHYSICS_PRESET_META)) {
+    const el = document.getElementById(meta.btnId);
+    if (el) el.classList.toggle('active', key === norm);
+  }
+  updateVocoderStatusPill();
+  const label = PHYSICS_PRESET_META[norm].label;
+  showToast(norm === 'neutral'
+    ? 'Physics Sculpt → Off (bit-exact bypass)'
+    : `Physics Sculpt → ${label}`);
+}
+
 function setVocoderMode(mode) {
   const norm = mode === 'studio' ? 'studio_v2' : mode;
   state.vocoderMode = norm;
@@ -4995,23 +5112,13 @@ function setVocoderMode(mode) {
       ? 'VOXNSF01 1MB'
       : (norm === 'studio_v1' ? 'VOXVOC01 48k' : 'VOXVOC02-OMNI-ECHO 48k');
   }
-  const statusPill = document.getElementById('vocoderStatusPill');
-  const statusText = document.getElementById('vocoderStatusText');
-  if (statusPill && statusText) {
-    statusPill.classList.toggle('mode-v1', norm === 'studio_v1');
-    statusPill.classList.toggle('mode-retro', norm === 'retro');
-    statusText.textContent = norm === 'retro'
-      ? 'VOXNSF01-RETRO 1MB · LO-FI'
-      : (norm === 'studio_v1'
-        ? 'VOXVOC01-LEGACY 48k · A/B'
-        : 'VOXVOC02-OMNI-ECHO 48k · 8/8 CLEAN');
-  }
+  updateVocoderStatusPill();
   updateEngineBadge();
   const toastMsg = norm === 'retro'
     ? 'Switched to VOXNSF01 Retro 1MB'
     : (norm === 'studio_v1'
       ? 'Switched to VOXVOC01 Legacy 48 kHz (A/B)'
-      : 'Switched to VOXVOC02-OMNI-ECHO 48k · 8/8 CLEAN');
+      : 'Switched to VOXVOC02-OMNI-SUPER-v2 · 93.7/100 8/8 CLEAN');
   showToast(toastMsg);
 }
 
@@ -5434,7 +5541,7 @@ function applyPresetById(id, keepSelectedVoice = false) {
   document.getElementById('ctrlTension').value = p.tension;
   document.getElementById('ctrlClean').value = p.clean_studio;
   setRefineSteps(p.refine_steps ?? 0);
-  document.getElementById('ctrlRefineSigma').value = p.refine_sigma ?? 0.10;
+  document.getElementById('ctrlRefineSigma').value = p.refine_sigma ?? 0.08;
   syncControlLabels();
 
   document.querySelectorAll('.swap-chip').forEach(btn => {
@@ -5800,6 +5907,7 @@ async function synthesizePhrase() {
     seed: parseInt(document.getElementById('ctrlSeed').value, 10) || 42,
     double_track: document.getElementById('ctrlDoubleTrack').checked,
     vocoder: state.vocoderMode,
+    physics: state.physicsPreset,
     ...(state.activePresetId ? { preset_id: state.activePresetId } : {}),
     ...(state.activePrompt ? { prompt: state.activePrompt } : {}),
     ...(state.activeShellId ? { shell_id: state.activeShellId } : {}),
@@ -6291,6 +6399,7 @@ async function triggerVocalNote(midi, velocity = 100) {
       tension,
       double_track: doubleTrack,
       vocoder: state.vocoderMode,
+      physics: state.physicsPreset,
       ...(state.activeShellId ? { shell_id: state.activeShellId } : {}),
       refine_steps: 0,
       seed: 42,
@@ -6307,6 +6416,7 @@ async function triggerVocalNote(midi, velocity = 100) {
       tension,
       double_track: doubleTrack,
       vocoder: state.vocoderMode,
+      physics: state.physicsPreset,
       ...(state.activeShellId ? { shell_id: state.activeShellId } : {}),
       refine_steps: 0,
       seed: 42,
@@ -6559,10 +6669,11 @@ async function auditionVaultShell(slug, lang, btnEl) {
         tension: 0.05,
         clean_studio: 1.0,
         refine_steps: 0,
-        refine_sigma: 0.10,
+        refine_sigma: 0.08,
         seed: 42,
         double_track: false,
         vocoder: state.vocoderMode,
+        physics: state.physicsPreset,
       }
     : {
         singer: targetSlug,
@@ -6574,10 +6685,11 @@ async function auditionVaultShell(slug, lang, btnEl) {
         tension: 0.12,
         clean_studio: 1.0,
         refine_steps: 0,
-        refine_sigma: 0.10,
+        refine_sigma: 0.08,
         seed: 42,
         double_track: false,
         vocoder: state.vocoderMode,
+        physics: state.physicsPreset,
       };
 
   document.getElementById('forgeWaveSub').textContent =
