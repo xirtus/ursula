@@ -799,6 +799,7 @@ mod tests {
                 .map(|&d| mk_res(&mut rng, fh.ref_ch, 5, d))
                 .collect(),
             ref_out: mk_conv(&mut rng, fh.ref_ch, n_mels, 1, 1),
+            performer: None,
             header: fh,
         };
 
