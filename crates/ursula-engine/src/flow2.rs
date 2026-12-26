@@ -1503,6 +1503,7 @@ impl VoxFlow2Model {
             uv,
             prosody,
             dur_scales: Vec::new(),
+            ph_frames: Vec::new(),
             finish: None,
         })
     }
@@ -1942,10 +1943,11 @@ impl VoxFlow2Model {
             sway_coef,
         )?;
         out.dur_scales = dur_scales;
+        out.ph_frames = ph_frames;
         out.finish = VoiceFinish::for_voice(params.singer_id, &params.singer_blend);
         if let Some(finish) = &out.finish {
             let ph_ids = score.iter().map(|sp| sp.ph_id);
-            finish.sway(&mut out.f0_hz, ph_ids, &ph_frames, frame_s, params.seed);
+            finish.sway(&mut out.f0_hz, ph_ids, &out.ph_frames, frame_s, params.seed);
         }
         Ok(out)
     }

@@ -31,7 +31,7 @@ use ursula_engine::bench::{run_bench_from_paths, BenchConfig};
 use ursula_engine::expression::{generate_note_f0_curve_seeded, track_seed, SplitMix64};
 use ursula_engine::f16::{read_f32_vec, write_f32_slice};
 use ursula_engine::flow::{
-    align_lyrics_and_midi_lang, resolve_singer_id, FlowOutput, FlowParams, ScorePhoneme,
+    align_lyrics_and_midi_lang, resolve_singer_id, sounds_csv, FlowOutput, FlowParams, ScorePhoneme,
     VoxFlowModel, SINGERS, VOXFLOW1_MAGIC,
 };
 use ursula_engine::flow2::{
@@ -349,11 +349,17 @@ fn render_and_write_wav(
     vocoder_flag_mask: u32,
     wav_format: WavFormat,
     out_wav: &str,
+    out_sounds: Option<&str>,
     t0: Instant,
 ) -> Result<(), String> {
     let sr = vocoder.sample_rate() as u32;
     let hop = vocoder.hop_length();
     let n_mels = vocoder.n_mels();
+    let write_sounds = |flow: &FlowOutput| match out_sounds {
+        Some(path) => fs::write(path, sounds_csv(score, &flow.ph_frames, hop as f64 / f64::from(sr)))
+            .map_err(|e| format!("failed to write sound times '{path}': {e}")),
+        None => Ok(()),
+    };
 
     if double_track {
         // Independent parallel stereo retakes using distinct deterministic seeds.
@@ -365,6 +371,7 @@ fn render_and_write_wav(
         let (res_l, res_r) = std::thread::scope(|s| {
             let h_l = s.spawn(|| -> Result<(usize, Vec<f32>), String> {
                 let mut flow_l = acoustic.infer_score_with_morph(score, opts, morph)?;
+                write_sounds(&flow_l)?;
                 if let Some(sliders) = slider_dsp {
                     apply_slider_expression_to_f0(&mut flow_l.f0_hz, hop, sr, sliders);
                     apply_formant_shift_to_mel(
@@ -445,6 +452,7 @@ fn render_and_write_wav(
     }
 
     let mut flow_l = acoustic.infer_score_with_morph(score, opts, morph)?;
+    write_sounds(&flow_l)?;
     if let Some(sliders) = slider_dsp {
         apply_slider_expression_to_f0(&mut flow_l.f0_hz, hop, sr, sliders);
         apply_formant_shift_to_mel(
@@ -632,6 +640,7 @@ fn print_usage() {
                --phonemes-score \"<...>\"  Explicit phoneme score ('ph1 ph2 ... <midi> <dur_s>; ...')\n\
                --midi <song.mid>         Drive melody pitches & note durations directly from a Standard MIDI File (SMF 0/1)\n\
                --export-mid <out.mid>    Export the synthesized vocal melody as a Standard MIDI File (SMF 0)\n\
+               --sounds <out.csv>        Write when each sound begins and ends ('sound,start_s,end_s'), for a face that sings along\n\
          \n\
            ursula play-note <vox_flow.bin> <vox_vocoder.bin> <singer> <vowel_ph> <midi> <dur_s> <out.wav> [OPTIONS]\n\
                Playable sustained vocal note ('aa', 'iy', 'uw', 'm', 'sh aa', 's iy', etc.).\n\
@@ -3210,6 +3219,7 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
     let mut phonemes_score: Option<&str> = None;
     let mut midi_file_opt: Option<&str> = None;
     let mut export_mid_opt: Option<&str> = None;
+    let mut sounds_opt: Option<&str> = None;
     let mut vowel_xy_opt: Option<(f32, f32)> = None;
     let mut vowel_xy_end_opt: Option<(f32, f32)> = None;
     let mut pitch_bend_opt: Option<(f32, f32)> = None;
@@ -3392,6 +3402,13 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
                     .get(i)
                     .ok_or("--export-mid requires an output .mid file path")?;
                 export_mid_opt = Some(v.as_str());
+            }
+            "--sounds" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--sounds requires an output .csv file path")?;
+                sounds_opt = Some(v.as_str());
             }
             "--vowel-xy" => {
                 i += 1;
@@ -3583,6 +3600,7 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
         vocoder_flag_mask,
         wav_format,
         out_wav,
+        sounds_opt,
         t0,
     )?;
     Ok(0)
@@ -3906,6 +3924,7 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
         vocoder_flag_mask,
         wav_format,
         out_wav,
+        None,
         t0,
     )?;
     Ok(0)

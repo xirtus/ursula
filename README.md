@@ -186,6 +186,8 @@ Emits the standalone CLI at `crates/ursula-engine/target/release/ursula` (`1.4 M
   --refine-steps 0
 ```
 
+For a face that sings along, add `--sounds out_grace.csv`. It writes when each sound begins and ends, one `sound,start_s,end_s` per line with ARPAbet names. [Foreplay](https://github.com/xirtus/foreplay) reads the pair: put the WAV and the CSV in one folder and people in the game can sing the line.
+
 Want to audition the legacy `VOXVOC01` baseline or compact ~2.2 MB vintage vocalizer branch? Swap the vocoder path to `models/ursula_vocos_48k.bin` or `models/retro_vocalizer/vox_flow_human.bin` + `models/retro_vocalizer/vox_nsf_human.bin`.
 
 ### 3. Play a Single Sustained Note (`ursula play-note`)

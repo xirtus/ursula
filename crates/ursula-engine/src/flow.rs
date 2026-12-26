@@ -321,8 +321,25 @@ pub struct FlowOutput {
     pub prosody: Vec<f32>,
     /// Predicted per-phoneme duration multipliers `[N_ph]`.
     pub dur_scales: Vec<f32>,
+    /// How many frames each phoneme of the score is sung for `[N_ph]`; together `n_frames`.
+    pub ph_frames: Vec<usize>,
     /// Finishing settings of the voice that sang this, for the vocoder.
     pub finish: Option<VoiceFinish>,
+}
+
+/// When each sound of a sung line begins and ends, for a face that sings along: a first line
+/// `sound,start_s,end_s`, then one line per sound with its ARPAbet name (`sil` and `br` too).
+///
+/// `ph_frames` are the frames each phoneme of `score` was sung for ([`FlowOutput::ph_frames`]).
+pub fn sounds_csv(score: &[ScorePhoneme], ph_frames: &[usize], frame_s: f64) -> String {
+    let mut out = String::from("sound,start_s,end_s\n");
+    let mut at = 0usize;
+    for (sp, n) in score.iter().zip(ph_frames) {
+        let (start, end) = (at as f64 * frame_s, (at + n) as f64 * frame_s);
+        out.push_str(&format!("{},{start:.3},{end:.3}\n", id_to_phoneme(sp.ph_id)));
+        at += n;
+    }
+    out
 }
 
 /// Pure-Rust `VOXFLOW1` OT-CFM acoustic model.
@@ -899,6 +916,7 @@ impl VoxFlowModel {
             uv,
             prosody,
             dur_scales,
+            ph_frames,
             finish: None,
         })
     }
@@ -1355,5 +1373,25 @@ mod tests {
         assert_eq!(non_pause_phonemes(&en_explicit), expected_en);
         assert_eq!(&expected_en[..2], &["sh", "iy"]);
         assert_eq!(&expected_en[expected_en.len() - 3..], &["n", "ay", "t"]);
+    }
+
+    #[test]
+    fn sound_times_follow_each_other_without_a_gap() {
+        let score = align_lyrics_and_midi("show me", "60,62", 100.0).unwrap();
+        let frames: Vec<usize> = (0..score.len()).map(|i| 10 + i).collect();
+        let csv = sounds_csv(&score, &frames, 0.005);
+        let mut lines = csv.lines();
+        assert_eq!(lines.next(), Some("sound,start_s,end_s"));
+        let mut last = "0.000".to_string();
+        let mut names = Vec::new();
+        for l in lines {
+            let [name, start, end]: [&str; 3] = l.split(',').collect::<Vec<_>>().try_into().unwrap();
+            assert_eq!(start, last);
+            last = end.to_string();
+            names.push(name.to_string());
+        }
+        assert_eq!(names.len(), score.len());
+        assert!(names.join(" ").contains("sh ow m iy"), "{names:?}");
+        assert_eq!(last, format!("{:.3}", frames.iter().sum::<usize>() as f64 * 0.005));
     }
 }
