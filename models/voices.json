@@ -8,8 +8,8 @@
   "voices": [
     {
       "id": 0,
-      "slug": "chiffon",
-      "display_name": "Chiffon",
+      "slug": "laura",
+      "display_name": "Laura",
       "category": "refsynth",
       "language": "en",
       "midi_range": [
@@ -21,8 +21,8 @@
     },
     {
       "id": 1,
-      "slug": "flannel",
-      "display_name": "Flannel",
+      "slug": "owen",
+      "display_name": "Owen",
       "category": "refsynth",
       "language": "en",
       "midi_range": [
@@ -34,8 +34,8 @@
     },
     {
       "id": 2,
-      "slug": "velour",
-      "display_name": "Velour",
+      "slug": "marcus",
+      "display_name": "Marcus",
       "category": "refsynth",
       "language": "en",
       "midi_range": [
@@ -47,8 +47,8 @@
     },
     {
       "id": 3,
-      "slug": "sateen",
-      "display_name": "Sateen",
+      "slug": "nina",
+      "display_name": "Nina",
       "category": "refsynth",
       "language": "en",
       "midi_range": [
@@ -60,8 +60,8 @@
     },
     {
       "id": 4,
-      "slug": "damask",
-      "display_name": "Damask",
+      "slug": "theo",
+      "display_name": "Theo",
       "category": "refsynth",
       "language": "en",
       "midi_range": [
@@ -73,8 +73,8 @@
     },
     {
       "id": 5,
-      "slug": "corduroy",
-      "display_name": "Corduroy",
+      "slug": "henry",
+      "display_name": "Henry",
       "category": "refsynth",
       "language": "en",
       "midi_range": [
@@ -86,8 +86,8 @@
     },
     {
       "id": 6,
-      "slug": "voile",
-      "display_name": "Voile",
+      "slug": "ivy",
+      "display_name": "Ivy",
       "category": "refsynth",
       "language": "en",
       "midi_range": [
@@ -99,8 +99,8 @@
     },
     {
       "id": 7,
-      "slug": "organdy",
-      "display_name": "Organdy",
+      "slug": "grace",
+      "display_name": "Grace",
       "category": "refsynth",
       "language": "en",
       "midi_range": [

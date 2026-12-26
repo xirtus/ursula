@@ -40,14 +40,14 @@ pub const MEL_DILATIONS: [usize; 6] = [1, 2, 4, 8, 2, 4];
 /// Canonical 29-singer roster (`0..7` Ref Synth, `8..19` NUS-48E real human singers,
 /// `20..21` GTSinger real human singers, `22..28` custom character voices).
 pub const SINGERS: [&str; 29] = [
-    "chiffon",
-    "flannel",
-    "velour",
-    "sateen",
-    "damask",
-    "corduroy",
-    "voile",
-    "organdy",
+    "laura",
+    "owen",
+    "marcus",
+    "nina",
+    "theo",
+    "henry",
+    "ivy",
+    "grace",
     "nus48e_ADIZ",
     "nus48e_JLEE",
     "nus48e_JTAN",
@@ -73,7 +73,7 @@ pub const SINGERS: [&str; 29] = [
 
 /// Voices saved in shells, scores and scripts under earlier names, as FNV-1a hashes of
 /// the lower-case name with `-` written as `_`.
-const EARLIER_NAMES: [(u64, usize); 21] = [
+const EARLIER_NAMES: [(u64, usize); 29] = [
     (0x4930_c809_d9da_caee, 0),
     (0x00cc_22cb_d8fd_9ba7, 0),
     (0x4d69_238a_3881_854d, 1),
@@ -95,6 +95,14 @@ const EARLIER_NAMES: [(u64, usize); 21] = [
     (0x149e_f300_05d9_5c4e, 26),
     (0x7185_7127_71a1_9f94, 27),
     (0x3870_46c9_6685_6854, 28),
+    (0x2fd9_af87_502d_27b8, 0),
+    (0x1ccf_ba92_2ff4_18af, 1),
+    (0xec49_83d1_a541_2716, 2),
+    (0xca82_06c3_1c69_15e5, 3),
+    (0x7f8c_0ebe_8ad6_8f06, 4),
+    (0xc164_64a9_8153_06e2, 5),
+    (0x82bb_3682_89e4_3b96, 6),
+    (0xf931_3fee_2f34_0b61, 7),
 ];
 
 fn earlier_name_id(norm: &str) -> Option<usize> {
@@ -1190,7 +1198,7 @@ mod tests {
             assert!(id < SINGERS.len());
             assert_eq!(EARLIER_NAMES.iter().filter(|e| e.0 == hash).count(), 1);
         }
-        assert_eq!(resolve_singer_id("Chiffon"), Ok(0));
+        assert_eq!(resolve_singer_id("Laura"), Ok(0));
         assert_eq!(resolve_singer_id("custom_silence"), Ok(23));
         assert!(resolve_singer_id("nobody").is_err());
     }

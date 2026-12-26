@@ -1,10 +1,10 @@
 """Map this repository's names to the names training files have on this computer.
 
-The code uses neutral names (``chiffon``, ``refsynth``, ``custom_silence``). Audio and cached
+The code uses neutral names (``laura``, ``refsynth``, ``custom_silence``). Audio and cached
 features made earlier may sit on disk under other names. List those in a private JSON file that
 maps the neutral name to the name on disk, and nothing has to be renamed or rebuilt:
 
-    {"chiffon": "name-on-disk", "cache_custom": "folder-on-disk"}
+    {"laura": "name-on-disk", "cache_custom": "folder-on-disk"}
 
 The file is ``$URSULA_LOCAL_NAMES``, or ``~/.config/ursula/local_names.json``. Without it every
 name stays as it is. Never commit it.

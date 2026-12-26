@@ -25,7 +25,7 @@ Usage:
     /Users/xmacbookm5/Projects/vox/neural/nsf_flow/ingest_mic_session.py \\
     --input /path/to/take_48k.wav \\
     --out-dir /tmp/mic_ingest_test \\
-    --singer chiffon
+    --singer laura
 """
 
 from __future__ import annotations

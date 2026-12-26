@@ -130,7 +130,7 @@ Ursula ships a canonical **29-voice roster** spanning studio virtual vocalists, 
 
 | Group | Count | IDs | Canonical Slugs & Short Aliases | Profile / Language |
 |---|---:|---|---|---|
-| **Ref Synth Studio Voices** | **8** | `0 – 7` | `chiffon`, `flannel`, `velour`, `sateen`, `damask`, `corduroy`, `voile`, `organdy` | Studio-dry multi-timbre vocalists · English |
+| **Ref Synth Studio Voices** | **8** | `0 – 7` | `laura`, `owen`, `marcus`, `nina`, `theo`, `henry`, `ivy`, `grace` | Studio-dry multi-timbre vocalists · English |
 | **NUS-48E Real Humans** | **12** | `8 – 19` | `nus48e_ADIZ` (`adiz`), `nus48e_JLEE` (`jlee`), `nus48e_JTAN` (`jtan`), `nus48e_KENN` (`kenn`), `nus48e_MCUR` (`mcur`), `nus48e_MPOL` (`mpol`), `nus48e_MPUR` (`mpur`), `nus48e_NJAT` (`njat`), `nus48e_PMAR` (`pmar`), `nus48e_SAMF` (`samf`), `nus48e_VKOW` (`vkow`), `nus48e_ZHIY` (`zhiy`) | 12 real human singers (diverse male/female timbres) · English |
 | **GTSinger Real Humans** | **2** | `20 – 21` | `gtsinger_EN-Alto-1` (`alto`), `gtsinger_EN-Tenor-1` (`tenor`) | Real expressive studio alto & tenor · English |
 | **Custom Characters** | **7** | `22 – 28` | `custom_anyone` (`anyone`), `custom_silence` (`silence`), `custom_want` (`want`), `custom_hereboy` (`hereboy`), `custom_mystic` (`mystic`), `custom_weekend` (`weekend`), `custom_snalla` (`snalla` / `skynda`) | Custom character voices · **Bilingual English (`22–26`) & Swedish (`27–28`)** |
@@ -155,14 +155,14 @@ Emits the standalone CLI at `crates/ursula-engine/target/release/ursula` (`1.4 M
 `ursula` auto-detects `VOXFLOW2` vs. `VOXFLOW1` and `VOXVOC02` / `VOXVOC01` vs. `VOXNSF01` from each binary header:
 
 ```bash
-# Dry 48 kHz studio lead vocal (Organdy via VOXVOC02-OMNI-SUPER-v2)
+# Dry 48 kHz studio lead vocal (Grace via VOXVOC02-OMNI-SUPER-v2)
 ./crates/ursula-engine/target/release/ursula sing \
   models/ursula_flow2_22.bin \
   models/ursula_vocos_v2_48k.bin \
-  organdy \
+  grace \
   "she sells sea shells by the shore" \
   "64,67,69,67,64,62,60" \
-  out_organdy.wav \
+  out_grace.wav \
   --tempo 108 \
   --breath 0.20 \
   --tension 0.15 \
@@ -173,10 +173,10 @@ Emits the standalone CLI at `crates/ursula-engine/target/release/ursula` (`1.4 M
 ./crates/ursula-engine/target/release/ursula sing \
   models/ursula_flow2_22.bin \
   models/ursula_vocos_v2_48k.bin \
-  chiffon \
+  laura \
   "hold the light through the night" \
   "67,69,71,69,67,64" \
-  out_chiffon_stereo.wav \
+  out_laura_stereo.wav \
   --double-track \
   --breath 0.30 \
   --chest 0.20 \

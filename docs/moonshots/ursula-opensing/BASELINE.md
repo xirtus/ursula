@@ -4,7 +4,7 @@
 - **OpenSing Commit:** `6824f53` (`/tmp/opensing-inspect`, `opensing v0.2.0`, MIT)
 - **Workload Commands (exact reproducible):**
   - Build: `CARGO_TARGET_DIR=/tmp/moonshot-ursula-opensing-base cargo build --release --manifest-path /Users/xmacbookm5/Projects/ursula/crates/ursula-engine/Cargo.toml`
-  - Sing (`flow2_22`, `r=8`): `ursula-stripped sing models/ursula_flow2_22.bin models/ursula_vocos_48k.bin organdy "mid night sig nal wakes the bright stage" "69,72,76,74,72,71,69,69" sing_22_r8.wav --tempo 124 --breath 0.15 --tension 0.20 --clean-studio 1.0 --refine-steps 8`
+  - Sing (`flow2_22`, `r=8`): `ursula-stripped sing models/ursula_flow2_22.bin models/ursula_vocos_48k.bin grace "mid night sig nal wakes the bright stage" "69,72,76,74,72,71,69,69" sing_22_r8.wav --tempo 124 --breath 0.15 --tension 0.20 --clean-studio 1.0 --refine-steps 8`
   - Sing (`flow2_22`, `r=0`): same with `--refine-steps 0`
   - Sing (`flow2_29`, `r=8`): same with `models/ursula_flow2_29.bin`
   - Play-note (`2.5s`, `r=0` vs `r=8`): `ursula-stripped play-note models/ursula_flow2_22.bin models/ursula_vocos_48k.bin alto AA 69 2.5 pn_2p5_r{0,8}.wav --breath 0.18 --tension 0.10 --clean-studio 1.0 --refine-steps {0,8}`
@@ -73,7 +73,7 @@ All renders output **48,000 Hz, 1-channel, 16-bit PCM WAV**. Analysis uses 1024-
 | `pn_2p5_r8.wav` (A4, `AA`) | 259,244 | 2.700 | -8.24 | -22.41 | -34.9 | 0.05830 / 1399.3 | 2304.6 | 1.250 | 0.503 | 0.174 | 11.45 |
 
 - **`refine-steps 8` vs `0` acoustic delta (`play-note 2.5s alto AA A4`):** `+8.77 dB` peak, `+3.56 dB` RMS, `+1.44 dB` HNR proxy median, `+343.7 Hz` ZCR, `+60.6 Hz` spectral centroid, and `2.12x` HF ≥8 kHz energy ratio (`0.082%` → `0.174%`).
-- **HNR Proxy Discrepancy Note:** `docs/TOP_NOTCH_QUALITY_PLAN.md:163-164` reported `refine_steps 0 → 8` **lowered** HNR (`19.5 → 17.8 dB` on Alto MIDI 64, `19.5 → 15.3 dB` on Chiffon MIDI 64), whereas the `BASELINE.md` `play-note 2.5s alto AA A4` (MIDI 69) autocorrelation proxy measured `10.01 → 11.45 dB` (`+1.44 dB`). Because the two probes differ in pitch/vowel/estimator windowing, the HNR proxy alone is **NOT** an auto-kill gate without a matched measurement (identical clip, pitch, vowel, estimator) plus a listening check.
+- **HNR Proxy Discrepancy Note:** `docs/TOP_NOTCH_QUALITY_PLAN.md:163-164` reported `refine_steps 0 → 8` **lowered** HNR (`19.5 → 17.8 dB` on Alto MIDI 64, `19.5 → 15.3 dB` on Laura MIDI 64), whereas the `BASELINE.md` `play-note 2.5s alto AA A4` (MIDI 69) autocorrelation proxy measured `10.01 → 11.45 dB` (`+1.44 dB`). Because the two probes differ in pitch/vowel/estimator windowing, the HNR proxy alone is **NOT** an auto-kill gate without a matched measurement (identical clip, pitch, vowel, estimator) plus a listening check.
 
 ---
 
@@ -95,7 +95,7 @@ All renders output **48,000 Hz, 1-channel, 16-bit PCM WAV**. Analysis uses 1024-
 ### `studio/ursula_ab_metrics.json` (94 clips: 92 studio, 2 retro)
 - Studio aggregate: `hf_over_rms_median = 0.1912` (max `0.7189`), `zcr_hz_median = 3887.8 Hz`, `floor_p10_db_median = -46.9 dB` (range `-97.7` to `-28.6 dB`).
 - Retro aggregate (2 clips): `hf_over_rms_mean = 0.1285`.
-- Sample studio render RTFs (`render_s / dur_s`): `s2_sea_organdy_mono` `2.84/2.68 = 1.060x`, `s2_sea_chiffon_mono` `2.87/2.68 = 1.071x`, `s2_sea_gtsinger_en_alto_1_mono` `3.23/2.68 = 1.205x`, `s1_chiffon_base_mono` `5.54/4.42 = 1.253x`.
+- Sample studio render RTFs (`render_s / dur_s`): `s2_sea_grace_mono` `2.84/2.68 = 1.060x`, `s2_sea_laura_mono` `2.87/2.68 = 1.071x`, `s2_sea_gtsinger_en_alto_1_mono` `3.23/2.68 = 1.205x`, `s1_laura_base_mono` `5.54/4.42 = 1.253x`.
 
 ### Model Asset Sizes (`models/`)
 - `ursula_flow2_22.bin`: `12,501,424 B` (`11.92 MiB`)

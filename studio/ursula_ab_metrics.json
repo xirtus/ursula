@@ -10,7 +10,7 @@
   "studio_floor_p10_db_max": -28.6,
   "retro_hf_over_rms_mean": 0.1285,
   "clips": {
-    "s2_sea_organdy_mono": {
+    "s2_sea_grace_mono": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 2.68,
@@ -20,11 +20,11 @@
       "rms_db": -28.1,
       "peak_db": -15.6,
       "render_s": 2.84,
-      "filename": "ursula_s2_sea_organdy_mono.wav",
-      "singer": "organdy",
+      "filename": "ursula_s2_sea_grace_mono.wav",
+      "singer": "grace",
       "is_retro": false
     },
-    "s2_sea_chiffon_mono": {
+    "s2_sea_laura_mono": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 2.68,
@@ -34,8 +34,8 @@
       "rms_db": -22.8,
       "peak_db": -10.1,
       "render_s": 2.87,
-      "filename": "ursula_s2_sea_chiffon_mono.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s2_sea_laura_mono.wav",
+      "singer": "laura",
       "is_retro": false
     },
     "s1_alto_base_mono": {
@@ -52,7 +52,7 @@
       "singer": "gtsinger_EN-Alto-1",
       "is_retro": false
     },
-    "s1_chiffon_base_mono": {
+    "s1_laura_base_mono": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 4.42,
@@ -62,8 +62,8 @@
       "rms_db": -24.6,
       "peak_db": -9.6,
       "render_s": 5.54,
-      "filename": "ursula_s1_chiffon_base_mono.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s1_laura_base_mono.wav",
+      "singer": "laura",
       "is_retro": false
     },
     "s2_sea_custom_silence_mono": {
@@ -94,7 +94,7 @@
       "singer": "gtsinger_EN-Alto-1",
       "is_retro": false
     },
-    "s1_chiffon_flow08_mono": {
+    "s1_laura_flow08_mono": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 4.42,
@@ -104,8 +104,8 @@
       "rms_db": -23.3,
       "peak_db": -7.5,
       "render_s": 7.44,
-      "filename": "ursula_s1_chiffon_flow08_mono.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s1_laura_flow08_mono.wav",
+      "singer": "laura",
       "is_retro": false
     },
     "s1_alto_flow08_mono": {
@@ -122,7 +122,7 @@
       "singer": "gtsinger_EN-Alto-1",
       "is_retro": false
     },
-    "s2_way_organdy_mono": {
+    "s2_way_grace_mono": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 2.68,
@@ -132,11 +132,11 @@
       "rms_db": -28.2,
       "peak_db": -16.1,
       "render_s": 2.32,
-      "filename": "ursula_s2_way_organdy_mono.wav",
-      "singer": "organdy",
+      "filename": "ursula_s2_way_grace_mono.wav",
+      "singer": "grace",
       "is_retro": false
     },
-    "s2_way_chiffon_mono": {
+    "s2_way_laura_mono": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 2.68,
@@ -146,11 +146,11 @@
       "rms_db": -24.5,
       "peak_db": -13.9,
       "render_s": 2.41,
-      "filename": "ursula_s2_way_chiffon_mono.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s2_way_laura_mono.wav",
+      "singer": "laura",
       "is_retro": false
     },
-    "s1_chiffon_base_stereo": {
+    "s1_laura_base_stereo": {
       "channels": 2,
       "sr": 48000,
       "dur_s": 4.42,
@@ -160,11 +160,11 @@
       "rms_db": -24.8,
       "peak_db": -12.6,
       "render_s": 9.91,
-      "filename": "ursula_s1_chiffon_base_stereo.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s1_laura_base_stereo.wav",
+      "singer": "laura",
       "is_retro": false
     },
-    "s2_sea_chiffon_stereo": {
+    "s2_sea_laura_stereo": {
       "channels": 2,
       "sr": 48000,
       "dur_s": 2.68,
@@ -174,11 +174,11 @@
       "rms_db": -22.9,
       "peak_db": -13.3,
       "render_s": 4.99,
-      "filename": "ursula_s2_sea_chiffon_stereo.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s2_sea_laura_stereo.wav",
+      "singer": "laura",
       "is_retro": false
     },
-    "s2_sea_organdy_stereo": {
+    "s2_sea_grace_stereo": {
       "channels": 2,
       "sr": 48000,
       "dur_s": 2.68,
@@ -188,8 +188,8 @@
       "rms_db": -28.3,
       "peak_db": -17.4,
       "render_s": 4.98,
-      "filename": "ursula_s2_sea_organdy_stereo.wav",
-      "singer": "organdy",
+      "filename": "ursula_s2_sea_grace_stereo.wav",
+      "singer": "grace",
       "is_retro": false
     },
     "s2_sea_gtsinger_en_alto_1_stereo": {
@@ -262,7 +262,7 @@
       "singer": "gtsinger_EN-Alto-1",
       "is_retro": false
     },
-    "s2_sosee_chiffon_mono": {
+    "s2_sosee_laura_mono": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 2.86,
@@ -272,11 +272,11 @@
       "rms_db": -24.3,
       "peak_db": -12.3,
       "render_s": 2.43,
-      "filename": "ursula_s2_sosee_chiffon_mono.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s2_sosee_laura_mono.wav",
+      "singer": "laura",
       "is_retro": false
     },
-    "s2_way_chiffon_stereo": {
+    "s2_way_laura_stereo": {
       "channels": 2,
       "sr": 48000,
       "dur_s": 2.68,
@@ -286,11 +286,11 @@
       "rms_db": -24.5,
       "peak_db": -14.0,
       "render_s": 4.8,
-      "filename": "ursula_s2_way_chiffon_stereo.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s2_way_laura_stereo.wav",
+      "singer": "laura",
       "is_retro": false
     },
-    "s2_sosee_organdy_mono": {
+    "s2_sosee_grace_mono": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 2.86,
@@ -300,8 +300,8 @@
       "rms_db": -27.4,
       "peak_db": -13.9,
       "render_s": 2.42,
-      "filename": "ursula_s2_sosee_organdy_mono.wav",
-      "singer": "organdy",
+      "filename": "ursula_s2_sosee_grace_mono.wav",
+      "singer": "grace",
       "is_retro": false
     },
     "s2_sosee_gtsinger_en_alto_1_mono": {
@@ -332,7 +332,7 @@
       "singer": "gtsinger_EN-Alto-1",
       "is_retro": false
     },
-    "s2_way_organdy_stereo": {
+    "s2_way_grace_stereo": {
       "channels": 2,
       "sr": 48000,
       "dur_s": 2.68,
@@ -342,8 +342,8 @@
       "rms_db": -28.2,
       "peak_db": -16.1,
       "render_s": 4.86,
-      "filename": "ursula_s2_way_organdy_stereo.wav",
-      "singer": "organdy",
+      "filename": "ursula_s2_way_grace_stereo.wav",
+      "singer": "grace",
       "is_retro": false
     },
     "s2_sosee_custom_silence_mono": {
@@ -374,7 +374,7 @@
       "singer": "custom_silence",
       "is_retro": false
     },
-    "s2_sosee_chiffon_stereo": {
+    "s2_sosee_laura_stereo": {
       "channels": 2,
       "sr": 48000,
       "dur_s": 2.86,
@@ -384,11 +384,11 @@
       "rms_db": -24.4,
       "peak_db": -15.2,
       "render_s": 4.61,
-      "filename": "ursula_s2_sosee_chiffon_stereo.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s2_sosee_laura_stereo.wav",
+      "singer": "laura",
       "is_retro": false
     },
-    "s2_sosee_organdy_stereo": {
+    "s2_sosee_grace_stereo": {
       "channels": 2,
       "sr": 48000,
       "dur_s": 2.86,
@@ -398,8 +398,8 @@
       "rms_db": -27.5,
       "peak_db": -13.9,
       "render_s": 4.91,
-      "filename": "ursula_s2_sosee_organdy_stereo.wav",
-      "singer": "organdy",
+      "filename": "ursula_s2_sosee_grace_stereo.wav",
+      "singer": "grace",
       "is_retro": false
     },
     "s2_sosee_custom_silence_stereo": {
@@ -934,7 +934,7 @@
       "singer": "gtsinger_EN-Alto-1",
       "is_retro": false
     },
-    "s5_pn_chiffon_aa": {
+    "s5_pn_laura_aa": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 2.2,
@@ -944,11 +944,11 @@
       "rms_db": -28.7,
       "peak_db": -19.1,
       "render_s": 2.46,
-      "filename": "ursula_s5_pn_chiffon_aa.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s5_pn_laura_aa.wav",
+      "singer": "laura",
       "is_retro": false
     },
-    "s5_pn_chiffon_iy": {
+    "s5_pn_laura_iy": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 2.2,
@@ -958,11 +958,11 @@
       "rms_db": -22.8,
       "peak_db": -15.9,
       "render_s": 2.31,
-      "filename": "ursula_s5_pn_chiffon_iy.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s5_pn_laura_iy.wav",
+      "singer": "laura",
       "is_retro": false
     },
-    "s5_pn_chiffon_uw": {
+    "s5_pn_laura_uw": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 2.2,
@@ -972,11 +972,11 @@
       "rms_db": -23.9,
       "peak_db": -17.3,
       "render_s": 2.3,
-      "filename": "ursula_s5_pn_chiffon_uw.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s5_pn_laura_uw.wav",
+      "singer": "laura",
       "is_retro": false
     },
-    "s5_pn_chiffon_sh_aa": {
+    "s5_pn_laura_sh_aa": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 2.2,
@@ -986,11 +986,11 @@
       "rms_db": -27.1,
       "peak_db": -16.7,
       "render_s": 2.26,
-      "filename": "ursula_s5_pn_chiffon_sh_aa.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s5_pn_laura_sh_aa.wav",
+      "singer": "laura",
       "is_retro": false
     },
-    "s5_retro_chiffon_nsf": {
+    "s5_retro_laura_nsf": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 5.25,
@@ -1000,8 +1000,8 @@
       "rms_db": -24.4,
       "peak_db": -9.6,
       "render_s": 1.75,
-      "filename": "ursula_s5_retro_chiffon_nsf.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s5_retro_laura_nsf.wav",
+      "singer": "laura",
       "is_retro": true
     },
     "s5_retro_alto_nsf": {
@@ -1018,7 +1018,7 @@
       "singer": "gtsinger_EN-Alto-1",
       "is_retro": true
     },
-    "s5_studio_chiffon_vocos": {
+    "s5_studio_laura_vocos": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 5.2,
@@ -1028,8 +1028,8 @@
       "rms_db": -23.9,
       "peak_db": -11.4,
       "render_s": 5.3,
-      "filename": "ursula_s5_studio_chiffon_vocos.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s5_studio_laura_vocos.wav",
+      "singer": "laura",
       "is_retro": false
     },
     "s6_songA_custom_snalla": {
@@ -1074,7 +1074,7 @@
       "singer": "gtsinger_EN-Alto-1",
       "is_retro": false
     },
-    "s6_songA_chiffon": {
+    "s6_songA_laura": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 5.01,
@@ -1084,8 +1084,8 @@
       "rms_db": -25.1,
       "peak_db": -10.9,
       "render_s": 5.1,
-      "filename": "ursula_s6_songA_chiffon.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s6_songA_laura.wav",
+      "singer": "laura",
       "is_retro": false
     },
     "s5_studio_alto_vocos": {
@@ -1130,7 +1130,7 @@
       "singer": "custom_silence",
       "is_retro": false
     },
-    "s6_songB_organdy": {
+    "s6_songB_grace": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 4.93,
@@ -1140,8 +1140,8 @@
       "rms_db": -27.0,
       "peak_db": -12.4,
       "render_s": 4.26,
-      "filename": "ursula_s6_songB_organdy.wav",
-      "singer": "organdy",
+      "filename": "ursula_s6_songB_grace.wav",
+      "singer": "grace",
       "is_retro": false
     },
     "s6_songB_custom_snalla": {
@@ -1186,7 +1186,7 @@
       "singer": "custom_hereboy",
       "is_retro": false
     },
-    "s6_songC_flannel": {
+    "s6_songC_owen": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 8.47,
@@ -1196,8 +1196,8 @@
       "rms_db": -25.9,
       "peak_db": -12.0,
       "render_s": 8.03,
-      "filename": "ursula_s6_songC_flannel.wav",
-      "singer": "flannel",
+      "filename": "ursula_s6_songC_owen.wav",
+      "singer": "owen",
       "is_retro": false
     },
     "s6_songD_custom_weekend": {
@@ -1256,7 +1256,7 @@
       "singer": "custom_anyone",
       "is_retro": false
     },
-    "s6_songE_velour": {
+    "s6_songE_marcus": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 8.3,
@@ -1266,8 +1266,8 @@
       "rms_db": -23.4,
       "peak_db": -9.3,
       "render_s": 7.63,
-      "filename": "ursula_s6_songE_velour.wav",
-      "singer": "velour",
+      "filename": "ursula_s6_songE_marcus.wav",
+      "singer": "marcus",
       "is_retro": false
     },
     "s6_songF_custom_silence": {
@@ -1284,7 +1284,7 @@
       "singer": "custom_silence",
       "is_retro": false
     },
-    "s6_songF_chiffon": {
+    "s6_songF_laura": {
       "channels": 1,
       "sr": 48000,
       "dur_s": 7.07,
@@ -1294,8 +1294,8 @@
       "rms_db": -23.7,
       "peak_db": -12.2,
       "render_s": 5.42,
-      "filename": "ursula_s6_songF_chiffon.wav",
-      "singer": "chiffon",
+      "filename": "ursula_s6_songF_laura.wav",
+      "singer": "laura",
       "is_retro": false
     },
     "s6_songF_en_alto_1": {

@@ -27,7 +27,7 @@ Wave A produced strong, real Apple M5 measurements, a thorough OpenSing/Ursula p
   - Offline OpenSing `render`/`verify` are honestly marked **unmeasured** (missing cached `scipy==1.18.1` wheel); stdlib `pack+validate` subset is measured (`62.69 ms` subprocess / `0.897 ms` in-proc).
 - **Discrepancies flagged:**
   - **P1-1 (`STATE.md` vs `BASELINE.md` Stop-Loss Budget):** `STATE.md:6` says `6 failed wild bets max / 2 hours wall-clock cap`, while `BASELINE.md:124-125` says `3 killed bets per subsystem / 90 minutes per subsystem`. Align both to one unambiguous budget.
-  - **P1-2 (Opposing HNR direction note):** `TOP_NOTCH_QUALITY_PLAN.md:163-164` reports `refine_steps 0→8` **lowered** HNR (`19.5→17.8` dB Alto, `19.5→15.3` dB Chiffon), whereas `BASELINE.md:69` (`play-note 2.5s alto AA A4`) measured `refine_steps 0→8` **raising** autocorrelation HNR proxy median (`10.01→11.45` dB, `+1.44` dB). Note this discrepancy explicitly before using HNR proxy as an auto-kill gate.
+  - **P1-2 (Opposing HNR direction note):** `TOP_NOTCH_QUALITY_PLAN.md:163-164` reports `refine_steps 0→8` **lowered** HNR (`19.5→17.8` dB Alto, `19.5→15.3` dB Laura), whereas `BASELINE.md:69` (`play-note 2.5s alto AA A4`) measured `refine_steps 0→8` **raising** autocorrelation HNR proxy median (`10.01→11.45` dB, `+1.44` dB). Note this discrepancy explicitly before using HNR proxy as an auto-kill gate.
 
 ### 3. `DEEPREACH_BRIEF.md` Citations & Code Line References — FAIL (2 P0 Citation Errors)
 - **P0-1 (Wrong arXiv ID for RFWave):** `DEEPREACH_BRIEF.md:18` cites `RFWave (arXiv:2403.00010, 2024)`. Actual arXiv ID for *RFWave: Multi-band Rectified Flow for Audio Waveform Reconstruction* (Liu, Dai, Wu) is **`arXiv:2403.05010`**.

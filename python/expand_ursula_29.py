@@ -99,14 +99,14 @@ CLEAN_CUSTOM_IDS = {23, 25, 27, 28}  # custom_silence, custom_hereboy, custom_we
 ATMO_CUSTOM_IDS = {22, 24, 26}       # custom_anyone, custom_want, custom_mystic
 
 VOICE_CATALOG_META: Dict[str, Dict[str, Any]] = {
-    "chiffon":           {"display": "Chiffon",          "category": "refsynth",  "lang": "en", "midi_range": [57, 74], "desc": "Crisp pop soprano"},
-    "flannel":            {"display": "Flannel",           "category": "refsynth",  "lang": "en", "midi_range": [48, 66], "desc": "Warm pop/rock tenor"},
-    "velour":            {"display": "Velour",           "category": "refsynth",  "lang": "en", "midi_range": [48, 65], "desc": "Smooth R&B/rap baritenor"},
-    "sateen":            {"display": "Sateen",           "category": "refsynth",  "lang": "en", "midi_range": [56, 72], "desc": "Bright modern mezzo"},
-    "damask":               {"display": "Damask",              "category": "refsynth",  "lang": "en", "midi_range": [52, 69], "desc": "Expressive tenor"},
-    "corduroy":               {"display": "Corduroy",              "category": "refsynth",  "lang": "en", "midi_range": [47, 65], "desc": "Rich pop tenor"},
-    "voile":              {"display": "Voile",             "category": "refsynth",  "lang": "en", "midi_range": [55, 72], "desc": "Clear indie mezzo"},
-    "organdy":             {"display": "Organdy",            "category": "refsynth",  "lang": "en", "midi_range": [57, 76], "desc": "Powerhouse soprano"},
+    "laura":           {"display": "Laura",          "category": "refsynth",  "lang": "en", "midi_range": [57, 74], "desc": "Crisp pop soprano"},
+    "owen":            {"display": "Owen",           "category": "refsynth",  "lang": "en", "midi_range": [48, 66], "desc": "Warm pop/rock tenor"},
+    "marcus":            {"display": "Marcus",           "category": "refsynth",  "lang": "en", "midi_range": [48, 65], "desc": "Smooth R&B/rap baritenor"},
+    "nina":            {"display": "Nina",           "category": "refsynth",  "lang": "en", "midi_range": [56, 72], "desc": "Bright modern mezzo"},
+    "theo":               {"display": "Theo",              "category": "refsynth",  "lang": "en", "midi_range": [52, 69], "desc": "Expressive tenor"},
+    "henry":               {"display": "Henry",              "category": "refsynth",  "lang": "en", "midi_range": [47, 65], "desc": "Rich pop tenor"},
+    "ivy":              {"display": "Ivy",             "category": "refsynth",  "lang": "en", "midi_range": [55, 72], "desc": "Clear indie mezzo"},
+    "grace":             {"display": "Grace",            "category": "refsynth",  "lang": "en", "midi_range": [57, 76], "desc": "Powerhouse soprano"},
     "nus48e_ADIZ":         {"display": "NUS-48E ADIZ",       "category": "nus48e",   "lang": "en", "midi_range": [55, 70], "desc": "Real human dry studio female vocalist (ADIZ)"},
     "nus48e_JLEE":         {"display": "NUS-48E JLEE",       "category": "nus48e",   "lang": "en", "midi_range": [54, 69], "desc": "Real human dry studio female vocalist (JLEE)"},
     "nus48e_JTAN":         {"display": "NUS-48E JTAN",       "category": "nus48e",   "lang": "en", "midi_range": [48, 64], "desc": "Real human dry studio male vocalist (JTAN)"},

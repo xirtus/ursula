@@ -455,7 +455,7 @@ fn build_tools_list_result() -> JsonValue {
                     "singer".to_string(),
                     schema_prop(
                         "string",
-                        "Optional singer name/slug or numeric ID 0..28 (defaults to preset voice, shell primary anchor, or chiffon).",
+                        "Optional singer name/slug or numeric ID 0..28 (defaults to preset voice, shell primary anchor, or laura).",
                     ),
                 ),
                 (

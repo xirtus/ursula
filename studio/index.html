@@ -2942,7 +2942,7 @@
               <path d="M1 7h2.2l1.6-4.5 2.4 9 2.2-6.5 1.6 2H15" stroke="#22d3ee" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
           </span>
-          <span class="pill-name" id="activeVoiceTitle">Chiffon</span>
+          <span class="pill-name" id="activeVoiceTitle">Laura</span>
           <span class="badge badge-en" id="activeVoiceLang">EN</span>
           <span class="pill-sub" id="activeVoiceRange">G3–G5</span>
         </button>
@@ -3048,7 +3048,7 @@
 
       <div class="collapsed-rail">
         <span class="voice-orb" id="collapsedVoiceOrb" style="--orb-color:#22d3ee; --orb-glow:rgba(34,211,238,0.5);"></span>
-        <div class="collapsed-voice-pill" id="collapsedVoiceName">CHIFFON</div>
+        <div class="collapsed-voice-pill" id="collapsedVoiceName">LAURA</div>
       </div>
 
       <div class="sidebar-tools sidebar-hide">
@@ -5066,7 +5066,7 @@ function clearVoicePresetAndPrompt() {
 
 function getSelectedVoice() {
   return state.voices.find(v => v.id === state.selectedVoiceId) || state.voices[0] || {
-    id: 0, slug: 'chiffon', display_name: 'Chiffon', voice_type: 'Warm Pop Soprano',
+    id: 0, slug: 'laura', display_name: 'Laura', voice_type: 'Warm Pop Soprano',
     lang: 'en', midi_lo: 55, midi_hi: 79, range_label: 'G3–G5', default_midi: 64, accent: '#22d3ee', available: true,
   };
 }
@@ -6829,8 +6829,8 @@ function handleMIDIMessage(ev) {
 // ============================================================================
 const VAULT_SHOWCASE = [
   { slug: 'custom_snalla', title: 'Snälla SV/EN', subtitle: 'Bilingual Dream-Pop', defaultLang: 'sv', accent: '#c084fc' },
-  { slug: 'chiffon', title: 'Chiffon', subtitle: 'Warm Pop Soprano', defaultLang: 'en', accent: '#22d3ee' },
-  { slug: 'organdy', title: 'Organdy', subtitle: 'Power Studio Alto', defaultLang: 'en', accent: '#38bdf8' },
+  { slug: 'laura', title: 'Laura', subtitle: 'Warm Pop Soprano', defaultLang: 'en', accent: '#22d3ee' },
+  { slug: 'grace', title: 'Grace', subtitle: 'Power Studio Alto', defaultLang: 'en', accent: '#38bdf8' },
   { slug: 'gtsinger_EN-Alto-1', title: 'EN-Alto-1', subtitle: 'Real Human Studio', defaultLang: 'en', accent: '#10b981' },
   { slug: 'gtsinger_EN-Tenor-1', title: 'EN-Tenor-1', subtitle: 'Real Human Tenor', defaultLang: 'en', accent: '#fbbf24' },
   { slug: 'custom_mystic', title: 'Mystic', subtitle: 'Ethereal Character', defaultLang: 'en', accent: '#a855f7' },
@@ -7122,14 +7122,14 @@ import { identity, morph } from "/anatomy/identities.js";
 
 // Deterministic 29-voice -> 37-character identity mapping (male/female & style matched)
 const VOICE_TO_IDENTITY = [
-  0,  // 0  Chiffon (Warm Pop Soprano) -> Avela (pony)
-  25, // 1  Flannel (Modern Pop Tenor) -> Dorian (tousle)
-  2,  // 2  Velour (Crisp Rap / Baritone) -> Rasko (coil)
-  29, // 3  Sateen (Bright Soul Alto) -> Caelis (cloud)
-  21, // 4  Damask (Lyric Studio Tenor) -> Jianor (part)
-  22, // 5  Corduroy (Power Rock Tenor) -> Noxen (undercut)
-  35, // 6  Voile (Electro-Pop Tenor) -> Solen (shag)
-  30, // 7  Organdy (Powerhouse Soprano) -> Orelia (crown)
+  0,  // 0  Laura (Warm Pop Soprano) -> Avela (pony)
+  25, // 1  Owen (Modern Pop Tenor) -> Dorian (tousle)
+  2,  // 2  Marcus (Crisp Rap / Baritone) -> Rasko (coil)
+  29, // 3  Nina (Bright Soul Alto) -> Caelis (cloud)
+  21, // 4  Theo (Lyric Studio Tenor) -> Jianor (part)
+  22, // 5  Henry (Power Rock Tenor) -> Noxen (undercut)
+  35, // 6  Ivy (Electro-Pop Tenor) -> Solen (shag)
+  30, // 7  Grace (Powerhouse Soprano) -> Orelia (crown)
   20, // 8  ADIZ (Human Studio Soprano) -> Kaelia (braids)
   3,  // 9  JLEE (Human Lyric Soprano) -> Mireli (bob)
   1,  // 10 JTAN (Human Studio Tenor) -> Corven (sweep)

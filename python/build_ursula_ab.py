@@ -319,23 +319,23 @@ def build_cards() -> List[CardSpec]:
 
     cards.append(CardSpec(
         section=1,
-        title="Chiffon (Ref Synth Pop Soprano) — Base-Mel vs. Shallow Flow (σ=0.08)",
+        title="Laura (Ref Synth Pop Soprano) — Base-Mel vs. Shallow Flow (σ=0.08)",
         tag="clean-studio 1.0 · Pure-Rust",
         subtitle='Phrase: "show me the sea, and let the light" (--phonemes-score, MIDI 64→71)',
         cols=3,
         clips=[
             ClipSpec(
-                clip_id="s1_chiffon_base_mono", mode="sing_ph", singer="chiffon",
+                clip_id="s1_laura_base_mono", mode="sing_ph", singer="laura",
                 phonemes_score=s1_score_nat, refine_steps=0, refine_sigma=0.0, clean_studio=1.0,
                 slot_label="A · Base-Mel (--refine-steps 0) · Mono", slot_cls="new",
             ),
             ClipSpec(
-                clip_id="s1_chiffon_flow08_mono", mode="sing_ph", singer="chiffon",
+                clip_id="s1_laura_flow08_mono", mode="sing_ph", singer="laura",
                 phonemes_score=s1_score_nat, refine_steps=8, refine_sigma=0.08, clean_studio=1.0,
                 slot_label="B · Shallow Flow (8 steps, σ=0.08) · Mono", slot_cls="ref",
             ),
             ClipSpec(
-                clip_id="s1_chiffon_base_stereo", mode="sing_ph", singer="chiffon",
+                clip_id="s1_laura_base_stereo", mode="sing_ph", singer="laura",
                 phonemes_score=s1_score_nat, refine_steps=0, refine_sigma=0.0, clean_studio=1.0,
                 double_track=True,
                 slot_label="C · Base-Mel + Stereo Double-Track", slot_cls="stereo",
@@ -372,7 +372,7 @@ def build_cards() -> List[CardSpec]:
     # -------------------------------------------------------------------------
     # SECTION 2: Exact Codex Benchmark Phrases (--phonemes-score)
     # "show me the sea", "show me the way", "so we may see"
-    # across Chiffon, Organdy, EN-Alto-1, and custom_silence (Mono + Stereo!)
+    # across Laura, Grace, EN-Alto-1, and custom_silence (Mono + Stereo!)
     # -------------------------------------------------------------------------
     codex_phrases = [
         ("sea", "show me the sea",
@@ -383,8 +383,8 @@ def build_cards() -> List[CardSpec]:
          "sil 0 0.24; s ow 64 0.48; w iy 67 0.44; m ey 69 0.48; s iy 71 0.88; sil 0 0.34"),
     ]
     codex_singers = [
-        ("chiffon", "Chiffon", 0),
-        ("organdy", "Organdy", 0),
+        ("laura", "Laura", 0),
+        ("grace", "Grace", 0),
         ("gtsinger_EN-Alto-1", "EN-Alto-1", -2),
         ("custom_silence", "Custom Silence", -1),
     ]
@@ -578,7 +578,7 @@ def build_cards() -> List[CardSpec]:
     play_voices = [
         ("custom_silence", "Custom Silence (MIDI 65 · F4)", 65.0),
         ("gtsinger_EN-Alto-1", "GTSinger EN-Alto-1 (MIDI 64 · E4)", 64.0),
-        ("chiffon", "Chiffon (MIDI 67 · G4)", 67.0),
+        ("laura", "Laura (MIDI 67 · G4)", 67.0),
     ]
     for s_slug, s_disp, midi_n in play_voices:
         cid = s_slug.lower().replace("-", "_")
@@ -610,17 +610,17 @@ def build_cards() -> List[CardSpec]:
         cols=4,
         clips=[
             ClipSpec(
-                clip_id="s5_retro_chiffon_nsf", mode="sing_lyrics", singer="chiffon",
+                clip_id="s5_retro_laura_nsf", mode="sing_lyrics", singer="laura",
                 flow_bin=RETRO_FLOW_BIN, vocoder_bin=RETRO_NSF_BIN,
                 lyrics=retro_lyr, midi_csv="64,65,67,69,67,65,64,67,69", tempo=94.0,
-                slot_label="Chiffon · Retro VOXNSF01 (1.0 MB)", slot_cls="old",
+                slot_label="Laura · Retro VOXNSF01 (1.0 MB)", slot_cls="old",
             ),
             ClipSpec(
-                clip_id="s5_studio_chiffon_vocos", mode="sing_lyrics", singer="chiffon",
+                clip_id="s5_studio_laura_vocos", mode="sing_lyrics", singer="laura",
                 flow_bin=FLOW2_29_BIN, vocoder_bin=VOCOS_48K_BIN,
                 lyrics=retro_lyr, midi_csv="64,65,67,69,67,65,64,67,69", tempo=94.0,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Chiffon · Ursula Studio VOXVOC01", slot_cls="new",
+                slot_label="Laura · Ursula Studio VOXVOC01", slot_cls="new",
             ),
             ClipSpec(
                 clip_id="s5_retro_alto_nsf", mode="sing_lyrics", singer="gtsinger_EN-Alto-1",
@@ -674,10 +674,10 @@ def build_cards() -> List[CardSpec]:
                 slot_label="GTSinger EN-Alto-1 (Real Human)", slot_cls="ref",
             ),
             ClipSpec(
-                clip_id="s6_songA_chiffon", mode="sing_ph", singer="chiffon",
+                clip_id="s6_songA_laura", mode="sing_ph", singer="laura",
                 phonemes_score=song_a_ph,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Chiffon (Ref Synth Soprano)", slot_cls="stereo",
+                slot_label="Laura (Ref Synth Soprano)", slot_cls="stereo",
             ),
         ],
     ))
@@ -711,10 +711,10 @@ def build_cards() -> List[CardSpec]:
                 slot_label="Custom Silence (English Voice → Swedish!)", slot_cls="sw",
             ),
             ClipSpec(
-                clip_id="s6_songB_organdy", mode="sing_ph", singer="organdy",
+                clip_id="s6_songB_grace", mode="sing_ph", singer="grace",
                 phonemes_score=song_b_ph,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Organdy (Ref Synth → Swedish!)", slot_cls="stereo",
+                slot_label="Grace (Ref Synth → Swedish!)", slot_cls="stereo",
             ),
             ClipSpec(
                 clip_id="s6_songB_custom_snalla", mode="sing_ph", singer="custom_snalla",
@@ -748,10 +748,10 @@ def build_cards() -> List[CardSpec]:
                 slot_label="Custom Here Boy (Intimate Alto)", slot_cls="new",
             ),
             ClipSpec(
-                clip_id="s6_songC_flannel", mode="sing_lyrics", singer="flannel",
+                clip_id="s6_songC_owen", mode="sing_lyrics", singer="owen",
                 lyrics=song_c_lyr, midi_csv=transpose_midi_csv(song_c_midi, -2), tempo=98.0,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Flannel (Ref Synth Pop/Rock Tenor)", slot_cls="stereo",
+                slot_label="Owen (Ref Synth Pop/Rock Tenor)", slot_cls="stereo",
             ),
         ],
     ))
@@ -804,10 +804,10 @@ def build_cards() -> List[CardSpec]:
                 slot_label="Custom Anyone (Deep Baritone)", slot_cls="new",
             ),
             ClipSpec(
-                clip_id="s6_songE_velour", mode="sing_lyrics", singer="velour",
+                clip_id="s6_songE_marcus", mode="sing_lyrics", singer="marcus",
                 lyrics=song_e_lyr, midi_csv=transpose_midi_csv(song_e_midi, +3), tempo=102.0,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Velour (Ref Synth R&B Baritenor)", slot_cls="stereo",
+                slot_label="Marcus (Ref Synth R&B Baritenor)", slot_cls="stereo",
             ),
             ClipSpec(
                 clip_id="s6_songE_kenn", mode="sing_lyrics", singer="nus48e_KENN",
@@ -835,10 +835,10 @@ def build_cards() -> List[CardSpec]:
                 slot_label="Custom Silence (Crisp Pop Female)", slot_cls="new",
             ),
             ClipSpec(
-                clip_id="s6_songF_chiffon", mode="sing_lyrics", singer="chiffon",
+                clip_id="s6_songF_laura", mode="sing_lyrics", singer="laura",
                 lyrics=song_f_lyr, midi_csv=transpose_midi_csv(song_f_midi, +1), tempo=94.0,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Chiffon (Ref Synth Pop Soprano)", slot_cls="stereo",
+                slot_label="Laura (Ref Synth Pop Soprano)", slot_cls="stereo",
             ),
             ClipSpec(
                 clip_id="s6_songF_en_alto_1", mode="sing_lyrics", singer="gtsinger_EN-Alto-1",
@@ -859,7 +859,7 @@ SECTION_HEADERS = {
     1: ("Section 1 · Base-Mel vs. Shallow Flow (σ=0.08)",
         "Compare deterministic Base-Mel (--refine-steps 0) against 8-step RK2 Shallow Flow (--refine-steps 8 --refine-sigma 0.08) on both Ref Synth and Real Human voices."),
     2: ("Section 2 · Exact Codex Benchmark Phrases (--phonemes-score)",
-        'Exact phonetic scores ("show me the sea", "show me the way", "so we may see") across Chiffon, Organdy, Real Human EN-Alto-1, and Custom Silence in both Mono and Stereo Double-Track.'),
+        'Exact phonetic scores ("show me the sea", "show me the way", "so we may see") across Laura, Grace, Real Human EN-Alto-1, and Custom Silence in both Mono and Stereo Double-Track.'),
     3: ("Section 3 · All 7 Brand-New Custom Character Voices (IDs 22..28)",
         "Fresh English & Swedish lyrics rendered natively by pure-Rust VOXFLOW2 (29 singers) + VOXVOC01 with dead-silent studio floors (--clean-studio 1.0) in Mono Lead and Stereo Dual-Seed Retake."),
     4: ("Section 4 · Real Human Studio Singers & GTSinger Technique Sweep",

@@ -63,7 +63,7 @@ def pick_reference_wav(renders_dir: Path, explicit: Optional[Path]) -> Path:
         if not explicit.is_file():
             raise FileNotFoundError(f"Explicit reference WAV not found: {explicit}")
         return explicit
-    preferred = renders_dir / "sing_chiffon_ec1f8500c23ea9d1.wav"
+    preferred = renders_dir / "sing_laura_ec1f8500c23ea9d1.wav"
     if preferred.is_file():
         return preferred
     wavs = sorted(renders_dir.glob("*.wav"))

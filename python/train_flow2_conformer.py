@@ -1613,8 +1613,8 @@ def dump_flow2_parity_fixture(
     out_dir.mkdir(parents=True, exist_ok=True)
     w = load_voxflow2_bin_numpy(bin_path)
 
-    # Pick held-out chiffon_leg_1 (or first Ref Synth val item) with active singing + phrase onset
-    target_it = next((it for it in val_items if it["_uid"] == "chiffon_leg_1"), val_items[0])
+    # Pick held-out laura_leg_1 (or first Ref Synth val item) with active singing + phrase onset
+    target_it = next((it for it in val_items if it["_uid"] == "laura_leg_1"), val_items[0])
     sid = int(target_it["singer_id"])
     clean_val = 1.0 if sid < 8 else 0.0
 
@@ -1754,8 +1754,8 @@ def render_e2e_vocos_sanity(
 ) -> Dict[str, Any]:
     """
     Render 4 held-out validation reconstructions end-to-end through vox_vocos_48k.bin:
-      - chiffon (Ref Synth)
-      - flannel (Ref Synth)
+      - laura (Ref Synth)
+      - owen (Ref Synth)
       - gtsinger_en_alto_1 (Real Human Alto)
       - gtsinger_en_tenor_1 (Real Human Tenor)
     Compares V2 VOXFLOW2 (both natural clean_studio and clean_studio=1.0) against V1 VOXFLOW1
@@ -1781,8 +1781,8 @@ def render_e2e_vocos_sanity(
 
     val_by_uid = {it["_uid"]: it for it in val_items}
     targets = [
-        ("chiffon", "chiffon_leg_1"),
-        ("flannel", "flannel_leg_1"),
+        ("laura", "laura_leg_1"),
+        ("owen", "owen_leg_1"),
         ("gtsinger_en_alto_1", "gtsinger_EN-Alto-1_Vibrato_Vibrato_my_heart_will_go_on_0001"),
         ("gtsinger_en_tenor_1", "gtsinger_EN-Tenor-1_Pharyngeal_Control_Group_Enchanted_0000"),
     ]
