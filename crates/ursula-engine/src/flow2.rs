@@ -24,18 +24,24 @@
 //!  10. Shallow Flow Refiner (`ref_in_dim = n_mels + 16 + n_mels + d_model + 3`, `dilations = [1, 2, 4, 1]`):
 //!      `ref_in (k=1)`, `4 x DilatedResBlock(ref_ch, k=5, d=[1,2,4,1])`, `ref_out (k=1)`.
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::f16::{read_f16_vec, read_f32_vec, read_u32, write_f16_slice, write_f32_slice};
+use crate::finish::VoiceFinish;
 use crate::flow::{
+    sing_vowels_on_the_beat,
     midi_to_hz, prosody_to_f0, sinusoidal_time_embedding, FlowOutput, ScorePhoneme, PROS_DIM,
     TIME_EMB_DIM,
 };
 use crate::g2p::{is_pause_id, is_vowel_id, phoneme_to_id, PH_BR, PH_SIL};
-use crate::nn::{linear_frame_major_f32, silu_inplace, Conv1d, DilatedResBlock, LayerNorm, Rng};
-use crate::vocos::{gelu_tanh, DepthwiseConv1d, Linear};
+use crate::nn::{
+    gelu_tanh_inplace, linear_frame_major_f32, silu_inplace, softmax_rows_inplace_f32, Conv1d,
+    DilatedResBlock, LayerNorm, Rng,
+};
+use crate::vocos::{DepthwiseConv1d, Linear};
 
 pub const VOXFLOW2_MAGIC: &[u8; 8] = b"VOXFLOW2";
 pub const VOXFLOW2_HEADER_BYTES: usize = 64;
@@ -45,8 +51,56 @@ pub const FLOW2_DUR_BLOCKS: usize = 2;
 pub const FLOW2_DUR_SCALARS: usize = 4;
 pub const FLOW2_FRAME_SCALARS: usize = 11;
 pub const FLOW2_REF_DILATIONS: [usize; 4] = [1, 2, 4, 1];
+/// Dilated residual schedule for 6-block `VOXFLOW3-128` full-noise refiners
+/// (matching `python/train_voxflow3_128_reflow.py::REF_DILATIONS_V3`).
+pub const FLOW3_REF_DILATIONS: [usize; 6] = [1, 2, 4, 8, 2, 1];
+/// Default F5-TTS Sway Sampling coefficient for `VOXFLOW3-128` (`n_mels >= 128`).
+pub const FLOW3_DEFAULT_SWAY_COEF: f32 = -1.0;
 pub const FLOW2_LN_EPS: f32 = 1e-5;
 pub const FLOW2_ROPE_THETA: f32 = 10_000.0;
+
+/// Deterministic dilation schedule for any valid `ref_blocks` count,
+/// matching `python/train_voxflow3_128_reflow.py::ref_dilations_for` exactly.
+pub fn ref_dilations_for(ref_blocks: usize) -> Vec<usize> {
+    if ref_blocks == 0 {
+        return Vec::new();
+    }
+    if ref_blocks == FLOW2_REF_DILATIONS.len() {
+        return FLOW2_REF_DILATIONS.to_vec();
+    }
+    if ref_blocks == FLOW3_REF_DILATIONS.len() {
+        return FLOW3_REF_DILATIONS.to_vec();
+    }
+    const CYCLE: [usize; 4] = [1, 2, 4, 8];
+    let mut dils: Vec<usize> = (0..ref_blocks).map(|i| CYCLE[i % CYCLE.len()]).collect();
+    if ref_blocks >= 2 {
+        if let Some(last) = dils.last_mut() {
+            *last = 1;
+        }
+    }
+    dils
+}
+
+/// F5-TTS Sway Sampling time warping matching `python/train_voxflow3_128_reflow.py::sway_schedule`:
+/// `t = u + s * (cos(pi/2 * u) - 1 + u)`, clamped to `[0.0, 1.0]`.
+///
+/// - `s == 0.0` is exact linear identity (`u.clamp(0.0, 1.0)`).
+/// - `s == -1.0` (`VOXFLOW3-128` default) simplifies to `1 - cos(pi/2 * u)`, concentrating
+///   ODE integration density near `t = 0` where global formants crystallize from full noise.
+#[inline]
+pub fn sway_time(u: f32, s: f32) -> f32 {
+    if !u.is_finite() {
+        return 0.0;
+    }
+    let uc = u.clamp(0.0, 1.0);
+    if !s.is_finite() || s == 0.0 {
+        return uc;
+    }
+    let u64 = uc as f64;
+    let s64 = s as f64;
+    let t = u64 + s64 * ((0.5 * std::f64::consts::PI * u64).cos() - 1.0 + u64);
+    t.clamp(0.0, 1.0) as f32
+}
 
 /// Exact 64-byte `VOXFLOW2` header (`<8s14I`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,17 +173,40 @@ impl VoxFlow2Header {
                 self.conv_k
             ));
         }
-        if self.ref_blocks != FLOW2_REF_DILATIONS.len() {
+        if self.ref_blocks == 0 || self.ref_blocks > 32 {
             return Err(format!(
-                "VOXFLOW2 header invalid: ref_blocks={} (expected {})",
-                self.ref_blocks,
-                FLOW2_REF_DILATIONS.len()
+                "VOXFLOW2 header invalid: ref_blocks={} (expected 1..=32)",
+                self.ref_blocks
             ));
         }
         if self.sample_rate == 0 || self.hop_length == 0 {
             return Err("VOXFLOW2 header requires sample_rate > 0 and hop_length > 0".to_string());
         }
         Ok(())
+    }
+
+    /// Default Sway Sampling coefficient for this model architecture:
+    /// `-1.0` for `VOXFLOW3-128` (`n_mels >= 128`), `0.0` (exact linear schedule) for legacy `80-mel`.
+    #[inline]
+    pub fn default_sway_coef(&self) -> f32 {
+        if self.n_mels >= 128 {
+            FLOW3_DEFAULT_SWAY_COEF
+        } else {
+            0.0
+        }
+    }
+
+    /// Default Sway Sampling coefficient accounting for refinement noise scale `refine_sigma`:
+    /// `-1.0` whenever `self.n_mels >= 128` (`VOXFLOW3-128`) OR `refine_sigma >= 0.5`
+    /// (full-noise reflow checkpoints such as `VOXFLOW2-REFLOW-GOLD` trained at `sigma = 1.0`),
+    /// and `0.0` (exact legacy linear schedule) for `n_mels < 128 && refine_sigma < 0.5`.
+    #[inline]
+    pub fn default_sway_coef_for_sigma(&self, refine_sigma: f32) -> f32 {
+        if self.n_mels >= 128 || (refine_sigma.is_finite() && refine_sigma >= 0.5) {
+            FLOW3_DEFAULT_SWAY_COEF
+        } else {
+            0.0
+        }
     }
 
     #[inline]
@@ -192,6 +269,50 @@ impl Default for Flow2Params {
             use_duration_net: true,
         }
     }
+}
+
+/// Continuous frame-rate timbre, 2D bilinear vowel, and pitch-curve morphing controls
+/// for [`VoxFlow2Model::infer_score_with_morph`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MorphControl {
+    /// Optional target singer blend ramped linearly from start `singer_blend` -> `singer_blend_end` across frames.
+    pub singer_blend_end: Vec<(usize, f32)>,
+    /// Optional continuous 2D bilinear vowel morph coordinate `(x, y)` in `[0, 1] x [0, 1]`
+    /// interpolating the 4 anchor vowel phoneme embeddings:
+    /// TL(0,0)="aa", TR(1,0)="iy", BL(0,1)="eh", BR(1,1)="uw".
+    pub vowel_xy: Option<(f32, f32)>,
+    /// Optional end coordinate for mid-note vowel glide `(x0,y0) -> (x1,y1)` across frames.
+    pub vowel_xy_end: Option<(f32, f32)>,
+    /// Blend factor `[0, 1]` between score phoneme embedding and bilinear vowel embedding
+    /// (default `1.0` when `vowel_xy` is `Some`).
+    pub vowel_xy_mix: f32,
+    /// Smooth linear pitch-bend ramp in cents from start to end across voiced frames.
+    pub pitch_bend_start_cents: f32,
+    pub pitch_bend_end_cents: f32,
+}
+
+impl Default for MorphControl {
+    fn default() -> Self {
+        Self {
+            singer_blend_end: Vec::new(),
+            vowel_xy: None,
+            vowel_xy_end: None,
+            vowel_xy_mix: 1.0,
+            pitch_bend_start_cents: 0.0,
+            pitch_bend_end_cents: 0.0,
+        }
+    }
+}
+
+/// Compute normalized 2D bilinear vowel weights `[w_aa, w_iy, w_eh, w_uw]` for `(x, y)` clamped to `[0, 1]^2`:
+/// TL(0,0)="aa", TR(1,0)="iy", BL(0,1)="eh", BR(1,1)="uw".
+#[inline]
+pub fn bilinear_vowel_weights(x: f32, y: f32) -> [f32; 4] {
+    let cx = if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
+    let cy = if y.is_finite() { y.clamp(0.0, 1.0) } else { 0.0 };
+    let ix = 1.0 - cx;
+    let iy = 1.0 - cy;
+    [ix * iy, cx * iy, ix * cy, cx * cy]
 }
 
 /// Single RoPE Conformer block (Pre-LN Attention -> Pre-LN GLU Depthwise Conv -> Pre-LN GELU FFN).
@@ -264,9 +385,12 @@ impl ConformerBlock {
     }
 
     /// Forward pass in-place on frame-major `h [T, d_model]`.
+    #[allow(clippy::too_many_arguments)]
     fn forward_inplace(
         &self,
-        packed: &PackedConformerBlock,
+        #[cfg(any(not(target_os = "macos"), test))] packed: Option<&PackedConformerBlock>,
+        #[cfg(all(target_os = "macos", not(test)))] packed: Option<&()>,
+        dw_w_kc: &[f32],
         h: &mut [f32],
         t_frames: usize,
         n_heads: usize,
@@ -280,19 +404,36 @@ impl ConformerBlock {
         let ff_dim = self.ffn_w1.out_features;
         let scale = 1.0f32 / (head_dim as f32).sqrt();
 
+        let td = t_frames * d_model;
+        let t3d = t_frames * 3 * d_model;
+        let t2d = t_frames * 2 * d_model;
+        let tff = t_frames * ff_dim;
+        let ht = n_heads * t_frames;
+
         // --------------------------------------------------------------------
         // 1. Pre-LN RoPE Multi-Head Self-Attention + Residual
         // --------------------------------------------------------------------
-        layer_norm_frame_major_into(&self.attn_norm, h, t_frames, &mut scratch.norm_buf);
-        linear_frame_major_packed_parallel(
-            &packed.qkv_proj,
-            &self.qkv_proj.bias,
-            &scratch.norm_buf,
+        let norm_buf = &mut scratch.norm_buf[..td];
+        let qkv = &mut scratch.qkv[..t3d];
+        layer_norm_frame_major_into(&self.attn_norm, h, t_frames, norm_buf);
+        #[cfg(any(not(target_os = "macos"), test))]
+        linear_conformer_forward(
+            &self.qkv_proj,
+            packed.map(|p| &p.qkv_proj),
+            norm_buf,
             t_frames,
-            &mut scratch.qkv,
+            qkv,
         );
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            let _ = packed;
+            linear_conformer_forward(&self.qkv_proj, norm_buf, t_frames, qkv);
+        }
 
         // Unpack [T, 3*d_model] into head-major Q, K, V [n_heads, T, head_dim] and apply RoPE to Q & K.
+        let q_heads = &mut scratch.q_heads[..td];
+        let k_heads = &mut scratch.k_heads[..td];
+        let v_heads = &mut scratch.v_heads[..td];
         let stride_qkv = 3 * d_model;
         for head in 0..n_heads {
             let h_off_in = head * head_dim;
@@ -303,15 +444,15 @@ impl ConformerBlock {
                 let c_row = &rope_cos[t * half_dim..(t + 1) * half_dim];
                 let s_row = &rope_sin[t * half_dim..(t + 1) * half_dim];
 
-                let q_src = &scratch.qkv[src_base + h_off_in..src_base + h_off_in + head_dim];
-                let k_src = &scratch.qkv
-                    [src_base + d_model + h_off_in..src_base + d_model + h_off_in + head_dim];
-                let v_src = &scratch.qkv[src_base + 2 * d_model + h_off_in
-                    ..src_base + 2 * d_model + h_off_in + head_dim];
+                let q_src = &qkv[src_base + h_off_in..src_base + h_off_in + head_dim];
+                let k_src =
+                    &qkv[src_base + d_model + h_off_in..src_base + d_model + h_off_in + head_dim];
+                let v_src = &qkv
+                    [src_base + 2 * d_model + h_off_in..src_base + 2 * d_model + h_off_in + head_dim];
 
-                let q_dst = &mut scratch.q_heads[dst_base..dst_base + head_dim];
-                let k_dst = &mut scratch.k_heads[dst_base..dst_base + head_dim];
-                let v_dst = &mut scratch.v_heads[dst_base..dst_base + head_dim];
+                let q_dst = &mut q_heads[dst_base..dst_base + head_dim];
+                let k_dst = &mut k_heads[dst_base..dst_base + head_dim];
+                let v_dst = &mut v_heads[dst_base..dst_base + head_dim];
 
                 for i in 0..half_dim {
                     let c = c_row[i];
@@ -331,95 +472,173 @@ impl ConformerBlock {
             }
         }
 
-        // NEON-vectorized, multi-head parallel scaled dot-product attention -> frame-major ctx [T, d_model]
+        // AMX / NEON scaled dot-product attention -> frame-major ctx [T, d_model]
+        let scores = &mut scratch.scores[..ht];
+        let ctx_heads = &mut scratch.ctx_heads[..td];
+        let ctx = &mut scratch.ctx[..td];
         multi_head_attention_into(
-            &scratch.q_heads,
-            &scratch.k_heads,
-            &scratch.v_heads,
+            q_heads,
+            k_heads,
+            v_heads,
             n_heads,
             t_frames,
             head_dim,
             scale,
-            &mut scratch.scores,
-            &mut scratch.ctx_heads,
-            &mut scratch.ctx,
+            scores,
+            ctx_heads,
+            ctx,
         );
 
-        linear_frame_major_packed_parallel(
-            &packed.out_proj,
-            &self.out_proj.bias,
-            &scratch.ctx,
+        let proj_out = &mut scratch.proj_out[..td];
+        #[cfg(any(not(target_os = "macos"), test))]
+        linear_conformer_forward(
+            &self.out_proj,
+            packed.map(|p| &p.out_proj),
+            ctx,
             t_frames,
-            &mut scratch.proj_out,
+            proj_out,
         );
-        for i in 0..h.len() {
-            h[i] += scratch.proj_out[i];
+        #[cfg(all(target_os = "macos", not(test)))]
+        linear_conformer_forward(&self.out_proj, ctx, t_frames, proj_out);
+        for i in 0..td {
+            h[i] += proj_out[i];
         }
 
         // --------------------------------------------------------------------
         // 2. Pre-LN GLU Depthwise Convolution + Residual
         // --------------------------------------------------------------------
-        layer_norm_frame_major_into(&self.conv_norm, h, t_frames, &mut scratch.norm_buf);
-        linear_frame_major_packed_parallel(
-            &packed.conv_pw1,
-            &self.conv_pw1.bias,
-            &scratch.norm_buf,
+        let pw1_out = &mut scratch.pw1_out[..t2d];
+        let glu_out = &mut scratch.glu_out[..td];
+        let dw_out = &mut scratch.dw_out[..td];
+        layer_norm_frame_major_into(&self.conv_norm, h, t_frames, norm_buf);
+        #[cfg(any(not(target_os = "macos"), test))]
+        linear_conformer_forward(
+            &self.conv_pw1,
+            packed.map(|p| &p.conv_pw1),
+            norm_buf,
             t_frames,
-            &mut scratch.pw1_out,
+            pw1_out,
         );
+        #[cfg(all(target_os = "macos", not(test)))]
+        linear_conformer_forward(&self.conv_pw1, norm_buf, t_frames, pw1_out);
 
         // GLU: a = pw1[..d_model], b = pw1[d_model..2*d_model], u = a * sigmoid(b)
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let c_vec16 = d_model & !15;
+            let c_vec4 = d_model & !3;
+            let src_p = pw1_out.as_ptr();
+            let dst_p = glu_out.as_mut_ptr();
+            // SAFETY: `pw1_out.len() == t_frames * 2 * d_model`, `glu_out.len() == t_frames * d_model`,
+            // disjoint borrows, `c_vec16 <= c_vec4 <= d_model`, AdvSIMD/NEON mandatory on `aarch64`.
+            unsafe {
+                let one = vdupq_n_f32(1.0);
+                for t in 0..t_frames {
+                    let a_row = src_p.add(t * 2 * d_model);
+                    let b_row = a_row.add(d_model);
+                    let d_row = dst_p.add(t * d_model);
+                    let mut c = 0usize;
+                    while c < c_vec16 {
+                        let a0 = vld1q_f32(a_row.add(c));
+                        let a1 = vld1q_f32(a_row.add(c + 4));
+                        let a2 = vld1q_f32(a_row.add(c + 8));
+                        let a3 = vld1q_f32(a_row.add(c + 12));
+                        let e0 = crate::nn::fast_exp_f32x4(vnegq_f32(vld1q_f32(b_row.add(c))));
+                        let e1 = crate::nn::fast_exp_f32x4(vnegq_f32(vld1q_f32(b_row.add(c + 4))));
+                        let e2 = crate::nn::fast_exp_f32x4(vnegq_f32(vld1q_f32(b_row.add(c + 8))));
+                        let e3 = crate::nn::fast_exp_f32x4(vnegq_f32(vld1q_f32(b_row.add(c + 12))));
+                        vst1q_f32(d_row.add(c), vdivq_f32(a0, vaddq_f32(one, e0)));
+                        vst1q_f32(d_row.add(c + 4), vdivq_f32(a1, vaddq_f32(one, e1)));
+                        vst1q_f32(d_row.add(c + 8), vdivq_f32(a2, vaddq_f32(one, e2)));
+                        vst1q_f32(d_row.add(c + 12), vdivq_f32(a3, vaddq_f32(one, e3)));
+                        c += 16;
+                    }
+                    while c < c_vec4 {
+                        let a0 = vld1q_f32(a_row.add(c));
+                        let e0 = crate::nn::fast_exp_f32x4(vnegq_f32(vld1q_f32(b_row.add(c))));
+                        vst1q_f32(d_row.add(c), vdivq_f32(a0, vaddq_f32(one, e0)));
+                        c += 4;
+                    }
+                    while c < d_model {
+                        *d_row.add(c) = *a_row.add(c) * sigmoid(*b_row.add(c));
+                        c += 1;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for t in 0..t_frames {
-            let src = &scratch.pw1_out[t * 2 * d_model..(t + 1) * 2 * d_model];
-            let dst = &mut scratch.glu_out[t * d_model..(t + 1) * d_model];
+            let src = &pw1_out[t * 2 * d_model..(t + 1) * 2 * d_model];
+            let dst = &mut glu_out[t * d_model..(t + 1) * d_model];
             for c in 0..d_model {
                 dst[c] = src[c] * sigmoid(src[d_model + c]);
             }
         }
 
         self.conv_dw
-            .forward_frame_major(&scratch.glu_out, t_frames, &mut scratch.dw_out);
-        layer_norm_frame_major_inplace(&self.conv_ln, &mut scratch.dw_out, t_frames);
-        silu_inplace(&mut scratch.dw_out);
-        linear_frame_major_packed_parallel(
-            &packed.conv_pw2,
-            &self.conv_pw2.bias,
-            &scratch.dw_out,
+            .forward_frame_major_with_wkc(glu_out, t_frames, dw_w_kc, dw_out);
+        layer_norm_frame_major_inplace(&self.conv_ln, dw_out, t_frames);
+        silu_inplace(dw_out);
+        #[cfg(any(not(target_os = "macos"), test))]
+        linear_conformer_forward(
+            &self.conv_pw2,
+            packed.map(|p| &p.conv_pw2),
+            dw_out,
             t_frames,
-            &mut scratch.proj_out,
+            proj_out,
         );
-        for i in 0..h.len() {
-            h[i] += scratch.proj_out[i];
+        #[cfg(all(target_os = "macos", not(test)))]
+        linear_conformer_forward(&self.conv_pw2, dw_out, t_frames, proj_out);
+        for i in 0..td {
+            h[i] += proj_out[i];
         }
 
         // --------------------------------------------------------------------
         // 3. Pre-LN GELU-tanh FFN + Residual
         // --------------------------------------------------------------------
-        layer_norm_frame_major_into(&self.ffn_norm, h, t_frames, &mut scratch.norm_buf);
-        linear_frame_major_packed_parallel(
-            &packed.ffn_w1,
-            &self.ffn_w1.bias,
-            &scratch.norm_buf,
+        let ffn_hidden = &mut scratch.ffn_hidden[..tff];
+        layer_norm_frame_major_into(&self.ffn_norm, h, t_frames, norm_buf);
+        #[cfg(any(not(target_os = "macos"), test))]
+        linear_conformer_forward(
+            &self.ffn_w1,
+            packed.map(|p| &p.ffn_w1),
+            norm_buf,
             t_frames,
-            &mut scratch.ffn_hidden,
+            ffn_hidden,
         );
-        for v in scratch.ffn_hidden[..t_frames * ff_dim].iter_mut() {
-            *v = gelu_tanh(*v);
-        }
-        linear_frame_major_packed_parallel(
-            &packed.ffn_w2,
-            &self.ffn_w2.bias,
-            &scratch.ffn_hidden,
+        #[cfg(all(target_os = "macos", not(test)))]
+        linear_conformer_forward(&self.ffn_w1, norm_buf, t_frames, ffn_hidden);
+        gelu_tanh_inplace(ffn_hidden);
+        #[cfg(any(not(target_os = "macos"), test))]
+        linear_conformer_forward(
+            &self.ffn_w2,
+            packed.map(|p| &p.ffn_w2),
+            ffn_hidden,
             t_frames,
-            &mut scratch.proj_out,
+            proj_out,
         );
-        for i in 0..h.len() {
-            h[i] += scratch.proj_out[i];
+        #[cfg(all(target_os = "macos", not(test)))]
+        linear_conformer_forward(&self.ffn_w2, ffn_hidden, t_frames, proj_out);
+        for i in 0..td {
+            h[i] += proj_out[i];
         }
     }
 }
 
+#[inline]
+fn ensure_vec_len(v: &mut Vec<f32>, need: usize) {
+    if v.len() < need {
+        v.resize(need, 0.0);
+    }
+}
+
+#[derive(Default)]
 struct ConformerScratch {
+    h: Vec<f32>,
+    pros_tm: Vec<f32>,
+    base_in: Vec<f32>,
+    base_mel_tm: Vec<f32>,
     norm_buf: Vec<f32>,
     qkv: Vec<f32>,
     q_heads: Vec<f32>,
@@ -436,23 +655,192 @@ struct ConformerScratch {
 }
 
 impl ConformerScratch {
-    fn new(t_frames: usize, d_model: usize, n_heads: usize, ff_dim: usize) -> Self {
+    fn ensure_capacity(
+        &mut self,
+        t_frames: usize,
+        d_model: usize,
+        n_heads: usize,
+        ff_dim: usize,
+        n_mels: usize,
+    ) {
+        let td = t_frames * d_model;
+        ensure_vec_len(&mut self.h, td);
+        ensure_vec_len(&mut self.pros_tm, t_frames * PROS_DIM);
+        ensure_vec_len(&mut self.base_in, t_frames * (d_model + PROS_DIM));
+        ensure_vec_len(&mut self.base_mel_tm, t_frames * n_mels);
+        ensure_vec_len(&mut self.norm_buf, td);
+        ensure_vec_len(&mut self.qkv, t_frames * 3 * d_model);
+        ensure_vec_len(&mut self.q_heads, td);
+        ensure_vec_len(&mut self.k_heads, td);
+        ensure_vec_len(&mut self.v_heads, td);
+        ensure_vec_len(&mut self.scores, n_heads * t_frames);
+        ensure_vec_len(&mut self.ctx_heads, td);
+        ensure_vec_len(&mut self.ctx, td);
+        ensure_vec_len(&mut self.proj_out, td);
+        ensure_vec_len(&mut self.pw1_out, t_frames * 2 * d_model);
+        ensure_vec_len(&mut self.glu_out, td);
+        ensure_vec_len(&mut self.dw_out, td);
+        ensure_vec_len(&mut self.ffn_hidden, t_frames * ff_dim);
+    }
+}
+
+thread_local! {
+    static FLOW2_ARENA: RefCell<ConformerScratch> = RefCell::new(ConformerScratch::default());
+}
+
+struct CachedConformerDwWkc {
+    d_model: usize,
+    conv_k: usize,
+    n_layers: usize,
+    raw_weights: Vec<f32>,
+    w_kc_all: Vec<f32>,
+}
+
+impl CachedConformerDwWkc {
+    fn matches(&self, d_model: usize, conv_k: usize, layers: &[ConformerBlock]) -> bool {
+        if self.d_model != d_model || self.conv_k != conv_k || self.n_layers != layers.len() {
+            return false;
+        }
+        let kc_len = conv_k * d_model;
+        if self.raw_weights.len() != layers.len() * kc_len {
+            return false;
+        }
+        for (li, layer) in layers.iter().enumerate() {
+            let w = &layer.conv_dw.weight;
+            if w.len() != kc_len {
+                return false;
+            }
+            let cached = &self.raw_weights[li * kc_len..(li + 1) * kc_len];
+            if !cached
+                .iter()
+                .zip(w.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn build(d_model: usize, conv_k: usize, layers: &[ConformerBlock]) -> Self {
+        let kc_len = conv_k * d_model;
+        let mut raw_weights = Vec::with_capacity(layers.len() * kc_len);
+        let mut w_kc_all = vec![0.0f32; layers.len() * kc_len];
+        for (li, layer) in layers.iter().enumerate() {
+            raw_weights.extend_from_slice(&layer.conv_dw.weight);
+            let dst = &mut w_kc_all[li * kc_len..(li + 1) * kc_len];
+            layer.conv_dw.transpose_w_kc(dst);
+        }
         Self {
-            norm_buf: vec![0.0; t_frames * d_model],
-            qkv: vec![0.0; t_frames * 3 * d_model],
-            q_heads: vec![0.0; t_frames * d_model],
-            k_heads: vec![0.0; t_frames * d_model],
-            v_heads: vec![0.0; t_frames * d_model],
-            scores: vec![0.0; n_heads * t_frames],
-            ctx_heads: vec![0.0; t_frames * d_model],
-            ctx: vec![0.0; t_frames * d_model],
-            proj_out: vec![0.0; t_frames * d_model],
-            pw1_out: vec![0.0; t_frames * 2 * d_model],
-            glu_out: vec![0.0; t_frames * d_model],
-            dw_out: vec![0.0; t_frames * d_model],
-            ffn_hidden: vec![0.0; t_frames * ff_dim],
+            d_model,
+            conv_k,
+            n_layers: layers.len(),
+            raw_weights,
+            w_kc_all,
         }
     }
+}
+
+/// Thread-safe bounded cache of pre-transposed Conformer `conv_dw` `w_kc [K, C]` weights
+/// verified bit-exact (eliminates 6× per-call depthwise kernel transposes).
+fn get_or_build_conformer_dw_wkc(
+    d_model: usize,
+    conv_k: usize,
+    layers: &[ConformerBlock],
+) -> Arc<CachedConformerDwWkc> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<CachedConformerDwWkc>>>> = OnceLock::new();
+    const MAX_ENTRIES: usize = 4;
+
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard
+            .iter()
+            .find(|entry| entry.matches(d_model, conv_k, layers))
+        {
+            return Arc::clone(hit);
+        }
+    }
+
+    let built = Arc::new(CachedConformerDwWkc::build(d_model, conv_k, layers));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(hit) = guard
+            .iter()
+            .find(|entry| entry.matches(d_model, conv_k, layers))
+        {
+            return Arc::clone(hit);
+        }
+        if guard.len() >= MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push(Arc::clone(&built));
+    }
+    built
+}
+
+struct CachedRopeTable {
+    head_dim: usize,
+    theta_bits: u32,
+    max_frames: usize,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+/// Thread-safe bounded cache of precomputed RoPE `(cos, sin)` tables (`max_len <= 4096`),
+/// eliminating per-call `T * head_dim / 2` `sin`/`cos` evaluations.
+fn get_or_build_rope_table(t_frames: usize, head_dim: usize, theta: f32) -> Arc<CachedRopeTable> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<CachedRopeTable>>>> = OnceLock::new();
+    const MAX_ENTRIES: usize = 4;
+    const MAX_CACHED_ROPE_FRAMES: usize = 4096;
+
+    let theta_bits = theta.to_bits();
+    if t_frames > MAX_CACHED_ROPE_FRAMES {
+        let (cos, sin) = precompute_rope(t_frames, head_dim, theta);
+        return Arc::new(CachedRopeTable {
+            head_dim,
+            theta_bits,
+            max_frames: t_frames,
+            cos,
+            sin,
+        });
+    }
+
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.iter().find(|e| {
+            e.head_dim == head_dim && e.theta_bits == theta_bits && e.max_frames >= t_frames
+        }) {
+            return Arc::clone(hit);
+        }
+    }
+
+    let cap_frames = t_frames
+        .next_power_of_two()
+        .clamp(256, MAX_CACHED_ROPE_FRAMES);
+    let (cos, sin) = precompute_rope(cap_frames, head_dim, theta);
+    let built = Arc::new(CachedRopeTable {
+        head_dim,
+        theta_bits,
+        max_frames: cap_frames,
+        cos,
+        sin,
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(slot) = guard
+            .iter_mut()
+            .find(|e| e.head_dim == head_dim && e.theta_bits == theta_bits)
+        {
+            if slot.max_frames >= t_frames {
+                return Arc::clone(slot);
+            }
+            *slot = Arc::clone(&built);
+            return built;
+        }
+        if guard.len() >= MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push(Arc::clone(&built));
+    }
+    built
 }
 
 /// Pure-Rust `VOXFLOW2` Shallow-Diffusion RoPE Conformer acoustic & prosody model.
@@ -580,11 +968,12 @@ impl VoxFlow2Model {
         let pros_head = Linear::read(data, &mut cur, header.d_model, PROS_DIM)?;
         let base_mel_head = Linear::read(data, &mut cur, header.d_model + PROS_DIM, header.n_mels)?;
 
-        // Shallow Flow Refiner
+        // Shallow / Full-Noise Flow Refiner
         let ref_in_dim = header.ref_in_dim();
         let ref_in = Conv1d::read(data, &mut cur, ref_in_dim, header.ref_ch, 1, 1, 0, 1)?;
+        let ref_dils = ref_dilations_for(header.ref_blocks);
         let mut ref_blocks = Vec::with_capacity(header.ref_blocks);
-        for &d in &FLOW2_REF_DILATIONS {
+        for d in ref_dils {
             ref_blocks.push(DilatedResBlock::read(data, &mut cur, header.ref_ch, 5, d)?);
         }
         let ref_out = Conv1d::read(data, &mut cur, header.ref_ch, header.n_mels, 1, 1, 0, 1)?;
@@ -765,6 +1154,33 @@ impl VoxFlow2Model {
         refine_sigma: f32,
         x0_override: Option<&[f32]>,
     ) -> Result<FlowOutput, String> {
+        self.infer_frame_feats_with_sway(
+            frame_feats,
+            score_f0_hz,
+            n_frames,
+            seed,
+            refine_steps,
+            refine_sigma,
+            x0_override,
+            self.header.default_sway_coef_for_sigma(refine_sigma),
+        )
+    }
+
+    /// Direct inference from channel-major `[cond_in_dim, n_frames]` conditioning with an
+    /// explicit F5-TTS Sway Sampling coefficient (`0.0` = exact legacy linear schedule,
+    /// `-1.0` = `VOXFLOW3-128` Sway schedule).
+    #[allow(clippy::too_many_arguments)]
+    pub fn infer_frame_feats_with_sway(
+        &self,
+        frame_feats: &[f32],
+        score_f0_hz: &[f32],
+        n_frames: usize,
+        seed: u64,
+        refine_steps: usize,
+        refine_sigma: f32,
+        x0_override: Option<&[f32]>,
+        sway_coef: f32,
+    ) -> Result<FlowOutput, String> {
         if n_frames == 0 {
             return Err("infer_frame_feats requires n_frames > 0".to_string());
         }
@@ -780,7 +1196,7 @@ impl VoxFlow2Model {
             ));
         }
         let frame_feats_tm = transpose_channel_to_frame(frame_feats, cond_in_dim, n_frames);
-        self.infer_frame_feats_frame_major(
+        self.infer_frame_feats_frame_major_with_sway(
             &frame_feats_tm,
             score_f0_hz,
             n_frames,
@@ -788,6 +1204,7 @@ impl VoxFlow2Model {
             refine_steps,
             refine_sigma,
             x0_override,
+            sway_coef,
         )
     }
 
@@ -802,6 +1219,32 @@ impl VoxFlow2Model {
         refine_steps: usize,
         refine_sigma: f32,
         x0_override: Option<&[f32]>,
+    ) -> Result<FlowOutput, String> {
+        self.infer_frame_feats_frame_major_with_sway(
+            frame_feats,
+            score_f0_hz,
+            n_frames,
+            seed,
+            refine_steps,
+            refine_sigma,
+            x0_override,
+            self.header.default_sway_coef_for_sigma(refine_sigma),
+        )
+    }
+
+    /// Direct inference from frame-major `[n_frames, cond_in_dim]` conditioning with explicit
+    /// Sway Sampling coefficient `sway_coef` (`0.0` = bit-identical legacy linear schedule).
+    #[allow(clippy::too_many_arguments)]
+    pub fn infer_frame_feats_frame_major_with_sway(
+        &self,
+        frame_feats: &[f32],
+        score_f0_hz: &[f32],
+        n_frames: usize,
+        seed: u64,
+        refine_steps: usize,
+        refine_sigma: f32,
+        x0_override: Option<&[f32]>,
+        sway_coef: f32,
     ) -> Result<FlowOutput, String> {
         if n_frames == 0 {
             return Err("infer_frame_feats requires n_frames > 0".to_string());
@@ -842,148 +1285,213 @@ impl VoxFlow2Model {
             }
         }
 
-        // Fetch (or lazily build + cache) oc8-packed Conformer linear weights keyed by exact weight fingerprint.
+        // On macOS, Apple Silicon AMX consumes raw row-major Linear weights directly with ZERO
+        // weight fingerprinting, ZERO Mutex lookup, and ZERO OC8 packing; non-macOS keeps the
+        // cached OC8 packed NEON path 100% intact.
+        #[cfg(not(target_os = "macos"))]
         let conformer_pack = get_or_build_conformer_pack(self);
 
-        // 1. Conformer Input projection + LayerNorm: [T, cond_in_dim] -> [T, d_model]
-        let mut h = vec![0.0f32; n_frames * d_model];
-        linear_frame_major_packed_parallel(
-            &conformer_pack.in_proj,
-            &self.in_proj.bias,
-            frame_feats,
-            n_frames,
-            &mut h,
-        );
-        layer_norm_frame_major_inplace(&self.in_norm, &mut h, n_frames);
+        // Cached RoPE tables and pre-transposed Conformer `dwconv` `w_kc` weights
+        // (eliminates per-call trig recomputation and 6× depthwise weight transposes).
+        let rope_tab = get_or_build_rope_table(n_frames, head_dim, FLOW2_ROPE_THETA);
+        let half_dim = head_dim / 2;
+        let rope_cos = &rope_tab.cos[..n_frames * half_dim];
+        let rope_sin = &rope_tab.sin[..n_frames * half_dim];
+        let dw_cache = get_or_build_conformer_dw_wkc(d_model, self.header.conv_k, &self.layers);
+        let dw_kc_len = self.header.conv_k * d_model;
 
-        // 2. Precompute RoPE sin/cos tables (theta = 10000.0) and run n_layers ConformerBlocks
-        let (rope_cos, rope_sin) = precompute_rope(n_frames, head_dim, FLOW2_ROPE_THETA);
-        let mut scratch = ConformerScratch::new(n_frames, d_model, n_heads, self.header.ff_dim);
-        for (idx, layer) in self.layers.iter().enumerate() {
-            layer.forward_inplace(
-                &conformer_pack.layers[idx],
-                &mut h,
+        // Run Conformer + Heads inside thread-local `FLOW2_ARENA` (zero per-call 17-Vec allocs).
+        let (prosody, mel) = FLOW2_ARENA.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.ensure_capacity(n_frames, d_model, n_heads, self.header.ff_dim, n_mels);
+
+            let td = n_frames * d_model;
+            let mut h_owned = std::mem::take(&mut scratch.h);
+            let h = &mut h_owned[..td];
+
+            // 1. Conformer Input projection + LayerNorm: [T, cond_in_dim] -> [T, d_model]
+            #[cfg(not(target_os = "macos"))]
+            linear_conformer_forward(
+                &self.in_proj,
+                Some(&conformer_pack.in_proj),
+                frame_feats,
                 n_frames,
-                n_heads,
-                &rope_cos,
-                &rope_sin,
-                &mut scratch,
+                h,
             );
-        }
+            #[cfg(all(target_os = "macos", test))]
+            linear_conformer_forward(&self.in_proj, None, frame_feats, n_frames, h);
+            #[cfg(all(target_os = "macos", not(test)))]
+            linear_conformer_forward(&self.in_proj, frame_feats, n_frames, h);
+            layer_norm_frame_major_inplace(&self.in_norm, h, n_frames);
 
-        // 3. Final encoder LayerNorm -> Prosody Head -> Base-Mel Head
-        layer_norm_frame_major_inplace(&self.enc_norm, &mut h, n_frames);
-        let enc_h = h; // [T, d_model]
-
-        let mut pros_tm = vec![0.0f32; n_frames * PROS_DIM];
-        linear_frame_major_packed_parallel(
-            &conformer_pack.pros_head,
-            &self.pros_head.bias,
-            &enc_h,
-            n_frames,
-            &mut pros_tm,
-        );
-
-        // Concatenate [enc_h, pros_tm] per frame -> [T, d_model + 3]
-        let base_in_dim = d_model + PROS_DIM;
-        let mut base_in = vec![0.0f32; n_frames * base_in_dim];
-        for t in 0..n_frames {
-            let dst = &mut base_in[t * base_in_dim..(t + 1) * base_in_dim];
-            dst[0..d_model].copy_from_slice(&enc_h[t * d_model..(t + 1) * d_model]);
-            dst[d_model..base_in_dim].copy_from_slice(&pros_tm[t * PROS_DIM..(t + 1) * PROS_DIM]);
-        }
-        let mut base_mel_tm = vec![0.0f32; n_frames * n_mels];
-        linear_frame_major_packed_parallel(
-            &conformer_pack.base_mel_head,
-            &self.base_mel_head.bias,
-            &base_in,
-            n_frames,
-            &mut base_mel_tm,
-        );
-
-        // Transpose prosody [3, T] for FlowOutput and prosody_to_f0
-        let prosody = transpose_frame_to_channel(&pros_tm, n_frames, PROS_DIM);
-
-        // 4. Midpoint (RK2) Shallow Flow Refiner (zero-alloc frame-major [T, C] scratch arena
-        //    + fused k=5 register-accumulated NEON Conv1d + contiguous LayerNorm).
-        let mut mel = vec![0.0f32; n_mels * n_frames];
-        if refine_steps == 0 {
-            for m in 0..n_mels {
-                let std = self.mel_std[m].max(1e-5);
-                let mean = self.mel_mean[m];
-                let base = m * n_frames;
-                for t in 0..n_frames {
-                    mel[base + t] = base_mel_tm[t * n_mels + m] * std + mean;
-                }
+            // 2. Run n_layers ConformerBlocks using cached RoPE & dwconv `w_kc`
+            for (idx, layer) in self.layers.iter().enumerate() {
+                #[cfg(not(target_os = "macos"))]
+                let blk_pack = Some(&conformer_pack.layers[idx]);
+                #[cfg(target_os = "macos")]
+                let blk_pack = None;
+                let dw_w_kc = &dw_cache.w_kc_all[idx * dw_kc_len..(idx + 1) * dw_kc_len];
+                layer.forward_inplace(
+                    blk_pack,
+                    dw_w_kc,
+                    h,
+                    n_frames,
+                    n_heads,
+                    rope_cos,
+                    rope_sin,
+                    &mut scratch,
+                );
             }
-        } else {
-            // Preserve exact channel-major RNG draw order for deterministic parity with prior runs.
-            let mut r_fm = if let Some(x0) = x0_override {
-                transpose_channel_to_frame(x0, n_mels, n_frames)
-            } else {
-                let mut rng = Rng::new(seed ^ 0xA5A5_5A5A_1357_9BDF);
-                let mut buf = vec![0.0f32; n_mels * n_frames];
-                for v in buf.iter_mut() {
-                    *v = rng.randn() * refine_sigma;
-                }
-                transpose_channel_to_frame(&buf, n_mels, n_frames)
-            };
 
-            let ref_in_dim = self.header.ref_in_dim();
-            let ref_ch = self.header.ref_ch;
-            let mut arena = RefinerArena::new(
+            // 3. Final encoder LayerNorm -> Prosody Head -> Base-Mel Head
+            layer_norm_frame_major_inplace(&self.enc_norm, h, n_frames);
+            let enc_h: &[f32] = h; // [T, d_model]
+
+            let scratch_ref = &mut *scratch;
+            let pros_len = n_frames * PROS_DIM;
+            let pros_tm = &mut scratch_ref.pros_tm[..pros_len];
+            #[cfg(not(target_os = "macos"))]
+            linear_conformer_forward(
+                &self.pros_head,
+                Some(&conformer_pack.pros_head),
+                enc_h,
                 n_frames,
-                ref_in_dim,
-                ref_ch,
-                n_mels,
-                &self.ref_blocks,
+                pros_tm,
             );
+            #[cfg(all(target_os = "macos", test))]
+            linear_conformer_forward(&self.pros_head, None, enc_h, n_frames, pros_tm);
+            #[cfg(all(target_os = "macos", not(test)))]
+            linear_conformer_forward(&self.pros_head, enc_h, n_frames, pros_tm);
 
-            // Populate static frame-major conditioning slice:
-            // [r_t (n_mels), t_emb (16), base_mel_norm (n_mels), enc_h (d_model), prosody (3)]
-            let t_emb_off = n_mels;
-            let base_off = n_mels + TIME_EMB_DIM;
-            let enc_off = base_off + n_mels;
-            let pros_off = enc_off + d_model;
+            // Concatenate [enc_h, pros_tm] per frame -> [T, d_model + 3]
+            let base_in_dim = d_model + PROS_DIM;
+            let base_in = &mut scratch_ref.base_in[..n_frames * base_in_dim];
             for t in 0..n_frames {
-                let row = &mut arena.ref_inp_fm[t * ref_in_dim..(t + 1) * ref_in_dim];
-                row[base_off..base_off + n_mels]
-                    .copy_from_slice(&base_mel_tm[t * n_mels..(t + 1) * n_mels]);
-                row[enc_off..enc_off + d_model].copy_from_slice(&enc_h[t * d_model..(t + 1) * d_model]);
-                row[pros_off..pros_off + PROS_DIM]
+                let dst = &mut base_in[t * base_in_dim..(t + 1) * base_in_dim];
+                dst[0..d_model].copy_from_slice(&enc_h[t * d_model..(t + 1) * d_model]);
+                dst[d_model..base_in_dim]
                     .copy_from_slice(&pros_tm[t * PROS_DIM..(t + 1) * PROS_DIM]);
             }
+            let base_mel_tm = &mut scratch_ref.base_mel_tm[..n_frames * n_mels];
+            #[cfg(not(target_os = "macos"))]
+            linear_conformer_forward(
+                &self.base_mel_head,
+                Some(&conformer_pack.base_mel_head),
+                base_in,
+                n_frames,
+                base_mel_tm,
+            );
+            #[cfg(all(target_os = "macos", test))]
+            linear_conformer_forward(&self.base_mel_head, None, base_in, n_frames, base_mel_tm);
+            #[cfg(all(target_os = "macos", not(test)))]
+            linear_conformer_forward(&self.base_mel_head, base_in, n_frames, base_mel_tm);
 
-            let dt = 1.0f32 / (refine_steps as f32);
-            let half_dt = 0.5 * dt;
+            // Transpose prosody [3, T] for FlowOutput and prosody_to_f0
+            let prosody = transpose_frame_to_channel(pros_tm, n_frames, PROS_DIM);
 
-            for step in 0..refine_steps {
-                let t0 = (step as f32) * dt;
-                let t_mid = t0 + half_dt;
-
-                self.eval_refiner_fm(&mut arena, &r_fm, t0, t_emb_off, n_frames, n_mels);
-                for i in 0..r_fm.len() {
-                    arena.r_mid_fm[i] = r_fm[i] + half_dt * arena.vel_fm[i];
+            // 4. Midpoint (RK2) Shallow Flow Refiner (zero-alloc frame-major [T, C] scratch arena
+            //    + fused k=5 register-accumulated NEON Conv1d + contiguous LayerNorm).
+            let mut mel = vec![0.0f32; n_mels * n_frames];
+            if refine_steps == 0 {
+                for m in 0..n_mels {
+                    let std = self.mel_std[m].max(1e-5);
+                    let mean = self.mel_mean[m];
+                    let base = m * n_frames;
+                    for t in 0..n_frames {
+                        mel[base + t] = base_mel_tm[t * n_mels + m] * std + mean;
+                    }
                 }
+            } else {
+                // Preserve exact channel-major RNG draw order for deterministic parity with prior runs.
+                let mut r_fm = if let Some(x0) = x0_override {
+                    transpose_channel_to_frame(x0, n_mels, n_frames)
+                } else {
+                    let mut rng = Rng::new(seed ^ 0xA5A5_5A5A_1357_9BDF);
+                    let mut buf = vec![0.0f32; n_mels * n_frames];
+                    for v in buf.iter_mut() {
+                        *v = rng.randn() * refine_sigma;
+                    }
+                    transpose_channel_to_frame(&buf, n_mels, n_frames)
+                };
 
-                // Copy r_mid_fm out of arena? No, swap via separate ref: split borrow via dedicated fields.
-                self.eval_refiner_fm_mid(&mut arena, t_mid, t_emb_off, n_frames, n_mels);
-                for i in 0..r_fm.len() {
-                    r_fm[i] += dt * arena.vel_fm[i];
-                }
-            }
+                let ref_in_dim = self.header.ref_in_dim();
+                let ref_ch = self.header.ref_ch;
+                let mut arena =
+                    RefinerArena::new(n_frames, ref_in_dim, ref_ch, n_mels, &self.ref_blocks);
 
-            // 5. Denormalize directly from frame-major (base_mel_tm + r_fm) into channel-major mel.
-            for m in 0..n_mels {
-                let std = self.mel_std[m].max(1e-5);
-                let mean = self.mel_mean[m];
-                let base = m * n_frames;
+                // Populate static frame-major conditioning slice:
+                // [r_t (n_mels), t_emb (16), base_mel_norm (n_mels), enc_h (d_model), prosody (3)]
+                let t_emb_off = n_mels;
+                let base_off = n_mels + TIME_EMB_DIM;
+                let enc_off = base_off + n_mels;
+                let pros_off = enc_off + d_model;
                 for t in 0..n_frames {
-                    let fm_idx = t * n_mels + m;
-                    mel[base + t] = (base_mel_tm[fm_idx] + r_fm[fm_idx]) * std + mean;
+                    let row = &mut arena.ref_inp_fm[t * ref_in_dim..(t + 1) * ref_in_dim];
+                    row[base_off..base_off + n_mels]
+                        .copy_from_slice(&base_mel_tm[t * n_mels..(t + 1) * n_mels]);
+                    row[enc_off..enc_off + d_model]
+                        .copy_from_slice(&enc_h[t * d_model..(t + 1) * d_model]);
+                    row[pros_off..pros_off + PROS_DIM]
+                        .copy_from_slice(&pros_tm[t * PROS_DIM..(t + 1) * PROS_DIM]);
+                }
+
+                let sway = if sway_coef.is_finite() {
+                    sway_coef
+                } else {
+                    0.0
+                };
+                let n_f = refine_steps as f32;
+                let lin_dt = 1.0f32 / n_f;
+                let lin_half_dt = 0.5 * lin_dt;
+
+                for step in 0..refine_steps {
+                    let (t0, dt, half_dt, t_mid) = if sway == 0.0 {
+                        let t0 = (step as f32) * lin_dt;
+                        (t0, lin_dt, lin_half_dt, t0 + lin_half_dt)
+                    } else {
+                        let t0 = if step == 0 {
+                            0.0
+                        } else {
+                            sway_time((step as f32) / n_f, sway)
+                        };
+                        let t1 = if step + 1 == refine_steps {
+                            1.0
+                        } else {
+                            sway_time(((step + 1) as f32) / n_f, sway)
+                        };
+                        let dt = t1 - t0;
+                        let half_dt = 0.5 * dt;
+                        let t_mid = 0.5 * (t0 + t1);
+                        (t0, dt, half_dt, t_mid)
+                    };
+
+                    self.eval_refiner_fm(&mut arena, &r_fm, t0, t_emb_off, n_frames, n_mels);
+                    for i in 0..r_fm.len() {
+                        arena.r_mid_fm[i] = r_fm[i] + half_dt * arena.vel_fm[i];
+                    }
+
+                    // Copy r_mid_fm out of arena? No, swap via separate ref: split borrow via dedicated fields.
+                    self.eval_refiner_fm_mid(&mut arena, t_mid, t_emb_off, n_frames, n_mels);
+                    for i in 0..r_fm.len() {
+                        r_fm[i] += dt * arena.vel_fm[i];
+                    }
+                }
+
+                // 5. Denormalize directly from frame-major (base_mel_tm + r_fm) into channel-major mel.
+                for m in 0..n_mels {
+                    let std = self.mel_std[m].max(1e-5);
+                    let mean = self.mel_mean[m];
+                    let base = m * n_frames;
+                    for t in 0..n_frames {
+                        let fm_idx = t * n_mels + m;
+                        mel[base + t] = (base_mel_tm[fm_idx] + r_fm[fm_idx]) * std + mean;
+                    }
                 }
             }
-        }
+
+            scratch.h = h_owned;
+            (prosody, mel)
+        });
 
         // 6. Decode continuous F0 contour [T] and voicing flags [T]
         let (f0_hz, uv) = prosody_to_f0(&prosody, score_f0_hz, n_frames);
@@ -995,6 +1503,7 @@ impl VoxFlow2Model {
             uv,
             prosody,
             dur_scales: Vec::new(),
+            finish: None,
         })
     }
 
@@ -1095,6 +1604,56 @@ impl VoxFlow2Model {
         score: &[ScorePhoneme],
         params: &Flow2Params,
     ) -> Result<FlowOutput, String> {
+        self.infer_score_with_morph_and_sway(
+            score,
+            params,
+            None,
+            self.header.default_sway_coef_for_sigma(params.refine_sigma),
+        )
+    }
+
+    /// End-to-end `VOXFLOW2` / `VOXFLOW3-128` inference from a phoneme score with an explicit
+    /// Sway Sampling coefficient (`0.0` = linear schedule, `-1.0` = F5-TTS Sway schedule).
+    pub fn infer_score_with_sway(
+        &self,
+        score: &[ScorePhoneme],
+        params: &Flow2Params,
+        sway_coef: f32,
+    ) -> Result<FlowOutput, String> {
+        self.infer_score_with_morph_and_sway(score, params, None, sway_coef)
+    }
+
+    /// End-to-end `VOXFLOW2` inference with optional continuous frame-rate morphing (`MorphControl`):
+    /// - When `morph` is `None`: 100% bit-exact (`0.0` diff) identical to `infer_score`.
+    /// - When `morph` is `Some(m)`:
+    ///   - Linearly interpolates speaker embedding from `singer_blend` -> `m.singer_blend_end` across frames.
+    ///   - Computes continuous 2D bilinear vowel embedding `(x0,y0) -> (x1,y1)` over `("aa","iy","eh","uw")`
+    ///     and blends with the frame's phoneme embedding by `m.vowel_xy_mix.clamp(0.0, 1.0)` on vowel frames.
+    ///   - Smoothly warps voiced `f0_hz[t]` by `2^(((1-u)*s + u*e) / 1200.0)` before both conditioning
+    ///     and final prosody-decoded `f0_hz`.
+    pub fn infer_score_with_morph(
+        &self,
+        score: &[ScorePhoneme],
+        params: &Flow2Params,
+        morph: Option<&MorphControl>,
+    ) -> Result<FlowOutput, String> {
+        self.infer_score_with_morph_and_sway(
+            score,
+            params,
+            morph,
+            self.header.default_sway_coef_for_sigma(params.refine_sigma),
+        )
+    }
+
+    /// End-to-end `VOXFLOW2` / `VOXFLOW3-128` inference with both optional `MorphControl`
+    /// and explicit Sway Sampling coefficient `sway_coef`.
+    pub fn infer_score_with_morph_and_sway(
+        &self,
+        score: &[ScorePhoneme],
+        params: &Flow2Params,
+        morph: Option<&MorphControl>,
+        sway_coef: f32,
+    ) -> Result<FlowOutput, String> {
         if score.is_empty() {
             return Err("score must contain at least one phoneme".to_string());
         }
@@ -1179,6 +1738,74 @@ impl VoxFlow2Model {
             }
         }
 
+        // Pre-resolve optional frame-rate morph targets (zero overhead when morph is None).
+        let singer_end_cow = morph.and_then(|m| {
+            if m.singer_blend_end.is_empty() {
+                None
+            } else {
+                Some(self.resolve_singer_embedding(params.singer_id, &m.singer_blend_end))
+            }
+        });
+        let singer_end_vec: Option<&[f32]> = singer_end_cow.as_deref();
+
+        let vowel_morph = morph.and_then(|m| {
+            m.vowel_xy.map(|(x0_raw, y0_raw)| {
+                let x0 = if x0_raw.is_finite() {
+                    x0_raw.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let y0 = if y0_raw.is_finite() {
+                    y0_raw.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (x1, y1) = match m.vowel_xy_end {
+                    Some((ex, ey)) => (
+                        if ex.is_finite() {
+                            ex.clamp(0.0, 1.0)
+                        } else {
+                            x0
+                        },
+                        if ey.is_finite() {
+                            ey.clamp(0.0, 1.0)
+                        } else {
+                            y0
+                        },
+                    ),
+                    None => (x0, y0),
+                };
+                let mix = if m.vowel_xy_mix.is_finite() {
+                    m.vowel_xy_mix.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let aa_vec = self.phoneme_slice(phoneme_to_id("aa").unwrap_or(PH_SIL));
+                let iy_vec = self.phoneme_slice(phoneme_to_id("iy").unwrap_or(PH_SIL));
+                let eh_vec = self.phoneme_slice(phoneme_to_id("eh").unwrap_or(PH_SIL));
+                let uw_vec = self.phoneme_slice(phoneme_to_id("uw").unwrap_or(PH_SIL));
+                (x0, y0, x1, y1, mix, aa_vec, iy_vec, eh_vec, uw_vec)
+            })
+        });
+
+        let pitch_bend_ramp = morph.and_then(|m| {
+            let s = if m.pitch_bend_start_cents.is_finite() {
+                m.pitch_bend_start_cents.clamp(-3600.0, 3600.0)
+            } else {
+                0.0
+            };
+            let e = if m.pitch_bend_end_cents.is_finite() {
+                m.pitch_bend_end_cents.clamp(-3600.0, 3600.0)
+            } else {
+                0.0
+            };
+            if s != 0.0 || e != 0.0 {
+                Some((s, e))
+            } else {
+                None
+            }
+        });
+
         // 3. Assemble frame-major conditioning features [T, cond_in_dim]:
         //    [prev_ph(ph_dim), cur_ph(ph_dim), next_ph(ph_dim), singer(singer_dim), scalars(11)]
         //    scalars[0..10] match VOXFLOW1; scalars[10] = clean_studio (default 1.0).
@@ -1204,6 +1831,7 @@ impl VoxFlow2Model {
             let prev_vec = self.phoneme_slice(prev_id);
             let curr_vec = self.phoneme_slice(sp.ph_id);
             let next_vec = self.phoneme_slice(next_id);
+            let is_vowel = is_vowel_id(sp.ph_id);
 
             let is_active = sp.ph_id != PH_SIL && (sp.midi > 0.0 || sp.ph_id == PH_BR);
             let dur_s = (nf as f32) * frame_s;
@@ -1241,15 +1869,51 @@ impl VoxFlow2Model {
                 } else {
                     0.0
                 };
+                let u = phrase_pos;
 
                 let row = &mut frame_feats[t * cond_in_dim..(t + 1) * cond_in_dim];
                 row[0..ph_dim].copy_from_slice(prev_vec);
-                row[ph_dim..2 * ph_dim].copy_from_slice(curr_vec);
+
+                if let Some((x0, y0, x1, y1, mix, aa_v, iy_v, eh_v, uw_v)) = vowel_morph {
+                    if is_vowel && mix > 0.0 {
+                        let x = (1.0 - u) * x0 + u * x1;
+                        let y = (1.0 - u) * y0 + u * y1;
+                        let [w_aa, w_iy, w_eh, w_uw] = bilinear_vowel_weights(x, y);
+                        let inv_mix = 1.0 - mix;
+                        for c in 0..ph_dim {
+                            let bl = w_aa * aa_v[c] + w_iy * iy_v[c] + w_eh * eh_v[c] + w_uw * uw_v[c];
+                            row[ph_dim + c] = inv_mix * curr_vec[c] + mix * bl;
+                        }
+                    } else {
+                        row[ph_dim..2 * ph_dim].copy_from_slice(curr_vec);
+                    }
+                } else {
+                    row[ph_dim..2 * ph_dim].copy_from_slice(curr_vec);
+                }
+
                 row[2 * ph_dim..3 * ph_dim].copy_from_slice(next_vec);
-                row[s_off..s_off + singer_dim].copy_from_slice(singer_vec);
+
+                if let Some(end_vec) = singer_end_vec {
+                    let inv_u = 1.0 - u;
+                    for c in 0..singer_dim {
+                        row[s_off + c] = inv_u * singer_vec[c] + u * end_vec[c];
+                    }
+                } else {
+                    row[s_off..s_off + singer_dim].copy_from_slice(singer_vec);
+                }
+
+                let (f0_frame, log2_f0_frame) = match pitch_bend_ramp {
+                    Some((s_cents, e_cents)) if f0_score > 0.0 => {
+                        let bend_cents = (1.0 - u) * s_cents + u * e_cents;
+                        let warped_hz = f0_score * 2.0f32.powf(bend_cents / 1200.0);
+                        let warped_log2 = (warped_hz.max(20.0) / 220.0).log2().clamp(-3.0, 3.0);
+                        (warped_hz, warped_log2)
+                    }
+                    _ => (f0_score, log2_f0),
+                };
 
                 if is_active {
-                    row[sc_off] = log2_f0;
+                    row[sc_off] = log2_f0_frame;
                     row[sc_off + 1] = 1.0;
                     row[sc_off + 2] = rel_pos;
                     row[sc_off + 3] = log_dur_norm;
@@ -1262,12 +1926,12 @@ impl VoxFlow2Model {
                 row[sc_off + 8] = tension_clamped;
                 row[sc_off + 10] = clean_clamped;
 
-                score_f0_hz[t] = f0_score;
+                score_f0_hz[t] = f0_frame;
             }
             t_cur += nf;
         }
 
-        let mut out = self.infer_frame_feats_frame_major(
+        let mut out = self.infer_frame_feats_frame_major_with_sway(
             &frame_feats,
             &score_f0_hz,
             total_frames,
@@ -1275,8 +1939,14 @@ impl VoxFlow2Model {
             params.refine_steps,
             params.refine_sigma,
             None,
+            sway_coef,
         )?;
         out.dur_scales = dur_scales;
+        out.finish = VoiceFinish::for_voice(params.singer_id, &params.singer_blend);
+        if let Some(finish) = &out.finish {
+            let ph_ids = score.iter().map(|sp| sp.ph_id);
+            finish.sway(&mut out.f0_hz, ph_ids, &ph_frames, frame_s, params.seed);
+        }
         Ok(out)
     }
 }
@@ -1286,8 +1956,8 @@ impl VoxFlow2Model {
 /// Format: newline- or `;`-separated entries, each `"ph1 [ph2 ...] <midi> <dur_s>"`, e.g.:
 /// `"sh ow 63 0.46; m iy 59 0.32; dh ah 61 0.53; s iy 62 0.86"`.
 ///
-/// Consonants in a pitched syllable receive ~80 ms (capped at 45% of `dur_s` when a vowel is
-/// present), and the vowel(s) fill the remaining duration of `dur_s`.
+/// The vowel of each pitched syllable starts on the beat; the consonants before it are sung at the
+/// end of the previous entry (see [`sing_vowels_on_the_beat`]). Closing consonants receive ~80 ms.
 pub fn parse_phonemes_score(spec: &str) -> Result<Vec<ScorePhoneme>, String> {
     struct Entry {
         ph_ids: Vec<usize>,
@@ -1373,6 +2043,7 @@ pub fn parse_phonemes_score(spec: &str) -> Result<Vec<ScorePhoneme>, String> {
             note_slot,
         );
     }
+    sing_vowels_on_the_beat(&mut out);
 
     Ok(out)
 }
@@ -1513,13 +2184,78 @@ fn append_syllable_phonemes(
 // Stage 5 Gold: Parallel Packed 4x8/8x8 Outer-Product NEON Linear & Attention
 // ============================================================================
 
+/// Dispatch Conformer linear projection: tries Apple Silicon AMX first (zero packing, zero
+/// threads), falling back to `linear_frame_major_packed_parallel` (when packed weights exist)
+/// or `nn::linear_frame_major_f32`.
+#[cfg(any(not(target_os = "macos"), test))]
+#[inline]
+fn linear_conformer_forward(
+    lin: &Linear,
+    packed: Option<&PackedLinearOc8>,
+    x: &[f32],
+    t_frames: usize,
+    out: &mut [f32],
+) {
+    if crate::nn::try_amx_linear_frame_major_f32(
+        x,
+        &lin.weight,
+        &lin.bias,
+        t_frames,
+        lin.in_features,
+        lin.out_features,
+        out,
+    ) {
+        return;
+    }
+    if let Some(p) = packed {
+        linear_frame_major_packed_parallel(p, &lin.bias, x, t_frames, out);
+    } else {
+        linear_frame_major_f32(
+            &lin.weight,
+            &lin.bias,
+            x,
+            t_frames,
+            lin.in_features,
+            lin.out_features,
+            out,
+        );
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+#[inline]
+fn linear_conformer_forward(lin: &Linear, x: &[f32], t_frames: usize, out: &mut [f32]) {
+    if crate::nn::try_amx_linear_frame_major_f32(
+        x,
+        &lin.weight,
+        &lin.bias,
+        t_frames,
+        lin.in_features,
+        lin.out_features,
+        out,
+    ) {
+        return;
+    }
+    linear_frame_major_f32(
+        &lin.weight,
+        &lin.bias,
+        x,
+        t_frames,
+        lin.in_features,
+        lin.out_features,
+        out,
+    );
+}
+
 /// Minimum MACs (`t_frames * in_f * out_f`) required to fan out `linear_frame_major_packed_parallel`.
+#[cfg(any(not(target_os = "macos"), test))]
 const FLOW2_LINEAR_PAR_MAC_THRESHOLD: usize = 524_288;
 /// Maximum worker threads used for intra-op `VOXFLOW2` linear & attention parallelism.
 const FLOW2_MAX_THREADS: usize = 4;
 
 /// Row-major `[out_f, in_f]` Linear weights packed into `[out_f.div_ceil(8), in_f, 8]`
 /// for zero-horizontal-reduction outer-product NEON GEMM (`vfmaq_laneq_f32`).
+#[cfg(any(not(target_os = "macos"), test))]
 struct PackedLinearOc8 {
     in_f: usize,
     out_f: usize,
@@ -1527,6 +2263,7 @@ struct PackedLinearOc8 {
     data: Vec<f32>,
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn pack_linear_oc8(w: &[f32], in_f: usize, out_f: usize) -> PackedLinearOc8 {
     let expected = out_f
         .checked_mul(in_f)
@@ -1565,6 +2302,7 @@ fn pack_linear_oc8(w: &[f32], in_f: usize, out_f: usize) -> PackedLinearOc8 {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 struct PackedConformerBlock {
     qkv_proj: PackedLinearOc8,
     out_proj: PackedLinearOc8,
@@ -1574,6 +2312,8 @@ struct PackedConformerBlock {
     ffn_w2: PackedLinearOc8,
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+#[cfg_attr(all(target_os = "macos", test), allow(dead_code))]
 struct CachedConformerLinearPack {
     fingerprint: [u64; 4],
     dims: Vec<(usize, usize)>,
@@ -1583,6 +2323,7 @@ struct CachedConformerLinearPack {
     base_mel_head: PackedLinearOc8,
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 #[inline]
 fn mix_fp_u64(acc: u64, x: u64) -> u64 {
     acc.wrapping_add(x)
@@ -1590,6 +2331,7 @@ fn mix_fp_u64(acc: u64, x: u64) -> u64 {
         .rotate_left(27)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn fingerprint_linear(state: &mut [u64; 4], dims: &mut Vec<(usize, usize)>, lin: &Linear) {
     dims.push((lin.in_features, lin.out_features));
     state[0] = mix_fp_u64(state[0], lin.in_features as u64);
@@ -1627,6 +2369,7 @@ fn fingerprint_linear(state: &mut [u64; 4], dims: &mut Vec<(usize, usize)>, lin:
     state[3] = s3 ^ (s3 >> 31);
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 impl CachedConformerLinearPack {
     fn compute_key(model: &VoxFlow2Model) -> ([u64; 4], Vec<(usize, usize)>) {
         let mut state = [
@@ -1715,6 +2458,7 @@ impl CachedConformerLinearPack {
 /// Thread-safe bounded cache of `oc8`-packed Conformer linear weights keyed by exact 256-bit
 /// weight-bit fingerprint + exact layer dimensions. Automatically invalidates if any test or
 /// caller mutates any linear weight in place, without changing `VoxFlow2Model`'s public fields.
+#[cfg(any(not(target_os = "macos"), test))]
 fn get_or_build_conformer_pack(model: &VoxFlow2Model) -> Arc<CachedConformerLinearPack> {
     static CACHE: OnceLock<Mutex<Vec<Arc<CachedConformerLinearPack>>>> = OnceLock::new();
     const MAX_ENTRIES: usize = 4;
@@ -1759,6 +2503,7 @@ fn flow2_worker_threads() -> usize {
 
 /// Parallel frame-major packed `oc8` linear projection `x [T, in_f] @ W^T + bias -> out [T, out_f]`.
 /// Fans out across up to 4 threads via `std::thread::scope` when `t_frames * in_f * out_f >= 524_288`.
+#[cfg(any(not(target_os = "macos"), test))]
 fn linear_frame_major_packed_parallel(
     packed: &PackedLinearOc8,
     bias: &[f32],
@@ -1837,7 +2582,7 @@ fn linear_frame_major_packed_parallel(
 /// AArch64 NEON outer-product `8x8` + `4x8` + `1x8` packed linear micro-kernel.
 /// Zero horizontal reductions (`vpaddq_f32`) inside the inner K loop: each accumulator holds
 /// 4 output channels directly and accumulates via `vfmaq_laneq_f32`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", any(not(target_os = "macos"), test)))]
 fn linear_packed_chunk(
     packed: &PackedLinearOc8,
     bias: &[f32],
@@ -2155,7 +2900,7 @@ fn linear_packed_chunk(
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(not(target_arch = "aarch64"), any(not(target_os = "macos"), test)))]
 fn linear_packed_chunk(
     packed: &PackedLinearOc8,
     bias: &[f32],
@@ -2214,6 +2959,102 @@ fn multi_head_attention_into(
     assert_eq!(ctx_out.len(), t_frames * d_model);
     if n_heads == 0 || t_frames == 0 || head_dim == 0 {
         return;
+    }
+
+    // On macOS, split AMX multi-head attention into 3 phases:
+    //   (1) Sequential AMX `Q @ K^T` per head (saturates Apple Silicon AMX with 0 lock contention)
+    //   (2) Parallel in-place NEON softmax across heads (eliminates the single-thread softmax wall)
+    //   (3) Sequential AMX `P @ V` per head
+    #[cfg(target_os = "macos")]
+    if t_frames >= 64 && head_dim >= 16 {
+        if let Some(tt) = t_frames.checked_mul(t_frames) {
+            if let Some(total_tt) = n_heads.checked_mul(tt) {
+                thread_local! {
+                    static AMX_ATTN_ALL: std::cell::RefCell<Vec<f32>> =
+                        const { std::cell::RefCell::new(Vec::new()) };
+                }
+                let handled = AMX_ATTN_ALL.with(|cell| {
+                    let mut buf = cell.borrow_mut();
+                    if buf.len() < total_tt {
+                        buf.resize(total_tt, 0.0);
+                    }
+                    let attn_all = &mut buf[..total_tt];
+
+                    // Phase 1: AMX Q @ K^T across all heads
+                    for head in 0..n_heads {
+                        let qk_base = head * head_elems;
+                        let a_base = head * tt;
+                        if !crate::nn::try_amx_gemm_nt_f32(
+                            &q_heads[qk_base..qk_base + head_elems],
+                            &k_heads[qk_base..qk_base + head_elems],
+                            t_frames,
+                            t_frames,
+                            head_dim,
+                            scale,
+                            &mut attn_all[a_base..a_base + tt],
+                        ) {
+                            return false;
+                        }
+                    }
+
+                    // Phase 2: In-place NEON softmax (parallel across heads only when T >= 384,
+                    // eliminating 18 redundant pthread spawns per short T=170 call).
+                    let max_threads = flow2_worker_threads();
+                    if t_frames >= 384 && n_heads >= 2 && max_threads > 1 {
+                        let n_threads = max_threads.min(n_heads);
+                        let heads_per_worker = n_heads.div_ceil(n_threads);
+                        let chunk_elems = heads_per_worker * tt;
+                        std::thread::scope(|scope| {
+                            let mut iter = attn_all.chunks_mut(chunk_elems);
+                            let first = iter.next();
+                            for chunk in iter {
+                                let sub_rows = chunk.len() / t_frames;
+                                scope.spawn(move || {
+                                    softmax_rows_inplace_f32(chunk, sub_rows, t_frames);
+                                });
+                            }
+                            if let Some(chunk) = first {
+                                let sub_rows = chunk.len() / t_frames;
+                                softmax_rows_inplace_f32(chunk, sub_rows, t_frames);
+                            }
+                        });
+                    } else {
+                        softmax_rows_inplace_f32(attn_all, n_heads * t_frames, t_frames);
+                    }
+
+                    // Phase 3: AMX P @ V across all heads
+                    for head in 0..n_heads {
+                        let qk_base = head * head_elems;
+                        let a_base = head * tt;
+                        if !crate::nn::try_amx_gemm_nn_f32(
+                            &attn_all[a_base..a_base + tt],
+                            &v_heads[qk_base..qk_base + head_elems],
+                            t_frames,
+                            head_dim,
+                            t_frames,
+                            1.0,
+                            &mut ctx_heads[qk_base..qk_base + head_elems],
+                        ) {
+                            return false;
+                        }
+                    }
+                    true
+                });
+
+                if handled {
+                    for t in 0..t_frames {
+                        let dst_row = &mut ctx_out[t * d_model..(t + 1) * d_model];
+                        for head in 0..n_heads {
+                            let src_off = head * head_elems + t * head_dim;
+                            let dst_off = head * head_dim;
+                            dst_row[dst_off..dst_off + head_dim]
+                                .copy_from_slice(&ctx_heads[src_off..src_off + head_dim]);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
     }
 
     let max_threads = flow2_worker_threads();
@@ -2307,6 +3148,48 @@ fn multi_head_attention_into(
     }
 }
 
+/// Apple Silicon AMX single-head scaled dot-product attention (`Q @ K^T` via `gemm_nt`,
+/// numerically stable in-place NEON row-wise softmax, `P @ V` via `gemm_nn`).
+/// Returns `true` if handled on AMX, `false` to fall back to the NEON/scalar path.
+#[cfg(target_os = "macos")]
+fn try_attention_single_head_amx(
+    q_h: &[f32],
+    k_h: &[f32],
+    v_h: &[f32],
+    t_frames: usize,
+    head_dim: usize,
+    scale: f32,
+    out_h: &mut [f32],
+) -> bool {
+    if t_frames < 64 || head_dim < 16 {
+        return false;
+    }
+    let Some(tt) = t_frames.checked_mul(t_frames) else {
+        return false;
+    };
+    thread_local! {
+        static AMX_ATTN_MAT: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    AMX_ATTN_MAT.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < tt {
+            buf.resize(tt, 0.0);
+        }
+        let attn = &mut buf[..tt];
+
+        // 1. attn [T, T] = scale * (Q [T, d] @ K^T [d, T])
+        if !crate::nn::try_amx_gemm_nt_f32(q_h, k_h, t_frames, t_frames, head_dim, scale, attn) {
+            return false;
+        }
+
+        // 2. Numerically stable in-place row-wise NEON softmax on attn [T, T]
+        softmax_rows_inplace_f32(attn, t_frames, t_frames);
+
+        // 3. out_h [T, d] = P [T, T] @ V [T, d]
+        crate::nn::try_amx_gemm_nn_f32(attn, v_h, t_frames, head_dim, t_frames, 1.0, out_h)
+    })
+}
+
 /// AArch64 NEON-vectorized single-head scaled dot-product attention (`Q @ K^T` + softmax + `P @ V`).
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
@@ -2329,6 +3212,11 @@ fn attention_single_head(
     assert_eq!(scores.len(), t_frames);
     assert_eq!(out_h.len(), expected);
     if t_frames == 0 || head_dim == 0 {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    if try_attention_single_head_amx(q_h, k_h, v_h, t_frames, head_dim, scale, out_h) {
         return;
     }
 
@@ -3141,13 +4029,46 @@ pub fn precompute_rope(t_frames: usize, head_dim: usize, theta: f32) -> (Vec<f32
 #[inline]
 fn layer_norm_frame_major_into(ln: &LayerNorm, input: &[f32], t_frames: usize, out: &mut [f32]) {
     let c = ln.channels;
-    debug_assert_eq!(input.len(), t_frames * c);
-    debug_assert_eq!(out.len(), t_frames * c);
+    assert_eq!(input.len(), t_frames * c);
+    assert_eq!(out.len(), t_frames * c);
+    assert_eq!(ln.weight.len(), c);
+    assert_eq!(ln.bias.len(), c);
+    if t_frames == 0 || c == 0 {
+        return;
+    }
     let inv_c = 1.0f32 / (c as f32);
     for t in 0..t_frames {
         let src = &input[t * c..(t + 1) * c];
         let dst = &mut out[t * c..(t + 1) * c];
         let (mean, inv_std) = row_mean_inv_std(src, inv_c, ln.eps);
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let c_vec = c & !3;
+            let sp = src.as_ptr();
+            let dp = dst.as_mut_ptr();
+            let wp = ln.weight.as_ptr();
+            let bp = ln.bias.as_ptr();
+            // SAFETY: `src.len() == dst.len() == ln.weight.len() == ln.bias.len() == c`, `c_vec <= c`.
+            unsafe {
+                let mv = vdupq_n_f32(mean);
+                let isv = vdupq_n_f32(inv_std);
+                let mut ch = 0usize;
+                while ch < c_vec {
+                    let norm = vmulq_f32(vsubq_f32(vld1q_f32(sp.add(ch)), mv), isv);
+                    vst1q_f32(
+                        dp.add(ch),
+                        vfmaq_f32(vld1q_f32(bp.add(ch)), norm, vld1q_f32(wp.add(ch))),
+                    );
+                    ch += 4;
+                }
+                while ch < c {
+                    *dp.add(ch) = (*sp.add(ch) - mean) * inv_std * *wp.add(ch) + *bp.add(ch);
+                    ch += 1;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for ch in 0..c {
             dst[ch] = (src[ch] - mean) * inv_std * ln.weight[ch] + ln.bias[ch];
         }
@@ -3157,11 +4078,43 @@ fn layer_norm_frame_major_into(ln: &LayerNorm, input: &[f32], t_frames: usize, o
 #[inline]
 fn layer_norm_frame_major_inplace(ln: &LayerNorm, buf: &mut [f32], t_frames: usize) {
     let c = ln.channels;
-    debug_assert_eq!(buf.len(), t_frames * c);
+    assert_eq!(buf.len(), t_frames * c);
+    assert_eq!(ln.weight.len(), c);
+    assert_eq!(ln.bias.len(), c);
+    if t_frames == 0 || c == 0 {
+        return;
+    }
     let inv_c = 1.0f32 / (c as f32);
     for t in 0..t_frames {
         let row = &mut buf[t * c..(t + 1) * c];
         let (mean, inv_std) = row_mean_inv_std(row, inv_c, ln.eps);
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let c_vec = c & !3;
+            let rp = row.as_mut_ptr();
+            let wp = ln.weight.as_ptr();
+            let bp = ln.bias.as_ptr();
+            // SAFETY: `row.len() == ln.weight.len() == ln.bias.len() == c`, `c_vec <= c`.
+            unsafe {
+                let mv = vdupq_n_f32(mean);
+                let isv = vdupq_n_f32(inv_std);
+                let mut ch = 0usize;
+                while ch < c_vec {
+                    let norm = vmulq_f32(vsubq_f32(vld1q_f32(rp.add(ch)), mv), isv);
+                    vst1q_f32(
+                        rp.add(ch),
+                        vfmaq_f32(vld1q_f32(bp.add(ch)), norm, vld1q_f32(wp.add(ch))),
+                    );
+                    ch += 4;
+                }
+                while ch < c {
+                    *rp.add(ch) = (*rp.add(ch) - mean) * inv_std * *wp.add(ch) + *bp.add(ch);
+                    ch += 1;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for ch in 0..c {
             row[ch] = (row[ch] - mean) * inv_std * ln.weight[ch] + ln.bias[ch];
         }
@@ -3732,4 +4685,785 @@ mod tests {
             "mutated conformer linear weight must invalidate pack cache"
         );
     }
+
+    fn build_tiny_morph_test_model(seed: u64) -> VoxFlow2Model {
+        let mut rng = Rng::new(seed);
+        let header = VoxFlow2Header {
+            n_singers: 4,
+            n_phonemes: 44,
+            ph_dim: 4,
+            singer_dim: 4,
+            d_model: 8,
+            n_layers: 1,
+            n_heads: 2,
+            ff_dim: 16,
+            conv_k: 3,
+            n_mels: 8,
+            ref_ch: 8,
+            ref_blocks: 1,
+            sample_rate: 48_000,
+            hop_length: 240,
+        };
+        let mut singer_emb = vec![0.0f32; header.n_singers * header.singer_dim];
+        for s in 0..header.n_singers {
+            for c in 0..header.singer_dim {
+                singer_emb[s * header.singer_dim + c] = if c == s { 2.5 } else { -0.3 * (s as f32) };
+            }
+        }
+        let mut phoneme_emb: Vec<f32> = (0..header.n_phonemes * header.ph_dim)
+            .map(|_| rng.randn() * 0.1)
+            .collect();
+        // Give the 4 bilinear vowel anchors orthogonal high-contrast embeddings.
+        for (axis, ph_name) in ["aa", "iy", "eh", "uw"].iter().enumerate() {
+            if let Some(id) = phoneme_to_id(ph_name) {
+                for c in 0..header.ph_dim {
+                    phoneme_emb[id * header.ph_dim + c] = if c == axis { 3.0 } else { -0.2 };
+                }
+            }
+        }
+
+        let mk_conv = |rng: &mut Rng, ci: usize, co: usize, k: usize, dil: usize| -> Conv1d {
+            Conv1d {
+                c_in: ci,
+                c_out: co,
+                kernel_size: k,
+                stride: 1,
+                padding: (k / 2) * dil,
+                dilation: dil,
+                weight: (0..co * ci * k).map(|_| rng.randn() * 0.08).collect(),
+                bias: (0..co).map(|_| rng.randn() * 0.01).collect(),
+            }
+        };
+        let mk_ln = |ch: usize| -> LayerNorm {
+            LayerNorm {
+                channels: ch,
+                eps: FLOW2_LN_EPS,
+                weight: vec![1.0; ch],
+                bias: vec![0.0; ch],
+            }
+        };
+        let mk_lin = |rng: &mut Rng, ci: usize, co: usize| -> Linear {
+            Linear {
+                in_features: ci,
+                out_features: co,
+                weight: (0..co * ci).map(|_| rng.randn() * 0.08).collect(),
+                bias: (0..co).map(|_| rng.randn() * 0.01).collect(),
+            }
+        };
+        let mk_dw = |rng: &mut Rng, ch: usize, k: usize| -> DepthwiseConv1d {
+            DepthwiseConv1d {
+                channels: ch,
+                kernel_size: k,
+                padding: k / 2,
+                weight: (0..ch * k).map(|_| rng.randn() * 0.08).collect(),
+                bias: vec![0.0; ch],
+            }
+        };
+        let mk_res = |rng: &mut Rng, ch: usize, k: usize, dil: usize| -> DilatedResBlock {
+            DilatedResBlock {
+                conv: mk_conv(rng, ch, ch, k, dil),
+                norm: mk_ln(ch),
+            }
+        };
+
+        let mut pros_head = mk_lin(&mut rng, header.d_model, PROS_DIM);
+        // Bias UV logit (channel 2) positive so voiced frames stay voiced under prosody_to_f0.
+        pros_head.bias[2] = 2.0;
+
+        VoxFlow2Model {
+            mel_mean: vec![-4.0; 8],
+            mel_std: vec![2.0; 8],
+            singer_emb,
+            phoneme_emb,
+            dur_in: mk_conv(&mut rng, header.dur_in_dim(), FLOW2_DUR_CH, 3, 1),
+            dur_blocks: (0..FLOW2_DUR_BLOCKS)
+                .map(|_| mk_res(&mut rng, FLOW2_DUR_CH, 3, 1))
+                .collect(),
+            dur_out: mk_conv(&mut rng, FLOW2_DUR_CH, 1, 1, 1),
+            in_proj: mk_lin(&mut rng, header.cond_in_dim(), header.d_model),
+            in_norm: mk_ln(header.d_model),
+            layers: vec![ConformerBlock {
+                attn_norm: mk_ln(header.d_model),
+                qkv_proj: mk_lin(&mut rng, header.d_model, 3 * header.d_model),
+                out_proj: mk_lin(&mut rng, header.d_model, header.d_model),
+                conv_norm: mk_ln(header.d_model),
+                conv_pw1: mk_lin(&mut rng, header.d_model, 2 * header.d_model),
+                conv_dw: mk_dw(&mut rng, header.d_model, header.conv_k),
+                conv_ln: mk_ln(header.d_model),
+                conv_pw2: mk_lin(&mut rng, header.d_model, header.d_model),
+                ffn_norm: mk_ln(header.d_model),
+                ffn_w1: mk_lin(&mut rng, header.d_model, header.ff_dim),
+                ffn_w2: mk_lin(&mut rng, header.ff_dim, header.d_model),
+            }],
+            enc_norm: mk_ln(header.d_model),
+            pros_head,
+            base_mel_head: mk_lin(&mut rng, header.d_model + PROS_DIM, header.n_mels),
+            ref_in: mk_conv(&mut rng, header.ref_in_dim(), header.ref_ch, 1, 1),
+            ref_blocks: vec![mk_res(&mut rng, header.ref_ch, 5, 1)],
+            ref_out: mk_conv(&mut rng, header.ref_ch, header.n_mels, 1, 1),
+            header,
+        }
+    }
+
+    #[test]
+    fn test_morph_none_is_bit_exact_to_infer_score() {
+        let model = build_tiny_morph_test_model(12345);
+        let score = build_play_note_score("aa", 64.0, 0.20).expect("play_note score");
+        let params = Flow2Params {
+            singer_id: 1,
+            seed: 42,
+            refine_steps: 0,
+            use_duration_net: false,
+            ..Flow2Params::default()
+        };
+
+        let out_base = model.infer_score(&score, &params).expect("infer_score");
+        let out_none = model
+            .infer_score_with_morph(&score, &params, None)
+            .expect("infer_score_with_morph(None)");
+        let out_noop = model
+            .infer_score_with_morph(&score, &params, Some(&MorphControl::default()))
+            .expect("infer_score_with_morph(default)");
+
+        assert_eq!(out_base.mel, out_none.mel);
+        assert_eq!(out_base.prosody, out_none.prosody);
+        assert_eq!(out_base.f0_hz, out_none.f0_hz);
+        assert_eq!(out_base.uv, out_none.uv);
+
+        assert_eq!(out_base.mel, out_noop.mel);
+        assert_eq!(out_base.f0_hz, out_noop.f0_hz);
+    }
+
+    #[test]
+    fn test_morph_bilinear_vowel_glide_and_weights() {
+        assert_eq!(bilinear_vowel_weights(0.0, 0.0), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(bilinear_vowel_weights(1.0, 0.0), [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(bilinear_vowel_weights(0.0, 1.0), [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(bilinear_vowel_weights(1.0, 1.0), [0.0, 0.0, 0.0, 1.0]);
+        let mid = bilinear_vowel_weights(0.5, 0.5);
+        for w in mid {
+            assert!((w - 0.25).abs() < 1e-6);
+        }
+
+        let model = build_tiny_morph_test_model(54321);
+        let score = build_play_note_score("aa", 64.0, 0.25).expect("play_note score");
+        let params = Flow2Params {
+            singer_id: 0,
+            seed: 7,
+            refine_steps: 0,
+            use_duration_net: false,
+            ..Flow2Params::default()
+        };
+
+        let static_aa = MorphControl {
+            vowel_xy: Some((0.0, 0.0)),
+            vowel_xy_end: None,
+            vowel_xy_mix: 1.0,
+            ..MorphControl::default()
+        };
+        let glide_aa_to_uw = MorphControl {
+            vowel_xy: Some((0.0, 0.0)),
+            vowel_xy_end: Some((1.0, 1.0)),
+            vowel_xy_mix: 1.0,
+            ..MorphControl::default()
+        };
+
+        let out_static = model
+            .infer_score_with_morph(&score, &params, Some(&static_aa))
+            .expect("static (0,0)");
+        let out_glide = model
+            .infer_score_with_morph(&score, &params, Some(&glide_aa_to_uw))
+            .expect("glide (0,0)->(1,1)");
+
+        assert!(out_glide.mel.iter().all(|v| v.is_finite()));
+        assert_eq!(out_static.n_frames, out_glide.n_frames);
+
+        // Compare per-frame L1 mel distance in early vs late voiced vowel region
+        // (build_play_note_score wraps the vowel with 0.08s sil lead-in and 0.12s sil tail).
+        let n_mels = model.header.n_mels;
+        let t_frames = out_glide.n_frames;
+        let voiced: Vec<usize> = out_static
+            .f0_hz
+            .iter()
+            .enumerate()
+            .filter_map(|(t, &hz)| if hz > 0.0 { Some(t) } else { None })
+            .collect();
+        assert!(voiced.len() >= 10, "expected >= 10 voiced vowel frames");
+        let frame_l1 = |t: usize| -> f32 {
+            (0..n_mels)
+                .map(|m| (out_glide.mel[m * t_frames + t] - out_static.mel[m * t_frames + t]).abs())
+                .sum::<f32>()
+                / (n_mels as f32)
+        };
+        let early_t = voiced[2];
+        let late_t = voiced[voiced.len() - 3];
+        let early_diff = frame_l1(early_t);
+        let late_diff = frame_l1(late_t);
+        let total_diff: f32 = voiced.iter().copied().map(frame_l1).sum();
+        assert!(
+            total_diff > 1e-2,
+            "vowel glide must differ distinctly from static (0,0): {total_diff}"
+        );
+        assert!(
+            late_diff > early_diff,
+            "vowel glide (0,0)->(1,1) should diverge more in late vowel frame t={late_t} ({late_diff}) than early vowel frame t={early_t} ({early_diff})"
+        );
+    }
+
+    #[test]
+    fn test_morph_continuous_singer_ramp_and_pitch_bend_curve() {
+        let model = build_tiny_morph_test_model(98765);
+        let score = build_play_note_score("aa", 64.0, 0.25).expect("play_note score");
+        let params = Flow2Params {
+            singer_id: 0,
+            singer_blend: vec![(0, 1.0)],
+            seed: 11,
+            refine_steps: 0,
+            use_duration_net: false,
+            ..Flow2Params::default()
+        };
+
+        let out_base = model.infer_score(&score, &params).expect("base");
+
+        // 1. Continuous singer ramp 0 -> 3
+        let singer_morph = MorphControl {
+            singer_blend_end: vec![(3, 1.0)],
+            ..MorphControl::default()
+        };
+        let out_singer = model
+            .infer_score_with_morph(&score, &params, Some(&singer_morph))
+            .expect("singer morph");
+        assert!(out_singer.mel.iter().all(|v| v.is_finite()));
+        assert!(out_singer.f0_hz.iter().all(|v| v.is_finite()));
+        let singer_mel_diff: f32 = out_singer
+            .mel
+            .iter()
+            .zip(out_base.mel.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(
+            singer_mel_diff > 1e-2,
+            "continuous singer_blend_end ramp must alter mel output (diff={singer_mel_diff})"
+        );
+
+        // 2. Smooth pitch-bend ramp: -200 cents -> +400 cents across voiced frames
+        let pitch_morph = MorphControl {
+            pitch_bend_start_cents: -200.0,
+            pitch_bend_end_cents: 400.0,
+            ..MorphControl::default()
+        };
+        let out_pitch = model
+            .infer_score_with_morph(&score, &params, Some(&pitch_morph))
+            .expect("pitch bend morph");
+        assert!(out_pitch.mel.iter().all(|v| v.is_finite()));
+        assert!(out_pitch.f0_hz.iter().all(|v| v.is_finite()));
+
+        let voiced_indices: Vec<usize> = out_pitch
+            .f0_hz
+            .iter()
+            .enumerate()
+            .filter_map(|(t, &hz)| if hz > 0.0 && out_base.f0_hz[t] > 0.0 { Some(t) } else { None })
+            .collect();
+        assert!(
+            voiced_indices.len() >= 10,
+            "expected >= 10 voiced frames, got {}",
+            voiced_indices.len()
+        );
+        let first_v = voiced_indices[0];
+        let last_v = *voiced_indices.last().unwrap();
+        let ratio_first = out_pitch.f0_hz[first_v] / out_base.f0_hz[first_v];
+        let ratio_last = out_pitch.f0_hz[last_v] / out_base.f0_hz[last_v];
+        assert!(
+            ratio_first < 0.98 && ratio_last > 1.10 && ratio_last > ratio_first * 1.15,
+            "pitch bend -200c -> +400c should bend down early ({ratio_first}) and up late ({ratio_last})"
+        );
+        // Verify monotonic upward trend of f0 ratio from start to end of voiced span
+        let mid_v = voiced_indices[voiced_indices.len() / 2];
+        let ratio_mid = out_pitch.f0_hz[mid_v] / out_base.f0_hz[mid_v];
+        assert!(
+            ratio_first < ratio_mid && ratio_mid < ratio_last,
+            "pitch bend ratio should increase smoothly across voiced span: {ratio_first} < {ratio_mid} < {ratio_last}"
+        );
+        let mel_diff_pitch: f32 = out_pitch
+            .mel
+            .iter()
+            .zip(out_base.mel.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(mel_diff_pitch > 1e-3, "pitch bend conditioning must alter mel output");
+    }
+
+    #[test]
+    fn test_flow2_rope_cache_and_arena_dwconv_invalidation() {
+        // 1. Cached RoPE table must match `precompute_rope` bit-for-bit across grow/shrink queries.
+        for &t_len in &[170usize, 704, 64, 170, 31] {
+            let tab = get_or_build_rope_table(t_len, 64, FLOW2_ROPE_THETA);
+            let (ref_cos, ref_sin) = precompute_rope(t_len, 64, FLOW2_ROPE_THETA);
+            let half = 32usize;
+            assert_eq!(&tab.cos[..t_len * half], &ref_cos[..]);
+            assert_eq!(&tab.sin[..t_len * half], &ref_sin[..]);
+        }
+
+        // 2. Thread-local FLOW2_ARENA reuse across shrinking/growing `n_frames` and dwconv cache
+        //    invalidation when `conv_dw.weight` is mutated in place.
+        let mut model = build_tiny_morph_test_model(0xF102_57A7);
+        let cond_dim = model.header.cond_in_dim();
+        let mut rng = Rng::new(0x57A7_CAFE);
+        let feats_long: Vec<f32> = (0..64 * cond_dim).map(|_| rng.randn() * 0.2).collect();
+        let f0_long = vec![220.0f32; 64];
+        let feats_short: Vec<f32> = feats_long[..19 * cond_dim].to_vec();
+        let f0_short = vec![220.0f32; 19];
+
+        let out_long_1 = model
+            .infer_frame_feats_frame_major(&feats_long, &f0_long, 64, 42, 0, 0.0, None)
+            .expect("long pass 1");
+        let out_short = model
+            .infer_frame_feats_frame_major(&feats_short, &f0_short, 19, 42, 0, 0.0, None)
+            .expect("short pass after long");
+        let out_long_2 = model
+            .infer_frame_feats_frame_major(&feats_long, &f0_long, 64, 42, 0, 0.0, None)
+            .expect("long pass 2");
+        assert_eq!(out_long_1.mel, out_long_2.mel, "FLOW2_ARENA reuse drifted across frame counts");
+        assert!(out_short.mel.iter().all(|v| v.is_finite()));
+
+        // Mutating a Conformer `conv_dw.weight` element must immediately invalidate `CachedConformerDwWkc`.
+        model.layers[0].conv_dw.weight[0] += 0.5;
+        let out_mut = model
+            .infer_frame_feats_frame_major(&feats_long, &f0_long, 64, 42, 0, 0.0, None)
+            .expect("post-mutation pass");
+        let diff: f32 = out_mut
+            .mel
+            .iter()
+            .zip(out_long_1.mel.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff > 1e-4,
+            "CachedConformerDwWkc failed to invalidate on in-place conv_dw weight mutation (diff={diff})"
+        );
+    }
+
+    #[test]
+    fn test_voxflow3_128_sway_sampling_and_roundtrip() {
+        // 1. Verify sway_time exact math matching python/train_voxflow3_128_reflow.py::sway_schedule.
+        for &u in &[0.0f32, 0.125, 0.25, 0.5, 0.75, 0.875, 1.0] {
+            assert_eq!(sway_time(u, 0.0), u, "s=0.0 must be exact linear identity");
+        }
+        assert_eq!(sway_time(0.0, -1.0), 0.0);
+        assert_eq!(sway_time(1.0, -1.0), 1.0);
+        assert_eq!(sway_time(f32::NAN, -1.0), 0.0);
+        let mid_sway = sway_time(0.5, -1.0);
+        let expected_mid = (1.0 - (0.25 * std::f64::consts::PI).cos()) as f32; // 0.29289322
+        assert!(
+            (mid_sway - expected_mid).abs() < 1e-6,
+            "sway_time(0.5, -1.0) expected {expected_mid}, got {mid_sway}"
+        );
+        // Strictly monotonic on [0, 1] for s = -1.0
+        let mut prev = -1.0f32;
+        for i in 0..=16 {
+            let u = (i as f32) / 16.0;
+            let t = sway_time(u, -1.0);
+            assert!(t > prev, "sway_time must be strictly increasing: {prev} -> {t}");
+            prev = t;
+        }
+        assert_eq!(ref_dilations_for(4), vec![1, 2, 4, 1]);
+        assert_eq!(ref_dilations_for(6), vec![1, 2, 4, 8, 2, 1]);
+
+        // 2. Construct exact VOXFLOW3-128 architecture:
+        //    n_mels=128, d_model=384, n_heads=6, ff_dim=1536, conv_k=15, n_layers=8,
+        //    ref_ch=256, ref_blocks=6 (dilations=[1,2,4,8,2,1]).
+        let header = VoxFlow2Header {
+            n_singers: 8,
+            n_phonemes: 42,
+            singer_dim: 32,
+            ph_dim: 32,
+            d_model: 384,
+            n_heads: 6,
+            ff_dim: 1536,
+            conv_k: 15,
+            n_layers: 8,
+            ref_ch: 256,
+            ref_blocks: 6,
+            n_mels: 128,
+            sample_rate: 48_000,
+            hop_length: 240,
+        };
+        header.validate().expect("VOXFLOW3-128 header must validate");
+        assert_eq!(header.default_sway_coef(), -1.0);
+        assert_eq!(VoxFlow2Header::default().default_sway_coef(), 0.0);
+
+        let mut rng = Rng::new(0xF312_850A);
+        let mk_conv = |rng: &mut Rng, ci: usize, co: usize, k: usize, dil: usize| Conv1d {
+            c_in: ci,
+            c_out: co,
+            kernel_size: k,
+            stride: 1,
+            padding: (k / 2) * dil,
+            dilation: dil,
+            weight: (0..co * ci * k).map(|_| rng.randn() * 0.015).collect(),
+            bias: vec![0.0; co],
+        };
+        let mk_ln = |ch: usize| LayerNorm {
+            channels: ch,
+            eps: FLOW2_LN_EPS,
+            weight: vec![1.0; ch],
+            bias: vec![0.0; ch],
+        };
+        let mk_lin = |rng: &mut Rng, ci: usize, co: usize| Linear {
+            in_features: ci,
+            out_features: co,
+            weight: (0..co * ci).map(|_| rng.randn() * 0.015).collect(),
+            bias: vec![0.0; co],
+        };
+        let mk_dw = |rng: &mut Rng, ch: usize, k: usize| DepthwiseConv1d {
+            channels: ch,
+            kernel_size: k,
+            padding: k / 2,
+            weight: (0..ch * k).map(|_| rng.randn() * 0.015).collect(),
+            bias: vec![0.0; ch],
+        };
+
+        let layers: Vec<ConformerBlock> = (0..header.n_layers)
+            .map(|_| ConformerBlock {
+                attn_norm: mk_ln(header.d_model),
+                qkv_proj: mk_lin(&mut rng, header.d_model, 3 * header.d_model),
+                out_proj: mk_lin(&mut rng, header.d_model, header.d_model),
+                conv_norm: mk_ln(header.d_model),
+                conv_pw1: mk_lin(&mut rng, header.d_model, 2 * header.d_model),
+                conv_dw: mk_dw(&mut rng, header.d_model, header.conv_k),
+                conv_ln: mk_ln(header.d_model),
+                conv_pw2: mk_lin(&mut rng, header.d_model, header.d_model),
+                ffn_norm: mk_ln(header.d_model),
+                ffn_w1: mk_lin(&mut rng, header.d_model, header.ff_dim),
+                ffn_w2: mk_lin(&mut rng, header.ff_dim, header.d_model),
+            })
+            .collect();
+        let ref_blocks: Vec<DilatedResBlock> = FLOW3_REF_DILATIONS
+            .iter()
+            .map(|&d| DilatedResBlock {
+                conv: mk_conv(&mut rng, header.ref_ch, header.ref_ch, 5, d),
+                norm: mk_ln(header.ref_ch),
+            })
+            .collect();
+
+        let model = VoxFlow2Model {
+            mel_mean: vec![-5.0; header.n_mels],
+            mel_std: vec![2.2; header.n_mels],
+            singer_emb: (0..header.n_singers * header.singer_dim)
+                .map(|_| rng.randn() * 0.05)
+                .collect(),
+            phoneme_emb: (0..header.n_phonemes * header.ph_dim)
+                .map(|_| rng.randn() * 0.05)
+                .collect(),
+            dur_in: mk_conv(&mut rng, header.dur_in_dim(), FLOW2_DUR_CH, 3, 1),
+            dur_blocks: (0..FLOW2_DUR_BLOCKS)
+                .map(|_| DilatedResBlock {
+                    conv: mk_conv(&mut rng, FLOW2_DUR_CH, FLOW2_DUR_CH, 3, 1),
+                    norm: mk_ln(FLOW2_DUR_CH),
+                })
+                .collect(),
+            dur_out: mk_conv(&mut rng, FLOW2_DUR_CH, 1, 1, 1),
+            in_proj: mk_lin(&mut rng, header.cond_in_dim(), header.d_model),
+            in_norm: mk_ln(header.d_model),
+            layers,
+            enc_norm: mk_ln(header.d_model),
+            pros_head: mk_lin(&mut rng, header.d_model, PROS_DIM),
+            base_mel_head: mk_lin(&mut rng, header.d_model + PROS_DIM, header.n_mels),
+            ref_in: mk_conv(&mut rng, header.ref_in_dim(), header.ref_ch, 1, 1),
+            ref_blocks,
+            ref_out: mk_conv(&mut rng, header.ref_ch, header.n_mels, 1, 1),
+            header: header.clone(),
+        };
+
+        // 3. Round-trip through exact VOXFLOW2 binary format (64-byte header + FP16 weights).
+        let bytes = model.to_bytes();
+        let loaded = VoxFlow2Model::from_bytes(&bytes)
+            .expect("VoxFlow2Model::from_bytes must load VOXFLOW3-128 cleanly");
+        assert_eq!(loaded.header, header);
+        assert_eq!(loaded.layers.len(), 8);
+        assert_eq!(loaded.ref_blocks.len(), 6);
+        let got_dils: Vec<usize> = loaded.ref_blocks.iter().map(|b| b.conv.dilation).collect();
+        assert_eq!(got_dils, vec![1, 2, 4, 8, 2, 1]);
+
+        // 4. Full-noise sigma=1.0 Sway RK2 inference via infer_score (auto sway=-1.0)
+        //    vs explicit sway=-1.0 (bit-exact) vs linear sway=0.0 (measurably distinct).
+        let score = build_play_note_score("aa", 64.0, 0.12).expect("play_note score");
+        let params = Flow2Params {
+            singer_id: 0,
+            seed: 42,
+            refine_steps: 4,
+            refine_sigma: 1.0,
+            use_duration_net: false,
+            ..Flow2Params::default()
+        };
+        let out_auto = loaded
+            .infer_score(&score, &params)
+            .expect("VOXFLOW3-128 infer_score failed");
+        let out_sway = loaded
+            .infer_score_with_sway(&score, &params, -1.0)
+            .expect("VOXFLOW3-128 infer_score_with_sway(-1.0) failed");
+        let out_linear = loaded
+            .infer_score_with_sway(&score, &params, 0.0)
+            .expect("VOXFLOW3-128 infer_score_with_sway(0.0) failed");
+
+        assert!(out_auto.n_frames > 10);
+        assert_eq!(out_auto.mel.len(), 128 * out_auto.n_frames);
+        assert!(out_auto.mel.iter().all(|v| v.is_finite()));
+        assert!(out_auto.f0_hz.iter().all(|v| v.is_finite()));
+        assert!(out_linear.mel.iter().all(|v| v.is_finite()));
+        assert_eq!(
+            out_auto.mel, out_sway.mel,
+            "VOXFLOW3-128 infer_score must auto-select sway_coef = -1.0 bit-identically"
+        );
+        let sway_vs_lin_diff: f32 = out_auto
+            .mel
+            .iter()
+            .zip(out_linear.mel.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            sway_vs_lin_diff > 1e-5,
+            "Sway s=-1.0 schedule must differ from linear s=0.0 under full-noise RK2 (diff={sway_vs_lin_diff})"
+        );
+    }
+
+    #[test]
+    fn test_flow2_80mel_full_noise_sway_auto_enable_and_legacy_parity() {
+        // 1. Header helper edge cases: 80-mel auto-enables Sway=-1.0 for sigma >= 0.5,
+        //    stays exact 0.0 for legacy sigma < 0.5 (and non-finite sigma).
+        let h80 = VoxFlow2Header::default();
+        assert_eq!(h80.n_mels, 80);
+        assert_eq!(h80.default_sway_coef(), 0.0);
+        assert_eq!(h80.default_sway_coef_for_sigma(0.0), 0.0);
+        assert_eq!(h80.default_sway_coef_for_sigma(0.08), 0.0);
+        assert_eq!(h80.default_sway_coef_for_sigma(0.499), 0.0);
+        assert_eq!(h80.default_sway_coef_for_sigma(0.5), FLOW3_DEFAULT_SWAY_COEF);
+        assert_eq!(h80.default_sway_coef_for_sigma(1.0), FLOW3_DEFAULT_SWAY_COEF);
+        assert_eq!(h80.default_sway_coef_for_sigma(f32::NAN), 0.0);
+        assert_eq!(h80.default_sway_coef_for_sigma(f32::INFINITY), 0.0);
+
+        let h128 = VoxFlow2Header {
+            n_mels: 128,
+            ..VoxFlow2Header::default()
+        };
+        assert_eq!(h128.default_sway_coef_for_sigma(0.08), FLOW3_DEFAULT_SWAY_COEF);
+        assert_eq!(h128.default_sway_coef_for_sigma(1.0), FLOW3_DEFAULT_SWAY_COEF);
+
+        // 2. Build a compact 80-mel VOXFLOW2 model and verify infer_score + infer_frame_feats
+        //    auto-select sway=-1.0 for sigma=1.0 while keeping sigma=0.08 bit-exact at sway=0.0.
+        let header = VoxFlow2Header {
+            n_singers: 4,
+            n_phonemes: 44,
+            singer_dim: 4,
+            ph_dim: 4,
+            d_model: 16,
+            n_heads: 2,
+            ff_dim: 32,
+            conv_k: 3,
+            n_layers: 1,
+            ref_ch: 16,
+            ref_blocks: 4,
+            n_mels: 80,
+            sample_rate: 48_000,
+            hop_length: 240,
+        };
+        header.validate().expect("80-mel test header must validate");
+        let mut rng = Rng::new(0xF102_8050);
+        let mk_conv = |rng: &mut Rng, ci: usize, co: usize, k: usize, dil: usize| Conv1d {
+            c_in: ci,
+            c_out: co,
+            kernel_size: k,
+            stride: 1,
+            padding: (k / 2) * dil,
+            dilation: dil,
+            weight: (0..co * ci * k).map(|_| rng.randn() * 0.04).collect(),
+            bias: vec![0.0; co],
+        };
+        let mk_ln = |ch: usize| LayerNorm {
+            channels: ch,
+            eps: FLOW2_LN_EPS,
+            weight: vec![1.0; ch],
+            bias: vec![0.0; ch],
+        };
+        let mk_lin = |rng: &mut Rng, ci: usize, co: usize| Linear {
+            in_features: ci,
+            out_features: co,
+            weight: (0..co * ci).map(|_| rng.randn() * 0.04).collect(),
+            bias: vec![0.0; co],
+        };
+        let mk_dw = |rng: &mut Rng, ch: usize, k: usize| DepthwiseConv1d {
+            channels: ch,
+            kernel_size: k,
+            padding: k / 2,
+            weight: (0..ch * k).map(|_| rng.randn() * 0.04).collect(),
+            bias: vec![0.0; ch],
+        };
+
+        let model = VoxFlow2Model {
+            mel_mean: vec![-5.0; header.n_mels],
+            mel_std: vec![2.0; header.n_mels],
+            singer_emb: (0..header.n_singers * header.singer_dim)
+                .map(|_| rng.randn() * 0.1)
+                .collect(),
+            phoneme_emb: (0..header.n_phonemes * header.ph_dim)
+                .map(|_| rng.randn() * 0.1)
+                .collect(),
+            dur_in: mk_conv(&mut rng, header.dur_in_dim(), FLOW2_DUR_CH, 3, 1),
+            dur_blocks: (0..FLOW2_DUR_BLOCKS)
+                .map(|_| DilatedResBlock {
+                    conv: mk_conv(&mut rng, FLOW2_DUR_CH, FLOW2_DUR_CH, 3, 1),
+                    norm: mk_ln(FLOW2_DUR_CH),
+                })
+                .collect(),
+            dur_out: mk_conv(&mut rng, FLOW2_DUR_CH, 1, 1, 1),
+            in_proj: mk_lin(&mut rng, header.cond_in_dim(), header.d_model),
+            in_norm: mk_ln(header.d_model),
+            layers: vec![ConformerBlock {
+                attn_norm: mk_ln(header.d_model),
+                qkv_proj: mk_lin(&mut rng, header.d_model, 3 * header.d_model),
+                out_proj: mk_lin(&mut rng, header.d_model, header.d_model),
+                conv_norm: mk_ln(header.d_model),
+                conv_pw1: mk_lin(&mut rng, header.d_model, 2 * header.d_model),
+                conv_dw: mk_dw(&mut rng, header.d_model, header.conv_k),
+                conv_ln: mk_ln(header.d_model),
+                conv_pw2: mk_lin(&mut rng, header.d_model, header.d_model),
+                ffn_norm: mk_ln(header.d_model),
+                ffn_w1: mk_lin(&mut rng, header.d_model, header.ff_dim),
+                ffn_w2: mk_lin(&mut rng, header.ff_dim, header.d_model),
+            }],
+            enc_norm: mk_ln(header.d_model),
+            pros_head: mk_lin(&mut rng, header.d_model, PROS_DIM),
+            base_mel_head: mk_lin(&mut rng, header.d_model + PROS_DIM, header.n_mels),
+            ref_in: mk_conv(&mut rng, header.ref_in_dim(), header.ref_ch, 1, 1),
+            ref_blocks: FLOW2_REF_DILATIONS
+                .iter()
+                .map(|&d| DilatedResBlock {
+                    conv: mk_conv(&mut rng, header.ref_ch, header.ref_ch, 5, d),
+                    norm: mk_ln(header.ref_ch),
+                })
+                .collect(),
+            ref_out: mk_conv(&mut rng, header.ref_ch, header.n_mels, 1, 1),
+            header,
+        };
+
+        let score = build_play_note_score("aa", 64.0, 0.12).expect("play_note score");
+
+        // (a) Full-noise sigma=1.0 -> auto-applies sway = -1.0 (bit-exact) and differs from sway = 0.0
+        let params_full = Flow2Params {
+            singer_id: 0,
+            seed: 42,
+            refine_steps: 4,
+            refine_sigma: 1.0,
+            use_duration_net: false,
+            ..Flow2Params::default()
+        };
+        let out_full_auto = model.infer_score(&score, &params_full).expect("sigma=1.0 auto");
+        let out_full_sway = model
+            .infer_score_with_sway(&score, &params_full, -1.0)
+            .expect("sigma=1.0 explicit -1.0");
+        let out_full_lin = model
+            .infer_score_with_sway(&score, &params_full, 0.0)
+            .expect("sigma=1.0 explicit 0.0");
+        assert_eq!(
+            out_full_auto.mel, out_full_sway.mel,
+            "80-mel infer_score(sigma=1.0) must auto-apply sway=-1.0 bit-identically"
+        );
+        let diff_full: f32 = out_full_auto
+            .mel
+            .iter()
+            .zip(out_full_lin.mel.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_full > 1e-5,
+            "80-mel sigma=1.0 auto Sway must differ from linear s=0.0 (diff={diff_full})"
+        );
+
+        // (b) Legacy shallow sigma=0.08 -> stays exact sway = 0.0 (bit-exact) and differs from sway = -1.0
+        let params_shallow = Flow2Params {
+            refine_sigma: 0.08,
+            ..params_full
+        };
+        let out_sh_auto = model
+            .infer_score(&score, &params_shallow)
+            .expect("sigma=0.08 auto");
+        let out_sh_lin = model
+            .infer_score_with_sway(&score, &params_shallow, 0.0)
+            .expect("sigma=0.08 explicit 0.0");
+        let out_sh_sway = model
+            .infer_score_with_sway(&score, &params_shallow, -1.0)
+            .expect("sigma=0.08 explicit -1.0");
+        assert_eq!(
+            out_sh_auto.mel, out_sh_lin.mel,
+            "80-mel infer_score(sigma=0.08) must stay bit-exact at sway=0.0"
+        );
+        let diff_sh: f32 = out_sh_auto
+            .mel
+            .iter()
+            .zip(out_sh_sway.mel.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_sh > 1e-6,
+            "80-mel sigma=0.08 linear s=0.0 must differ from s=-1.0 (diff={diff_sh})"
+        );
+
+        // (c) Verify infer_frame_feats & infer_frame_feats_frame_major propagate the same rule
+        let n_frames = 16usize;
+        let cond_dim = model.header.cond_in_dim();
+        let feats_cm: Vec<f32> = (0..cond_dim * n_frames).map(|_| rng.randn() * 0.2).collect();
+        let f0 = vec![220.0f32; n_frames];
+
+        let ff_full_auto = model
+            .infer_frame_feats(&feats_cm, &f0, n_frames, 7, 4, 1.0, None)
+            .expect("ff sigma=1.0 auto");
+        let ff_full_sway = model
+            .infer_frame_feats_with_sway(&feats_cm, &f0, n_frames, 7, 4, 1.0, None, -1.0)
+            .expect("ff sigma=1.0 -1.0");
+        assert_eq!(
+            ff_full_auto.mel, ff_full_sway.mel,
+            "80-mel infer_frame_feats(sigma=1.0) must auto-apply sway=-1.0 bit-identically"
+        );
+
+        let ff_sh_auto = model
+            .infer_frame_feats(&feats_cm, &f0, n_frames, 7, 4, 0.08, None)
+            .expect("ff sigma=0.08 auto");
+        let ff_sh_lin = model
+            .infer_frame_feats_with_sway(&feats_cm, &f0, n_frames, 7, 4, 0.08, None, 0.0)
+            .expect("ff sigma=0.08 0.0");
+        assert_eq!(
+            ff_sh_auto.mel, ff_sh_lin.mel,
+            "80-mel infer_frame_feats(sigma=0.08) must stay bit-exact at sway=0.0"
+        );
+    }
+
+    #[test]
+    fn vowels_land_on_the_beat_with_consonants_before() {
+        let score = parse_phonemes_score(
+            "sil 0 0.20; sh ow 63 0.46; m iy 59 0.32; dh ah 61 0.53; s iy 62 0.86; sil 0 0.25",
+        )
+        .unwrap();
+        let mut t = 0.0f32;
+        let mut vowels = Vec::new();
+        for sp in &score {
+            if is_vowel_id(sp.ph_id) {
+                vowels.push(t);
+            }
+            t += sp.base_dur_s;
+        }
+        for (got, beat) in vowels.iter().zip([0.20, 0.66, 0.98, 1.51]) {
+            assert!((got - beat).abs() < 1e-4, "vowel at {got}, beat at {beat}");
+        }
+        assert_eq!(vowels.len(), 4);
+        assert!((t - 2.62).abs() < 1e-4, "total length is unchanged, got {t}");
+        assert!((score[1].base_dur_s - 0.155).abs() < 1e-4, "full-length opening sh");
+        assert!(score.iter().all(|sp| sp.base_dur_s > 0.02));
+
+        // Nothing to borrow from: the consonant stays inside the note and the note keeps its length.
+        let score = parse_phonemes_score("s iy 62 0.40").unwrap();
+        let total: f32 = score.iter().map(|sp| sp.base_dur_s).sum();
+        assert!((total - 0.40).abs() < 1e-4);
+        assert!(score[0].base_dur_s > 0.08 && score[0].base_dur_s < 0.18);
+    }
+
 }

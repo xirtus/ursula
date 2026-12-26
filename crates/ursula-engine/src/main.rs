@@ -36,7 +36,7 @@ use ursula_engine::flow::{
 };
 use ursula_engine::flow2::{
     build_play_note_score, parse_phonemes_score, transpose_frame_to_channel, Flow2Params,
-    VoxFlow2Model, VOXFLOW2_MAGIC,
+    MorphControl, VoxFlow2Model, VOXFLOW2_MAGIC,
 };
 use ursula_engine::g2p::{
     is_pause_id, lyric_to_phonemes_lang, phonemes_to_ursula_ids, G2pOverrides, PH_BR, PH_SIL,
@@ -61,6 +61,7 @@ use ursula_engine::presets::{
     compile_prompt_to_sliders, PresetVault, SliderState,
 };
 use ursula_engine::shell::{clone_shell_from_wav, load_shell};
+use ursula_engine::svc::{convert_audio_svc, SvcOptions};
 use ursula_engine::synth_dsp::{synth_track_dsp, DspDefaults, DspNote, DspProfile, DspTrackParams};
 use ursula_engine::verify::{verify_wav_file, VerifyConfig, VerifyNote};
 use ursula_engine::vocos::{
@@ -149,10 +150,11 @@ impl AcousticModel {
         }
     }
 
-    fn infer_score(
+    fn infer_score_with_morph(
         &self,
         score: &[ScorePhoneme],
         opts: &AcousticSynthOpts,
+        morph: Option<&MorphControl>,
     ) -> Result<FlowOutput, String> {
         match self {
             Self::Flow1(m) => {
@@ -177,9 +179,17 @@ impl AcousticModel {
                     refine_sigma: opts.refine_sigma,
                     use_duration_net: opts.use_duration_net,
                 };
-                m.infer_score(score, &p)
+                m.infer_score_with_morph(score, &p, morph)
             }
         }
+    }
+
+    fn infer_score(
+        &self,
+        score: &[ScorePhoneme],
+        opts: &AcousticSynthOpts,
+    ) -> Result<FlowOutput, String> {
+        self.infer_score_with_morph(score, opts, None)
     }
 }
 
@@ -249,17 +259,13 @@ impl Vocoder {
         }
     }
 
-    fn vocode(&self, mel: &[f32], f0_hz: &[f32], seed: u64) -> Result<Vec<f32>, String> {
-        match self {
-            Self::Nsf(m) => m.vocode(mel, f0_hz, seed),
-            Self::Vocos(m) => m.vocode(mel, f0_hz, seed),
-        }
+    fn vocode(&self, flow: &FlowOutput, seed: u64) -> Result<Vec<f32>, String> {
+        self.vocode_with_physics_options(flow, seed, VocoderCarrierMode::ModelDefault, 0)
     }
 
     fn vocode_with_physics_options(
         &self,
-        mel: &[f32],
-        f0_hz: &[f32],
+        flow: &FlowOutput,
         seed: u64,
         carrier_mode: VocoderCarrierMode,
         flag_or_mask: u32,
@@ -272,15 +278,17 @@ impl Vocoder {
                             .to_string(),
                     );
                 }
-                m.vocode(mel, f0_hz, seed)
+                m.vocode(&flow.mel, &flow.f0_hz, seed)
             }
-            Self::Vocos(m) => {
-                if carrier_mode == VocoderCarrierMode::ModelDefault && flag_or_mask == 0 {
-                    m.vocode(mel, f0_hz, seed)
-                } else {
-                    m.vocode_with_physics_options(mel, f0_hz, None, seed, carrier_mode, flag_or_mask)
-                }
-            }
+            Self::Vocos(m) => m.vocode_finished(
+                &flow.mel,
+                &flow.f0_hz,
+                None,
+                seed,
+                carrier_mode,
+                flag_or_mask,
+                flow.finish,
+            ),
         }
     }
 
@@ -336,6 +344,7 @@ fn render_and_write_wav(
     double_track: bool,
     slider_dsp: Option<&SliderState>,
     physics_sculpt: Option<&PhysicsSculptParams>,
+    morph: Option<&MorphControl>,
     carrier_mode: VocoderCarrierMode,
     vocoder_flag_mask: u32,
     wav_format: WavFormat,
@@ -355,7 +364,7 @@ fn render_and_write_wav(
         };
         let (res_l, res_r) = std::thread::scope(|s| {
             let h_l = s.spawn(|| -> Result<(usize, Vec<f32>), String> {
-                let mut flow_l = acoustic.infer_score(score, opts)?;
+                let mut flow_l = acoustic.infer_score_with_morph(score, opts, morph)?;
                 if let Some(sliders) = slider_dsp {
                     apply_slider_expression_to_f0(&mut flow_l.f0_hz, hop, sr, sliders);
                     apply_formant_shift_to_mel(
@@ -366,8 +375,7 @@ fn render_and_write_wav(
                     );
                 }
                 let w = vocoder.vocode_with_physics_options(
-                    &flow_l.mel,
-                    &flow_l.f0_hz,
+                    &flow_l,
                     opts.seed,
                     carrier_mode,
                     vocoder_flag_mask,
@@ -375,7 +383,7 @@ fn render_and_write_wav(
                 Ok((flow_l.n_frames, w))
             });
             let r = (|| -> Result<Vec<f32>, String> {
-                let mut flow_r = acoustic.infer_score(score, &opts_r)?;
+                let mut flow_r = acoustic.infer_score_with_morph(score, &opts_r, morph)?;
                 if let Some(sliders) = slider_dsp {
                     apply_slider_expression_to_f0(&mut flow_r.f0_hz, hop, sr, sliders);
                     apply_formant_shift_to_mel(
@@ -386,8 +394,7 @@ fn render_and_write_wav(
                     );
                 }
                 vocoder.vocode_with_physics_options(
-                    &flow_r.mel,
-                    &flow_r.f0_hz,
+                    &flow_r,
                     seed_r,
                     carrier_mode,
                     vocoder_flag_mask,
@@ -437,7 +444,7 @@ fn render_and_write_wav(
         return Ok(());
     }
 
-    let mut flow_l = acoustic.infer_score(score, opts)?;
+    let mut flow_l = acoustic.infer_score_with_morph(score, opts, morph)?;
     if let Some(sliders) = slider_dsp {
         apply_slider_expression_to_f0(&mut flow_l.f0_hz, hop, sr, sliders);
         apply_formant_shift_to_mel(
@@ -448,8 +455,7 @@ fn render_and_write_wav(
         );
     }
     let wav_l = vocoder.vocode_with_physics_options(
-        &flow_l.mel,
-        &flow_l.f0_hz,
+        &flow_l,
         opts.seed,
         carrier_mode,
         vocoder_flag_mask,
@@ -588,6 +594,8 @@ fn print_usage() {
                Run reproducible --release per-stage benchmark (flow2, vocos, physics_sculpt, E2E min/p50/p99, RTF, GFLOP/s).\n\
            ursula midi-inspect <song.mid> [--json]\n\
                Parse a Standard MIDI File (SMF 0/1) and emit tempo, track count, duration, and melody notes.\n\
+           ursula svc <in.wav> <vox_vocoder.bin> <out.wav> [--pitch-shift ST] [--formant-shift ST] [--carrier default|flat|lf|brass|bowed|reed] [--phase-mod-noise] [--physics PRESET] [--shell FILE] [--prompt TEXT] [--seed N] [--wav-format pcm16|pcm24|f32] [--json]\n\
+               Zero-sample Hum-to-Sing / Voice-to-Voice / Hum-to-Instrument transfer via VOXVOC02.\n\
            ursula --mcp | ursula mcp\n\
                Start the built-in zero-dependency JSON-RPC 2.0 MCP stdio server (7 live Ursula tools).\n\
          \n\
@@ -617,6 +625,9 @@ fn print_usage() {
                --physics <preset>        Optional physical acoustics sculpt (vocal_silk|operatic_ring|breathy_intimate|neutral)\n\
                --carrier <mode>          VOXVOC02 harmonic carrier (default|flat|lf|brass|bowed|reed)\n\
                --phase-mod-noise         Enable VOXVOC02 glottal open-phase synchronous noise modulation\n\
+               --vowel-xy X,Y            Continuous 2D bilinear vowel morph coordinate in [0,1]x[0,1] (aa/iy/eh/uw)\n\
+               --vowel-xy-end X,Y        Optional end 2D vowel morph coordinate for smooth mid-phrase glide\n\
+               --pitch-bend S,E          Smooth linear pitch-bend ramp in cents (start,end)\n\
                --wav-format FMT          Output WAV format: pcm16|pcm24|f32 (default: pcm16)\n\
                --phonemes-score \"<...>\"  Explicit phoneme score ('ph1 ph2 ... <midi> <dur_s>; ...')\n\
                --midi <song.mid>         Drive melody pitches & note durations directly from a Standard MIDI File (SMF 0/1)\n\
@@ -624,7 +635,7 @@ fn print_usage() {
          \n\
            ursula play-note <vox_flow.bin> <vox_vocoder.bin> <singer> <vowel_ph> <midi> <dur_s> <out.wav> [OPTIONS]\n\
                Playable sustained vocal note ('aa', 'iy', 'uw', 'm', 'sh aa', 's iy', etc.).\n\
-               --breath F --tension F --chest F --air F --brightness F --fry F --seed N --double-track --clean-studio F --refine-steps N --refine-sigma F --preset <id> --presets-file <path> --prompt \"<modifiers>\" --shell <file.shell> --physics <preset> --carrier <mode> --phase-mod-noise --wav-format pcm16|pcm24|f32\n\
+               --breath F --tension F --chest F --air F --brightness F --fry F --seed N --double-track --clean-studio F --refine-steps N --refine-sigma F --preset <id> --presets-file <path> --prompt \"<modifiers>\" --shell <file.shell> --physics <preset> --carrier <mode> --phase-mod-noise --vowel-xy X,Y --vowel-xy-end X,Y --pitch-bend S,E --wav-format pcm16|pcm24|f32\n\
          \n\
            ursula verify-flow2 <vox_flow2.bin> <frame_feats_f32.bin> <score_f0_f32.bin> <x0_f32.bin> <n_frames> <out_mel_f32.bin> <out_pros_f32.bin> [OPTIONS]\n\
                Deterministic PyTorch-vs-Rust VOXFLOW2 parity harness (frame_feats is [cond_in_dim, n_frames] channel-major).\n\
@@ -1198,7 +1209,7 @@ fn render_track_ursula_hnm(
         }
     }
 
-    let mut wav = vocoder.vocode(&flow.mel, &flow.f0_hz, opts.seed)?;
+    let mut wav = vocoder.vocode(&flow, opts.seed)?;
     for (frame_idx, &g) in gain_per_frame.iter().enumerate() {
         if (g - 1.0).abs() > 1e-4 {
             let s0 = frame_idx * hop;
@@ -2342,7 +2353,7 @@ fn cmd_sing_take(args: &[String]) -> Result<i32, String> {
         }
     };
 
-    let mut wav = vocoder.vocode(&flow.mel, &flow.f0_hz, seed)?;
+    let mut wav = vocoder.vocode(&flow, seed)?;
     if let Some(loud) = &take.loud {
         for (frame_idx, &lv) in loud.iter().enumerate() {
             let g = if lv.is_finite() { lv.clamp(0.0, 2.0) } else { 1.0 };
@@ -3090,7 +3101,7 @@ fn resolve_cli_synth_controls(
                 tension: tension_arg.unwrap_or(0.0),
                 clean_studio: clean_arg.unwrap_or(1.0),
                 refine_steps: refine_steps_arg.unwrap_or(presets::REFINE_STEPS_DEFAULT as usize),
-                refine_sigma: refine_sigma_arg.unwrap_or(0.08),
+                refine_sigma: refine_sigma_arg.unwrap_or(presets::REFINE_SIGMA_DEFAULT),
                 use_duration_net: false,
             },
             None,
@@ -3128,7 +3139,7 @@ fn resolve_cli_synth_controls(
             tension: 0.0,
             clean_studio: 1.0,
             refine_steps: presets::REFINE_STEPS_DEFAULT,
-            refine_sigma: 0.08,
+            refine_sigma: presets::REFINE_SIGMA_DEFAULT,
             ..SliderState::default()
         }
     };
@@ -3199,6 +3210,9 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
     let mut phonemes_score: Option<&str> = None;
     let mut midi_file_opt: Option<&str> = None;
     let mut export_mid_opt: Option<&str> = None;
+    let mut vowel_xy_opt: Option<(f32, f32)> = None;
+    let mut vowel_xy_end_opt: Option<(f32, f32)> = None;
+    let mut pitch_bend_opt: Option<(f32, f32)> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -3379,6 +3393,21 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
                     .ok_or("--export-mid requires an output .mid file path")?;
                 export_mid_opt = Some(v.as_str());
             }
+            "--vowel-xy" => {
+                i += 1;
+                let v = args.get(i).ok_or("--vowel-xy requires X,Y")?;
+                vowel_xy_opt = Some(parse_f32_pair(v, "--vowel-xy")?);
+            }
+            "--vowel-xy-end" => {
+                i += 1;
+                let v = args.get(i).ok_or("--vowel-xy-end requires X,Y")?;
+                vowel_xy_end_opt = Some(parse_f32_pair(v, "--vowel-xy-end")?);
+            }
+            "--pitch-bend" => {
+                i += 1;
+                let v = args.get(i).ok_or("--pitch-bend requires START,END cents")?;
+                pitch_bend_opt = Some(parse_f32_pair(v, "--pitch-bend")?);
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown option '{}'", other));
             }
@@ -3539,6 +3568,8 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
         None
     };
 
+    let morph_opt = build_cli_morph_control(vowel_xy_opt, vowel_xy_end_opt, pitch_bend_opt);
+
     render_and_write_wav(
         &acoustic,
         &vocoder,
@@ -3547,6 +3578,7 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
         double_track,
         slider_dsp.as_ref(),
         physics_sculpt.as_ref(),
+        morph_opt.as_ref(),
         carrier_mode,
         vocoder_flag_mask,
         wav_format,
@@ -3554,6 +3586,45 @@ fn cmd_sing(args: &[String]) -> Result<i32, String> {
         t0,
     )?;
     Ok(0)
+}
+
+fn parse_f32_pair(raw: &str, flag: &str) -> Result<(f32, f32), String> {
+    let mut parts = raw.split(',');
+    let a = parts
+        .next()
+        .ok_or_else(|| format!("{flag} requires 'A,B' (got '{raw}')"))?
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| format!("invalid first float in {flag} '{raw}'"))?;
+    let b = parts
+        .next()
+        .ok_or_else(|| format!("{flag} requires 'A,B' (got '{raw}')"))?
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| format!("invalid second float in {flag} '{raw}'"))?;
+    if parts.next().is_some() || !a.is_finite() || !b.is_finite() {
+        return Err(format!("invalid {flag} pair '{raw}'"));
+    }
+    Ok((a, b))
+}
+
+fn build_cli_morph_control(
+    vowel_xy: Option<(f32, f32)>,
+    vowel_xy_end: Option<(f32, f32)>,
+    pitch_bend: Option<(f32, f32)>,
+) -> Option<MorphControl> {
+    if vowel_xy.is_none() && vowel_xy_end.is_none() && pitch_bend.is_none() {
+        return None;
+    }
+    let (pb_s, pb_e) = pitch_bend.unwrap_or((0.0, 0.0));
+    Some(MorphControl {
+        singer_blend_end: Vec::new(),
+        vowel_xy: vowel_xy.map(|(x, y)| (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))),
+        vowel_xy_end: vowel_xy_end.map(|(x, y)| (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))),
+        vowel_xy_mix: 1.0,
+        pitch_bend_start_cents: pb_s.clamp(-1200.0, 1200.0),
+        pitch_bend_end_cents: pb_e.clamp(-1200.0, 1200.0),
+    })
 }
 
 fn cmd_play_note(args: &[String]) -> Result<i32, String> {
@@ -3572,6 +3643,9 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
     let mut physics_opt: Option<&str> = None;
     let mut carrier_mode = VocoderCarrierMode::ModelDefault;
     let mut vocoder_flag_mask: u32 = 0;
+    let mut vowel_xy_opt: Option<(f32, f32)> = None;
+    let mut vowel_xy_end_opt: Option<(f32, f32)> = None;
+    let mut pitch_bend_opt: Option<(f32, f32)> = None;
     let mut chest_arg: Option<f32> = None;
     let mut air_arg: Option<f32> = None;
     let mut brightness_arg: Option<f32> = None;
@@ -3725,6 +3799,21 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
             "--phase-mod-noise" => {
                 vocoder_flag_mask |= FLAG_PHASE_MOD_NOISE;
             }
+            "--vowel-xy" => {
+                i += 1;
+                let v = args.get(i).ok_or("--vowel-xy requires X,Y")?;
+                vowel_xy_opt = Some(parse_f32_pair(v, "--vowel-xy")?);
+            }
+            "--vowel-xy-end" => {
+                i += 1;
+                let v = args.get(i).ok_or("--vowel-xy-end requires X,Y")?;
+                vowel_xy_end_opt = Some(parse_f32_pair(v, "--vowel-xy-end")?);
+            }
+            "--pitch-bend" => {
+                i += 1;
+                let v = args.get(i).ok_or("--pitch-bend requires START,END cents")?;
+                pitch_bend_opt = Some(parse_f32_pair(v, "--pitch-bend")?);
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown option '{}'", other));
             }
@@ -3802,6 +3891,8 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
         None
     };
 
+    let morph_opt = build_cli_morph_control(vowel_xy_opt, vowel_xy_end_opt, pitch_bend_opt);
+
     render_and_write_wav(
         &acoustic,
         &vocoder,
@@ -3810,12 +3901,160 @@ fn cmd_play_note(args: &[String]) -> Result<i32, String> {
         double_track,
         slider_dsp.as_ref(),
         physics_sculpt.as_ref(),
+        morph_opt.as_ref(),
         carrier_mode,
         vocoder_flag_mask,
         wav_format,
         out_wav,
         t0,
     )?;
+    Ok(0)
+}
+
+fn cmd_svc(args: &[String]) -> Result<i32, String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut opts = SvcOptions::default();
+    let mut wav_format = WavFormat::Pcm16;
+    let mut json_out = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pitch-shift" => {
+                i += 1;
+                let v = args.get(i).ok_or("--pitch-shift requires semitones")?;
+                opts.pitch_shift_st = v
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --pitch-shift '{v}'"))?;
+            }
+            "--formant-shift" => {
+                i += 1;
+                let v = args.get(i).ok_or("--formant-shift requires semitones")?;
+                opts.formant_shift_st = v
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --formant-shift '{v}'"))?;
+            }
+            "--carrier" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--carrier requires default|flat|lf|brass|bowed|reed")?;
+                opts.carrier_mode = VocoderCarrierMode::parse(v)?;
+            }
+            "--phase-mod-noise" => {
+                opts.phase_mod_noise = true;
+            }
+            "--physics" => {
+                i += 1;
+                opts.physics_preset = Some(
+                    args.get(i)
+                        .ok_or("--physics requires a preset name")?
+                        .clone(),
+                );
+            }
+            "--shell" => {
+                i += 1;
+                opts.shell_path = Some(
+                    args.get(i)
+                        .ok_or("--shell requires a .shell path")?
+                        .clone(),
+                );
+            }
+            "--prompt" => {
+                i += 1;
+                opts.prompt = Some(
+                    args.get(i)
+                        .ok_or("--prompt requires a modifier string")?
+                        .clone(),
+                );
+            }
+            "--seed" => {
+                i += 1;
+                let v = args.get(i).ok_or("--seed requires an integer")?;
+                opts.seed = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --seed '{v}'"))?;
+            }
+            "--wav-format" | "--format" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--wav-format requires pcm16|pcm24|f32")?;
+                wav_format = WavFormat::from_str_name(v)?;
+            }
+            "--json" => {
+                json_out = true;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option '{other}' for svc"));
+            }
+            pos => positional.push(pos),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 3 {
+        return Err(
+            "svc requires 3 positional arguments: <in.wav> <vox_vocoder.bin> <out.wav>".to_string(),
+        );
+    }
+    let in_wav = positional[0];
+    let voc_path = positional[1];
+    let out_wav = positional[2];
+
+    let wav_in = read_wav_all(in_wav)?;
+    let mono_in: Vec<f32> = if wav_in.channels <= 1 {
+        wav_in.samples
+    } else {
+        let ch = wav_in.channels as usize;
+        let frames = wav_in.samples.len() / ch;
+        let mut m = Vec::with_capacity(frames);
+        for f in 0..frames {
+            let mut acc = 0.0f32;
+            for c in 0..ch {
+                acc += wav_in.samples[f * ch + c];
+            }
+            m.push(acc / ch as f32);
+        }
+        m
+    };
+
+    let voc_bytes = fs::read(voc_path)
+        .map_err(|e| format!("failed to read vocoder '{}': {}", voc_path, e))?;
+    let vocoder = VoxVocosModel::from_bytes(&voc_bytes)?;
+    let res = convert_audio_svc(&mono_in, wav_in.sample_rate, &vocoder, &opts)?;
+    write_wav_mono_format(out_wav, &res.samples, res.sample_rate, wav_format)?;
+    let dur_s = res.samples.len() as f64 / res.sample_rate.max(1) as f64;
+    if json_out {
+        let q_json = ursula_engine::verify::verify_pcm_to_json(&res.samples, res.sample_rate, 1)?;
+        let q_val = json::parse(&q_json)?;
+        emit_json_ok(&JsonValue::Object(vec![
+            ("ok".to_string(), JsonValue::Bool(true)),
+            ("out_wav".to_string(), JsonValue::String(out_wav.to_string())),
+            ("sample_rate".to_string(), JsonValue::Number(res.sample_rate as f64)),
+            ("n_frames".to_string(), JsonValue::Number(res.n_frames as f64)),
+            ("duration_sec".to_string(), JsonValue::Number(round3(dur_s))),
+            ("median_src_f0_hz".to_string(), JsonValue::Number(round3(res.median_src_f0_hz as f64))),
+            ("median_dst_f0_hz".to_string(), JsonValue::Number(round3(res.median_dst_f0_hz as f64))),
+            ("elapsed_ms".to_string(), JsonValue::Number(round3(res.elapsed_ms))),
+            ("carrier".to_string(), JsonValue::String(opts.carrier_mode.as_str().to_string())),
+            ("quality".to_string(), q_val),
+        ]));
+    } else {
+        println!(
+            "SVC converted {} -> {} ({:.2}s @ {} Hz, {} frames, F0 {:.1} -> {:.1} Hz, carrier={}, {:.1} ms, RTF={:.3}x)",
+            in_wav,
+            out_wav,
+            dur_s,
+            res.sample_rate,
+            res.n_frames,
+            res.median_src_f0_hz,
+            res.median_dst_f0_hz,
+            opts.carrier_mode.as_str(),
+            res.elapsed_ms,
+            (res.elapsed_ms / 1000.0) / dur_s.max(1e-6),
+        );
+    }
     Ok(0)
 }
 
@@ -3917,8 +4156,32 @@ fn cmd_bench(args: &[String]) -> Result<i32, String> {
         i += 1;
     }
 
-    let fp = flow_path.unwrap_or_else(|| "models/ursula_flow2_29.bin".to_string());
-    let vp = vocoder_path.unwrap_or_else(|| "models/ursula_vocos_v2_48k.bin".to_string());
+    let fp = flow_path.unwrap_or_else(|| {
+        for cand in [
+            "models/ursula_flow2_reflow_gold.bin",
+            "models/ursula_flow2_refsynth_99.bin",
+            "models/ursula_flow2_refsynth_mf.bin",
+            "models/ursula_flow2_29.bin",
+        ] {
+            if std::path::Path::new(cand).is_file() {
+                return cand.to_string();
+            }
+        }
+        "models/ursula_flow2_29.bin".to_string()
+    });
+    let vp = vocoder_path.unwrap_or_else(|| {
+        for cand in [
+            "models/ursula_voxvoc03_80_clean_gan_48k.bin",
+            "models/ursula_vocos_refsynth_99_48k.bin",
+            "models/ursula_vocos_v2_48k.bin",
+            "models/ursula_vocos_48k.bin",
+        ] {
+            if std::path::Path::new(cand).is_file() {
+                return cand.to_string();
+            }
+        }
+        "models/ursula_vocos_v2_48k.bin".to_string()
+    });
     let report = run_bench_from_paths(&fp, &vp, &cfg)?;
     if json_out {
         println!("{}", report.to_json());
@@ -4224,6 +4487,7 @@ fn main() {
         "physics-sculpt" => cmd_physics_sculpt(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "midi-inspect" => cmd_midi_inspect(&args[2..]),
+        "svc" => cmd_svc(&args[2..]),
         "mcp" | "--mcp" => run_mcp_stdio(),
         "sing" => {
             if args[2..].iter().any(|a| a == "--voice") {

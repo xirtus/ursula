@@ -74,11 +74,15 @@ pub const GAIN_DB_DEFAULT: f32 = 0.0;
 
 pub const REFINE_STEPS_MIN: u32 = 0;
 pub const REFINE_STEPS_MAX: u32 = 32;
+/// Default `refine_steps = 0` on legacy `sigma=0.08` `VOXFLOW2` (S2 `UTMOS22Strong` + `WavLM`
+/// proved `steps=0` strictly beats `steps=2..4`; `refine_steps > 0` is reserved for full-noise
+/// `sigma=1.0` `VOXFLOW3-128` models).
 pub const REFINE_STEPS_DEFAULT: u32 = 0;
 
 pub const REFINE_SIGMA_MIN: f32 = 0.0;
 pub const REFINE_SIGMA_MAX: f32 = 1.0;
-pub const REFINE_SIGMA_DEFAULT: f32 = 0.1;
+/// Unified default `refine_sigma = 0.08` across `ursula/presets/v1`, `Flow2Params`, and Studio.
+pub const REFINE_SIGMA_DEFAULT: f32 = 0.08;
 
 pub const CLEAN_STUDIO_MIN: f32 = 0.0;
 pub const CLEAN_STUDIO_MAX: f32 = 1.0;
@@ -2051,7 +2055,8 @@ fn mel_to_hz_htk(mel: f64) -> f64 {
 /// log-mel spectrogram.
 ///
 /// Shifts the spectral envelope up (`formant_shift_st > 0`) or down (`formant_shift_st < 0`) by
-/// `freq_scale = 2^(formant_shift_st / 12)` mapped on an HTK mel grid spanning `0..24 kHz`.
+/// `freq_scale = 2^(formant_shift_st / 12)` mapped on Ursula's exact `40..18000 Hz` HTK mel
+/// filter-center grid (matching `python/mel.py` and `VOXVOC02`).
 /// Bit-exact no-op when `formant_shift_st.abs() < 1e-4` (or non-finite).
 pub fn apply_formant_shift_to_mel(
     mel: &mut [f32],
@@ -2074,19 +2079,22 @@ pub fn apply_formant_shift_to_mel(
 
     let shift_st = formant_shift_st.clamp(FORMANT_SHIFT_MIN, FORMANT_SHIFT_MAX) as f64;
     let freq_scale = 2.0_f64.powf(shift_st / 12.0);
-    let mel_min = hz_to_mel_htk(0.0);
-    let mel_max = hz_to_mel_htk(24_000.0);
+    // Align with Ursula's exact HTK Slaney mel filterbank centers:
+    // [40.0, 18000.0] Hz for 80-mel VOXVOC02; [40.0, 20000.0] Hz for 128-mel VOXVOC03-128.
+    let fmax_hz = if n_mels >= 128 { 20_000.0 } else { 18_000.0 };
+    let mel_min = hz_to_mel_htk(40.0);
+    let mel_max = hz_to_mel_htk(fmax_hz);
     let max_bin = (n_mels - 1) as f64;
-    let mel_span = mel_max - mel_min;
+    let mel_step = (mel_max - mel_min) / ((n_mels + 1) as f64);
 
     // Precompute source bin interpolation map `(i0, i1, w0, w1)` once for all frames.
     let mut map: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(n_mels);
     for m in 0..n_mels {
-        let mel_dst = mel_min + mel_span * ((m as f64) / max_bin);
+        let mel_dst = mel_min + mel_step * ((m + 1) as f64);
         let f_dst = mel_to_hz_htk(mel_dst);
         let f_src = f_dst / freq_scale;
         let mel_src = hz_to_mel_htk(f_src);
-        let bin_src = (((mel_src - mel_min) / mel_span) * max_bin).clamp(0.0, max_bin);
+        let bin_src = (((mel_src - mel_min) / mel_step) - 1.0).clamp(0.0, max_bin);
         let i0 = (bin_src.floor() as usize).min(n_mels - 1);
         let i1 = (i0 + 1).min(n_mels - 1);
         let w1 = (bin_src - (i0 as f64)) as f32;

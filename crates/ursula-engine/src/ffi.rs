@@ -22,15 +22,22 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use crate::expression::double_track_right_seed;
+use crate::finish::VoiceFinish;
 use crate::flow::align_lyrics_and_midi_lang;
-use crate::flow2::{build_play_note_score, parse_phonemes_score, Flow2Params, VoxFlow2Model};
+use crate::flow2::{
+    build_play_note_score, parse_phonemes_score, Flow2Params, MorphControl, VoxFlow2Model,
+};
 use crate::json::{self, Value as JsonValue};
 use crate::osing::sha256_hex;
 use crate::physics::{self, PhysicsSculptParams};
 use crate::presets::{self, PresetVault, SliderState};
 use crate::shell::{clone_shell_from_wav, load_shell};
+use crate::svc::{convert_audio_svc, SvcOptions};
 use crate::verify::verify_pcm_to_json;
-use crate::vocos::{VocoderCarrierMode, VoxVocosModel, FLAG_PHASE_MOD_NOISE};
+use crate::vocos::{
+    StreamingVocosConfig, StreamingVocosOwned, VocoderCarrierMode, VoxVocosModel,
+    FLAG_PHASE_MOD_NOISE,
+};
 use crate::wav::{write_wav_mono_format, write_wav_stereo_format, WavFormat};
 
 /// Success status code.
@@ -201,6 +208,13 @@ pub struct UrsulaEngineHandle {
     model_dir: Option<PathBuf>,
     lora_vocoder_cache: Mutex<HashMap<String, Arc<VoxVocosModel>>>,
     preset_vault_cache: Mutex<Option<Arc<PresetVault>>>,
+}
+
+/// Opaque, thread-safe (`Send + Sync`) handle holding an owned phase-continuous chunked
+/// overlap-add streaming HNM-Vocos session (`Arc<VoxVocosModel>`-backed, so it stays valid
+/// independently of [`UrsulaEngineHandle`] lifetime).
+pub struct UrsulaStreamHandle {
+    inner: Mutex<StreamingVocosOwned>,
 }
 
 /// Compute a canonical collision-free SHA-256 cache key for a slice of `URSLORA1` entries.
@@ -612,6 +626,7 @@ fn synthesize_core(
     carrier_mode: VocoderCarrierMode,
     vocoder_flag_mask: u32,
     physics_preset: Option<PhysicsSculptParams>,
+    morph: Option<&MorphControl>,
     shell_path: *const c_char,
     preset_id: *const c_char,
     prompt: *const c_char,
@@ -855,7 +870,7 @@ fn synthesize_core(
             let h_l = s.spawn(|| -> Result<Vec<f32>, (i32, String)> {
                 let mut flow_l = engine
                     .flow
-                    .infer_score(&score, &params)
+                    .infer_score_with_morph(&score, &params, morph)
                     .map_err(|e| (URSULA_ERR_SYNTH, e))?;
                 presets::apply_slider_expression_to_f0(&mut flow_l.f0_hz, hop, sr, &sliders);
                 presets::apply_formant_shift_to_mel(
@@ -865,20 +880,21 @@ fn synthesize_core(
                     sliders.formant_shift_st,
                 );
                 active_vocoder
-                    .vocode_with_physics_options(
+                    .vocode_finished(
                         &flow_l.mel,
                         &flow_l.f0_hz,
                         None,
                         params.seed,
                         carrier_mode,
                         vocoder_flag_mask,
+                        flow_l.finish,
                     )
                     .map_err(|e| (URSULA_ERR_SYNTH, e))
             });
             let r = (|| -> Result<Vec<f32>, (i32, String)> {
                 let mut flow_r = engine
                     .flow
-                    .infer_score(&score, &params_r)
+                    .infer_score_with_morph(&score, &params_r, morph)
                     .map_err(|e| (URSULA_ERR_SYNTH, e))?;
                 presets::apply_slider_expression_to_f0(&mut flow_r.f0_hz, hop, sr, &sliders);
                 presets::apply_formant_shift_to_mel(
@@ -888,13 +904,14 @@ fn synthesize_core(
                     sliders.formant_shift_st,
                 );
                 active_vocoder
-                    .vocode_with_physics_options(
+                    .vocode_finished(
                         &flow_r.mel,
                         &flow_r.f0_hz,
                         None,
                         seed_r,
                         carrier_mode,
                         vocoder_flag_mask,
+                        flow_r.finish,
                     )
                     .map_err(|e| (URSULA_ERR_SYNTH, e))
             })();
@@ -914,7 +931,7 @@ fn synthesize_core(
     } else {
         let mut flow_l = engine
             .flow
-            .infer_score(&score, &params)
+            .infer_score_with_morph(&score, &params, morph)
             .map_err(|e| (URSULA_ERR_SYNTH, e))?;
         presets::apply_slider_expression_to_f0(&mut flow_l.f0_hz, hop, sr, &sliders);
         presets::apply_formant_shift_to_mel(
@@ -924,13 +941,14 @@ fn synthesize_core(
             sliders.formant_shift_st,
         );
         let wav_l = active_vocoder
-            .vocode_with_physics_options(
+            .vocode_finished(
                 &flow_l.mel,
                 &flow_l.f0_hz,
                 None,
                 params.seed,
                 carrier_mode,
                 vocoder_flag_mask,
+                flow_l.finish,
             )
             .map_err(|e| (URSULA_ERR_SYNTH, e))?;
         presets::apply_slider_dsp(&wav_l, sr, &sliders)
@@ -996,6 +1014,7 @@ fn sing_wav_inner(
         None,
         VocoderCarrierMode::ModelDefault,
         0,
+        None,
         None,
         shell_path,
         preset_id,
@@ -1087,6 +1106,7 @@ fn sing_pcm_inner(
         VocoderCarrierMode::ModelDefault,
         0,
         None,
+        None,
         shell_path,
         preset_id,
         prompt,
@@ -1099,6 +1119,7 @@ fn sing_pcm_inner(
 fn synthesize_pcm_v2_inner(
     handle: *const UrsulaEngineHandle,
     opts: *const UrsulaSynthOptions,
+    morph: Option<&MorphControl>,
     out_pcm: *mut UrsulaPcmBuffer,
 ) -> Result<(), (i32, String)> {
     if out_pcm.is_null() {
@@ -1205,6 +1226,7 @@ fn synthesize_pcm_v2_inner(
         carrier_mode,
         vocoder_flag_mask,
         physics_preset,
+        morph,
         o.shell_path,
         o.preset_id,
         o.prompt,
@@ -1566,7 +1588,7 @@ pub extern "C" fn ursula_engine_synthesize_pcm_v2(
 ) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
         clear_c_string(err_buf, err_cap);
-        synthesize_pcm_v2_inner(handle, opts, out_pcm)
+        synthesize_pcm_v2_inner(handle, opts, None, out_pcm)
     }));
 
     match result {
@@ -1586,6 +1608,662 @@ pub extern "C" fn ursula_engine_synthesize_pcm_v2(
             URSULA_ERR_PANIC
         }
     }
+}
+
+/// Additive continuous 2D XY vowel morphing + linear pitch-bend variant of
+/// [`ursula_engine_synthesize_pcm_v2`] (`0.0 ms` model reload, [`UrsulaSynthOptions`] layout
+/// 100% unchanged).
+///
+/// Builds an optional [`MorphControl`] and threads it through `VOXFLOW2::infer_score_with_morph`:
+/// - `has_vowel_xy != 0`: enables 2D bilinear vowel morph coordinate `(vx0, vy0)` in `[0, 1]^2`.
+/// - `has_vowel_xy_end != 0`: enables mid-note glide end coordinate `(vx1, vy1)` in `[0, 1]^2`.
+/// - `vowel_xy_mix`: blend factor `[0, 1]` between score phoneme embedding and bilinear vowel.
+/// - `pitch_bend_start_cents` / `pitch_bend_end_cents`: linear pitch-bend ramp in cents
+///   (clamped to `[-3600, 3600]`).
+///
+/// Always release successful buffers with [`ursula_engine_free_pcm`].
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn ursula_engine_synthesize_pcm_v2_morph(
+    handle: *const UrsulaEngineHandle,
+    opts: *const UrsulaSynthOptions,
+    has_vowel_xy: i32,
+    vx0: f32,
+    vy0: f32,
+    has_vowel_xy_end: i32,
+    vx1: f32,
+    vy1: f32,
+    vowel_xy_mix: f32,
+    pitch_bend_start_cents: f32,
+    pitch_bend_end_cents: f32,
+    out_pcm: *mut UrsulaPcmBuffer,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), (i32, String)> {
+        clear_c_string(err_buf, err_cap);
+        if out_pcm.is_null() {
+            return Err((
+                URSULA_ERR_NULL_PTR,
+                "required pointer 'out_pcm' is NULL".to_string(),
+            ));
+        }
+        zero_pcm_buffer(out_pcm);
+
+        if has_vowel_xy != 0 && (!vx0.is_finite() || !vy0.is_finite()) {
+            return Err((
+                URSULA_ERR_INVALID_ARG,
+                "vx0 and vy0 must be finite floats when has_vowel_xy != 0".to_string(),
+            ));
+        }
+        if has_vowel_xy_end != 0 && (!vx1.is_finite() || !vy1.is_finite()) {
+            return Err((
+                URSULA_ERR_INVALID_ARG,
+                "vx1 and vy1 must be finite floats when has_vowel_xy_end != 0".to_string(),
+            ));
+        }
+        if !vowel_xy_mix.is_finite() {
+            return Err((
+                URSULA_ERR_INVALID_ARG,
+                format!("vowel_xy_mix must be a finite float (got {vowel_xy_mix})"),
+            ));
+        }
+        if !pitch_bend_start_cents.is_finite() || !pitch_bend_end_cents.is_finite() {
+            return Err((
+                URSULA_ERR_INVALID_ARG,
+                "pitch_bend_start_cents and pitch_bend_end_cents must be finite floats".to_string(),
+            ));
+        }
+
+        let vowel_xy = if has_vowel_xy != 0 {
+            Some((vx0.clamp(0.0, 1.0), vy0.clamp(0.0, 1.0)))
+        } else {
+            None
+        };
+        let vowel_xy_end = if has_vowel_xy_end != 0 {
+            Some((vx1.clamp(0.0, 1.0), vy1.clamp(0.0, 1.0)))
+        } else {
+            None
+        };
+        let pb_start = pitch_bend_start_cents.clamp(-3600.0, 3600.0);
+        let pb_end = pitch_bend_end_cents.clamp(-3600.0, 3600.0);
+
+        let morph = if vowel_xy.is_none()
+            && vowel_xy_end.is_none()
+            && pb_start == 0.0
+            && pb_end == 0.0
+        {
+            None
+        } else {
+            Some(MorphControl {
+                singer_blend_end: Vec::new(),
+                vowel_xy,
+                vowel_xy_end,
+                vowel_xy_mix: vowel_xy_mix.clamp(0.0, 1.0),
+                pitch_bend_start_cents: pb_start,
+                pitch_bend_end_cents: pb_end,
+            })
+        };
+
+        synthesize_pcm_v2_inner(handle, opts, morph.as_ref(), out_pcm)
+    }));
+
+    match result {
+        Ok(Ok(())) => URSULA_OK,
+        Ok(Err((code, msg))) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(err_buf, err_cap, &msg);
+            code
+        }
+        Err(_) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(
+                err_buf,
+                err_cap,
+                "internal panic in ursula_engine_synthesize_pcm_v2_morph",
+            );
+            URSULA_ERR_PANIC
+        }
+    }
+}
+
+/// Creates a phase-continuous, chunked overlap-add streaming HNM-Vocos session backed by
+/// an `Arc`-cloned reference to the preloaded vocoder weights.
+///
+/// Returns an opaque [`UrsulaStreamHandle`] on success, or `NULL` on failure (writing a
+/// NUL-terminated error message into `err_buf` if `err_buf != NULL && err_cap > 0`).
+/// Free the returned handle with [`ursula_stream_destroy`].
+#[no_mangle]
+pub extern "C" fn ursula_stream_create(
+    handle: *const UrsulaEngineHandle,
+    left_ctx: u32,
+    right_ctx: u32,
+    carrier_mode: *const c_char,
+    phase_mod_noise: i32,
+    seed: u64,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> *mut UrsulaStreamHandle {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<*mut UrsulaStreamHandle, String> {
+        clear_c_string(err_buf, err_cap);
+        if handle.is_null() {
+            return Err("engine handle is NULL".to_string());
+        }
+        // SAFETY: Checked non-null; caller guarantees `handle` is live for the duration of this call.
+        let engine = unsafe { &*handle };
+
+        let parsed_carrier = if let Some(cm_str) =
+            read_optional_cstr(carrier_mode, "carrier_mode").map_err(|(_, m)| m)?
+        {
+            VocoderCarrierMode::parse(cm_str)?
+        } else {
+            VocoderCarrierMode::ModelDefault
+        };
+
+        let cfg = StreamingVocosConfig {
+            left_ctx: left_ctx as usize,
+            right_ctx: right_ctx as usize,
+            carrier_mode: parsed_carrier,
+            flag_or_mask: if phase_mod_noise != 0 {
+                FLAG_PHASE_MOD_NOISE
+            } else {
+                0
+            },
+            seed,
+            finish: None,
+        };
+
+        let stream = StreamingVocosOwned::new(Arc::clone(&engine.vocoder), cfg);
+        Ok(Box::into_raw(Box::new(UrsulaStreamHandle {
+            inner: Mutex::new(stream),
+        })))
+    }));
+
+    match result {
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(msg)) => {
+            write_c_string(err_buf, err_cap, &msg);
+            ptr::null_mut()
+        }
+        Err(_) => {
+            write_c_string(err_buf, err_cap, "internal panic in ursula_stream_create");
+            ptr::null_mut()
+        }
+    }
+}
+
+fn stream_push_inner(
+    stream: *mut UrsulaStreamHandle,
+    mel_cm: *const f32,
+    f0_hz: *const f32,
+    n_frames: usize,
+    out_pcm: *mut UrsulaPcmBuffer,
+) -> Result<(), (i32, String)> {
+    if out_pcm.is_null() {
+        return Err((
+            URSULA_ERR_NULL_PTR,
+            "required pointer 'out_pcm' is NULL".to_string(),
+        ));
+    }
+    zero_pcm_buffer(out_pcm);
+
+    if stream.is_null() {
+        return Err((URSULA_ERR_NULL_PTR, "stream handle is NULL".to_string()));
+    }
+    if n_frames > 0 {
+        if mel_cm.is_null() {
+            return Err((
+                URSULA_ERR_NULL_PTR,
+                "required pointer 'mel_cm' is NULL".to_string(),
+            ));
+        }
+        if f0_hz.is_null() {
+            return Err((
+                URSULA_ERR_NULL_PTR,
+                "required pointer 'f0_hz' is NULL".to_string(),
+            ));
+        }
+    }
+
+    // SAFETY: Checked non-null; caller guarantees `stream` is live for the duration of this call.
+    let handle = unsafe { &*stream };
+    let mut guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let n_mels = guard.n_mels();
+    let sr = guard.sample_rate() as u32;
+
+    let max_f32_elems = (isize::MAX as usize) / std::mem::size_of::<f32>();
+    let mel_len = n_mels
+        .checked_mul(n_frames)
+        .filter(|&len| len <= max_f32_elems && n_frames <= max_f32_elems)
+        .ok_or_else(|| {
+            (
+                URSULA_ERR_INVALID_ARG,
+                format!("mel buffer size overflow for n_mels={n_mels}, n_frames={n_frames}"),
+            )
+        })?;
+
+    let (mel_slice, f0_slice) = if n_frames == 0 {
+        (&[][..], &[][..])
+    } else {
+        // SAFETY: Both pointers were verified non-null, `n_frames > 0`, and byte lengths fit in `isize`.
+        unsafe {
+            (
+                std::slice::from_raw_parts(mel_cm, mel_len),
+                std::slice::from_raw_parts(f0_hz, n_frames),
+            )
+        }
+    };
+
+    let pcm = guard
+        .push_frames(mel_slice, f0_slice)
+        .map_err(|e| (URSULA_ERR_SYNTH, e))?;
+    pack_synth_result_to_pcm(
+        SynthResult {
+            left: pcm,
+            right: None,
+            sample_rate: sr,
+        },
+        out_pcm,
+    );
+    Ok(())
+}
+
+/// Pushes `n_frames` of channel-major log-Mel features (`mel_cm` of length `n_mels * n_frames`)
+/// and frame-rate `f0_hz` (length `n_frames`) into `stream`, writing any newly finalized mono
+/// `f32` PCM samples into `out_pcm`.
+///
+/// Always release `out_pcm` with [`ursula_engine_free_pcm`].
+#[no_mangle]
+pub extern "C" fn ursula_stream_push(
+    stream: *mut UrsulaStreamHandle,
+    mel_cm: *const f32,
+    f0_hz: *const f32,
+    n_frames: usize,
+    out_pcm: *mut UrsulaPcmBuffer,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        clear_c_string(err_buf, err_cap);
+        stream_push_inner(stream, mel_cm, f0_hz, n_frames, out_pcm)
+    }));
+
+    match result {
+        Ok(Ok(())) => URSULA_OK,
+        Ok(Err((code, msg))) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(err_buf, err_cap, &msg);
+            code
+        }
+        Err(_) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(err_buf, err_cap, "internal panic in ursula_stream_push");
+            URSULA_ERR_PANIC
+        }
+    }
+}
+
+fn stream_flush_inner(
+    stream: *mut UrsulaStreamHandle,
+    out_pcm: *mut UrsulaPcmBuffer,
+) -> Result<(), (i32, String)> {
+    if out_pcm.is_null() {
+        return Err((
+            URSULA_ERR_NULL_PTR,
+            "required pointer 'out_pcm' is NULL".to_string(),
+        ));
+    }
+    zero_pcm_buffer(out_pcm);
+
+    if stream.is_null() {
+        return Err((URSULA_ERR_NULL_PTR, "stream handle is NULL".to_string()));
+    }
+
+    // SAFETY: Checked non-null; caller guarantees `stream` is live for the duration of this call.
+    let handle = unsafe { &*stream };
+    let mut guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let sr = guard.sample_rate() as u32;
+    let pcm = guard.flush().map_err(|e| (URSULA_ERR_SYNTH, e))?;
+    pack_synth_result_to_pcm(
+        SynthResult {
+            left: pcm,
+            right: None,
+            sample_rate: sr,
+        },
+        out_pcm,
+    );
+    Ok(())
+}
+
+/// Flushes all remaining buffered `right_ctx` lookahead frames and the iSTFT OLA tail from
+/// `stream`, writing remaining mono `f32` PCM samples into `out_pcm`.
+///
+/// Always release `out_pcm` with [`ursula_engine_free_pcm`].
+#[no_mangle]
+pub extern "C" fn ursula_stream_flush(
+    stream: *mut UrsulaStreamHandle,
+    out_pcm: *mut UrsulaPcmBuffer,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        clear_c_string(err_buf, err_cap);
+        stream_flush_inner(stream, out_pcm)
+    }));
+
+    match result {
+        Ok(Ok(())) => URSULA_OK,
+        Ok(Err((code, msg))) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(err_buf, err_cap, &msg);
+            code
+        }
+        Err(_) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(err_buf, err_cap, "internal panic in ursula_stream_flush");
+            URSULA_ERR_PANIC
+        }
+    }
+}
+
+/// Tells `stream` which voice sings the frames it is about to receive, so it applies that voice's
+/// finishing settings (see [`crate::finish`]). A voice without settings gets the plain vocoder.
+#[no_mangle]
+pub extern "C" fn ursula_stream_set_voice(stream: *mut UrsulaStreamHandle, singer_id: u32) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if stream.is_null() {
+            return URSULA_ERR_INVALID_ARG;
+        }
+        // SAFETY: Checked non-null; caller guarantees `stream` is live for the duration of this call.
+        let handle = unsafe { &*stream };
+        let mut inner = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.set_finish(VoiceFinish::for_voice(singer_id as usize, &[]));
+        URSULA_OK
+    }))
+    .unwrap_or(URSULA_ERR_PANIC)
+}
+
+/// Destroys an [`UrsulaStreamHandle`] created by [`ursula_stream_create`]. Safe to call with `NULL`.
+#[no_mangle]
+pub extern "C" fn ursula_stream_destroy(stream: *mut UrsulaStreamHandle) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !stream.is_null() {
+            // SAFETY: `stream` was allocated via `Box::into_raw` in `ursula_stream_create`.
+            unsafe {
+                drop(Box::from_raw(stream));
+            }
+        }
+    }));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn svc_pcm_inner(
+    handle: *const UrsulaEngineHandle,
+    input_samples: *const f32,
+    input_count: usize,
+    input_sr: u32,
+    pitch_shift_st: f32,
+    formant_shift_st: f32,
+    carrier_mode: *const c_char,
+    phase_mod_noise: i32,
+    physics_preset: *const c_char,
+    shell_path: *const c_char,
+    prompt: *const c_char,
+    seed: u64,
+    out_pcm: *mut UrsulaPcmBuffer,
+) -> Result<(), (i32, String)> {
+    if out_pcm.is_null() {
+        return Err((
+            URSULA_ERR_NULL_PTR,
+            "required pointer 'out_pcm' is NULL".to_string(),
+        ));
+    }
+    zero_pcm_buffer(out_pcm);
+
+    if handle.is_null() {
+        return Err((URSULA_ERR_NULL_PTR, "engine handle is NULL".to_string()));
+    }
+    if input_samples.is_null() {
+        return Err((
+            URSULA_ERR_NULL_PTR,
+            "required pointer 'input_samples' is NULL".to_string(),
+        ));
+    }
+    if input_count == 0 {
+        return Err((
+            URSULA_ERR_INVALID_ARG,
+            "input_count must be > 0".to_string(),
+        ));
+    }
+    let max_f32_elems = (isize::MAX as usize) / std::mem::size_of::<f32>();
+    if input_count > max_f32_elems {
+        return Err((
+            URSULA_ERR_INVALID_ARG,
+            format!("input_count {input_count} exceeds addressable slice limit"),
+        ));
+    }
+    if input_sr == 0 {
+        return Err((URSULA_ERR_INVALID_ARG, "input_sr must be > 0".to_string()));
+    }
+    if !pitch_shift_st.is_finite() || !formant_shift_st.is_finite() {
+        return Err((
+            URSULA_ERR_INVALID_ARG,
+            "pitch_shift_st and formant_shift_st must be finite floats".to_string(),
+        ));
+    }
+
+    let parsed_carrier = if let Some(cm_str) = read_optional_cstr(carrier_mode, "carrier_mode")? {
+        VocoderCarrierMode::parse(cm_str).map_err(|e| (URSULA_ERR_INVALID_ARG, e))?
+    } else {
+        VocoderCarrierMode::ModelDefault
+    };
+
+    let physics_opt = if let Some(pp_str) = read_optional_cstr(physics_preset, "physics_preset")? {
+        // Validate eagerly at boundary so unknown presets always report URSULA_ERR_INVALID_ARG.
+        let _ = PhysicsSculptParams::from_preset(pp_str)
+            .map_err(|e| (URSULA_ERR_INVALID_ARG, e))?;
+        Some(pp_str.to_string())
+    } else {
+        None
+    };
+
+    let shell_opt = read_optional_cstr(shell_path, "shell_path")?.map(str::to_string);
+    let prompt_opt = read_optional_cstr(prompt, "prompt")?.map(str::to_string);
+
+    // SAFETY: Both `handle` and `input_samples` are non-null, `input_count` is positive and
+    // within `isize::MAX` bytes, and caller guarantees valid readable storage.
+    let engine = unsafe { &*handle };
+    let input_slice = unsafe { std::slice::from_raw_parts(input_samples, input_count) };
+
+    let svc_opts = SvcOptions {
+        pitch_shift_st,
+        formant_shift_st,
+        carrier_mode: parsed_carrier,
+        phase_mod_noise: phase_mod_noise != 0,
+        physics_preset: physics_opt,
+        shell_path: shell_opt,
+        prompt: prompt_opt,
+        seed,
+    };
+
+    let res = convert_audio_svc(input_slice, input_sr, &engine.vocoder, &svc_opts)
+        .map_err(|e| (URSULA_ERR_SYNTH, e))?;
+    pack_synth_result_to_pcm(
+        SynthResult {
+            left: res.samples,
+            right: None,
+            sample_rate: res.sample_rate,
+        },
+        out_pcm,
+    );
+    Ok(())
+}
+
+/// Zero-disk in-RAM hum-to-sing / voice-to-voice / hum-to-instrument (SVC) conversion
+/// through the preloaded 80-mel 48 kHz HNM-Vocos vocoder (`&engine.vocoder`).
+///
+/// Packs mono `f32` PCM in `[-1.0, 1.0]` into `out_pcm` (zeroed on error).
+/// Always release successful buffers with [`ursula_engine_free_pcm`].
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn ursula_svc_pcm(
+    handle: *const UrsulaEngineHandle,
+    input_samples: *const f32,
+    input_count: usize,
+    input_sr: u32,
+    pitch_shift_st: f32,
+    formant_shift_st: f32,
+    carrier_mode: *const c_char,
+    phase_mod_noise: i32,
+    physics_preset: *const c_char,
+    shell_path: *const c_char,
+    prompt: *const c_char,
+    seed: u64,
+    out_pcm: *mut UrsulaPcmBuffer,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        clear_c_string(err_buf, err_cap);
+        svc_pcm_inner(
+            handle,
+            input_samples,
+            input_count,
+            input_sr,
+            pitch_shift_st,
+            formant_shift_st,
+            carrier_mode,
+            phase_mod_noise,
+            physics_preset,
+            shell_path,
+            prompt,
+            seed,
+            out_pcm,
+        )
+    }));
+
+    match result {
+        Ok(Ok(())) => URSULA_OK,
+        Ok(Err((code, msg))) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(err_buf, err_cap, &msg);
+            code
+        }
+        Err(_) => {
+            zero_pcm_buffer(out_pcm);
+            write_c_string(err_buf, err_cap, "internal panic in ursula_svc_pcm");
+            URSULA_ERR_PANIC
+        }
+    }
+}
+
+#[inline]
+fn f32_to_pcm16_le(s: f32) -> [u8; 2] {
+    let clamped = if s.is_finite() {
+        s.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    ((clamped * 32767.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes()
+}
+
+/// Zero-allocation, sub-millisecond in-RAM RIFF/WAVE PCM16 encoder matching `wav.rs` bit-for-bit
+/// (exact 44-byte RIFF/WAVE header + clamped little-endian `i16` sample encoding).
+///
+/// Always writes the exact required size (`44 + sample_count * 2`) into `*out_written` when
+/// arguments are valid. If `out_bytes` is `NULL` or `out_cap < needed`, sets `*out_written = needed`
+/// and returns [`URSULA_ERR_BUFFER_TOO_SMALL`] (`-7`) cleanly without writing to `out_bytes`.
+#[no_mangle]
+pub extern "C" fn ursula_pcm_to_wav16(
+    samples: *const f32,
+    sample_count: usize,
+    sample_rate: u32,
+    channels: u32,
+    out_bytes: *mut u8,
+    out_cap: usize,
+    out_written: *mut usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        if out_written.is_null() {
+            return URSULA_ERR_NULL_PTR;
+        }
+        // SAFETY: `out_written` is non-null and caller guarantees writable storage.
+        unsafe {
+            *out_written = 0;
+        }
+
+        if sample_rate == 0 || channels == 0 || channels > (u16::MAX as u32) {
+            return URSULA_ERR_INVALID_ARG;
+        }
+        let ch_u16 = channels as u16;
+        if sample_count % (ch_u16 as usize) != 0 {
+            return URSULA_ERR_INVALID_ARG;
+        }
+        if sample_count > 0 && samples.is_null() {
+            return URSULA_ERR_NULL_PTR;
+        }
+
+        let Some(block_align) = ch_u16.checked_mul(2) else {
+            return URSULA_ERR_INVALID_ARG;
+        };
+        let Some(byte_rate) = sample_rate.checked_mul(block_align as u32) else {
+            return URSULA_ERR_INVALID_ARG;
+        };
+        let Some(data_bytes_usize) = sample_count.checked_mul(2) else {
+            return URSULA_ERR_INVALID_ARG;
+        };
+        let Ok(data_bytes) = u32::try_from(data_bytes_usize) else {
+            return URSULA_ERR_INVALID_ARG;
+        };
+        let Some(riff_size) = 36u32.checked_add(data_bytes) else {
+            return URSULA_ERR_INVALID_ARG;
+        };
+        let Some(needed) = 44usize.checked_add(data_bytes_usize) else {
+            return URSULA_ERR_INVALID_ARG;
+        };
+        let max_bytes = isize::MAX as usize;
+        if needed > max_bytes || sample_count > max_bytes / std::mem::size_of::<f32>() {
+            return URSULA_ERR_INVALID_ARG;
+        }
+
+        // SAFETY: `out_written` was checked non-null above.
+        unsafe {
+            *out_written = needed;
+        }
+        if out_bytes.is_null() || out_cap < needed {
+            return URSULA_ERR_BUFFER_TOO_SMALL;
+        }
+
+        // SAFETY: `out_bytes` is non-null and `out_cap >= needed <= isize::MAX`.
+        let dst = unsafe { std::slice::from_raw_parts_mut(out_bytes, needed) };
+        dst[0..4].copy_from_slice(b"RIFF");
+        dst[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        dst[8..12].copy_from_slice(b"WAVE");
+        dst[12..16].copy_from_slice(b"fmt ");
+        dst[16..20].copy_from_slice(&16u32.to_le_bytes());
+        dst[20..22].copy_from_slice(&1u16.to_le_bytes());
+        dst[22..24].copy_from_slice(&ch_u16.to_le_bytes());
+        dst[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+        dst[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+        dst[32..34].copy_from_slice(&block_align.to_le_bytes());
+        dst[34..36].copy_from_slice(&16u16.to_le_bytes());
+        dst[36..40].copy_from_slice(b"data");
+        dst[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+
+        if sample_count > 0 {
+            // SAFETY: `samples` is non-null, `sample_count > 0`, and byte length fits in `isize`.
+            let src = unsafe { std::slice::from_raw_parts(samples, sample_count) };
+            for (chunk, &s) in dst[44..].chunks_exact_mut(2).zip(src.iter()) {
+                let le = f32_to_pcm16_le(s);
+                chunk[0] = le[0];
+                chunk[1] = le[1];
+            }
+        }
+
+        URSULA_OK
+    }));
+
+    result.unwrap_or(URSULA_ERR_PANIC)
 }
 
 /// Pure-Rust in-RAM PCM acoustic quality verifier (ECHOGRAM `E_ih` + MPM-FFT median F0 +
@@ -3302,5 +3980,1056 @@ mod tests {
             .and_then(JsonValue::as_f64)
             .unwrap();
         assert!((0.0..=100.0).contains(&void_score) && void_score > 70.0);
+    }
+
+    #[test]
+    fn test_ffi_stream_create_push_flush_destroy() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<UrsulaEngineHandle>();
+        assert_send_sync::<UrsulaStreamHandle>();
+
+        let mut err = vec![0 as c_char; 256];
+        let mut pcm = UrsulaPcmBuffer::empty();
+
+        // 1. NULL & invalid argument safety.
+        ursula_stream_destroy(ptr::null_mut());
+        let bad_null = ursula_stream_create(
+            ptr::null(),
+            8,
+            2,
+            ptr::null(),
+            0,
+            42,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert!(bad_null.is_null());
+        assert!(buf_to_string(&err).contains("NULL"));
+
+        let engine_for_err = build_synthetic_engine_handle(None);
+        let bad_carrier = CString::new("kazoo").unwrap();
+        let bad_c_stream = ursula_stream_create(
+            &engine_for_err,
+            8,
+            2,
+            bad_carrier.as_ptr(),
+            0,
+            42,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert!(bad_c_stream.is_null());
+        assert!(!buf_to_string(&err).is_empty());
+
+        assert_eq!(
+            ursula_stream_push(
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        assert_eq!(
+            ursula_stream_flush(ptr::null_mut(), &mut pcm, err.as_mut_ptr(), err.len()),
+            URSULA_ERR_NULL_PTR
+        );
+
+        // 2. Create stream from boxed engine, then destroy engine immediately to prove
+        //    Arc<VoxVocosModel> ownership keeps stream valid independently.
+        let engine_box = Box::new(build_synthetic_engine_handle(None));
+        let vocoder_clone = Arc::clone(&engine_box.vocoder);
+        let n_mels = vocoder_clone.header.n_mels;
+        let hop = vocoder_clone.header.hop_length;
+        let sr = vocoder_clone.header.sample_rate as u32;
+        let carrier_brass = CString::new("brass").unwrap();
+
+        let stream = ursula_stream_create(
+            &*engine_box,
+            8,
+            2,
+            carrier_brass.as_ptr(),
+            1,
+            777,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert!(!stream.is_null(), "err={}", buf_to_string(&err));
+        drop(engine_box);
+
+        // NULL out_pcm and NULL mel/f0 with n_frames > 0 rejected cleanly.
+        let dummy_mel = vec![-5.0f32; n_mels * 2];
+        let dummy_f0 = vec![220.0f32; 2];
+        assert_eq!(
+            ursula_stream_push(
+                stream,
+                dummy_mel.as_ptr(),
+                dummy_f0.as_ptr(),
+                2,
+                ptr::null_mut(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        assert_eq!(
+            ursula_stream_push(
+                stream,
+                ptr::null(),
+                dummy_f0.as_ptr(),
+                2,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        assert_eq!(
+            ursula_stream_push(
+                stream,
+                dummy_mel.as_ptr(),
+                ptr::null(),
+                2,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        assert_eq!(
+            ursula_stream_flush(stream, ptr::null_mut(), err.as_mut_ptr(), err.len()),
+            URSULA_ERR_NULL_PTR
+        );
+
+        // Zero-frame push is a safe no-op returning empty PCM.
+        assert_eq!(
+            ursula_stream_push(
+                stream,
+                ptr::null(),
+                ptr::null(),
+                0,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_OK
+        );
+        assert!(pcm.samples.is_null());
+        assert_eq!(pcm.sample_count, 0);
+        assert_eq!(pcm.sample_rate, sr);
+        assert_eq!(pcm.channels, 1);
+
+        // 3. Push 20 frames across variable chunk sizes and verify bit-exact parity
+        //    with Rust StreamingVocosOwned.
+        let total_frames = 20usize;
+        let full_f0: Vec<f32> = (0..total_frames)
+            .map(|t| 210.0 + 3.5 * (t as f32))
+            .collect();
+        let mut full_mel = vec![0.0f32; n_mels * total_frames];
+        for m in 0..n_mels {
+            for t in 0..total_frames {
+                full_mel[m * total_frames + t] = -5.0 + 0.1 * (m as f32) + 0.02 * (t as f32);
+            }
+        }
+
+        let mut ref_stream = StreamingVocosOwned::new(
+            vocoder_clone,
+            StreamingVocosConfig {
+                left_ctx: 8,
+                right_ctx: 2,
+                carrier_mode: VocoderCarrierMode::Brass,
+                flag_or_mask: FLAG_PHASE_MOD_NOISE,
+                seed: 777,
+                finish: None,
+            },
+        );
+        let mut ffi_pcm_all = Vec::new();
+        let mut ref_pcm_all = Vec::new();
+
+        let chunks = [1usize, 3, 5, 4, 7];
+        let mut offset = 0usize;
+        for &c in &chunks {
+            let mut mel_chunk = vec![0.0f32; n_mels * c];
+            for m in 0..n_mels {
+                for t in 0..c {
+                    mel_chunk[m * c + t] = full_mel[m * total_frames + offset + t];
+                }
+            }
+            let f0_chunk = &full_f0[offset..offset + c];
+            offset += c;
+
+            let mut out = UrsulaPcmBuffer::empty();
+            let rc = ursula_stream_push(
+                stream,
+                mel_chunk.as_ptr(),
+                f0_chunk.as_ptr(),
+                c,
+                &mut out,
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(rc, URSULA_OK, "push err={}", buf_to_string(&err));
+            assert_eq!(out.sample_rate, sr);
+            assert_eq!(out.channels, 1);
+            if out.sample_count > 0 {
+                assert!(!out.samples.is_null());
+                let s = unsafe { std::slice::from_raw_parts(out.samples, out.sample_count) };
+                ffi_pcm_all.extend_from_slice(s);
+            }
+            ursula_engine_free_pcm(&mut out);
+
+            let ref_chunk = ref_stream
+                .push_frames(&mel_chunk, f0_chunk)
+                .expect("ref push");
+            ref_pcm_all.extend(ref_chunk.into_iter().map(clamp_pcm_sample));
+        }
+
+        let mut flush_out = UrsulaPcmBuffer::empty();
+        let rc_flush =
+            ursula_stream_flush(stream, &mut flush_out, err.as_mut_ptr(), err.len());
+        assert_eq!(rc_flush, URSULA_OK, "flush err={}", buf_to_string(&err));
+        if flush_out.sample_count > 0 {
+            let s =
+                unsafe { std::slice::from_raw_parts(flush_out.samples, flush_out.sample_count) };
+            ffi_pcm_all.extend_from_slice(s);
+        }
+        ursula_engine_free_pcm(&mut flush_out);
+
+        let ref_tail = ref_stream.flush().expect("ref flush");
+        ref_pcm_all.extend(ref_tail.into_iter().map(clamp_pcm_sample));
+
+        assert_eq!(ffi_pcm_all.len(), total_frames * hop);
+        assert_eq!(ffi_pcm_all, ref_pcm_all);
+        assert!(ffi_pcm_all
+            .iter()
+            .all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+
+        // Second flush is an empty no-op; pushing after flush returns URSULA_ERR_SYNTH.
+        let mut flush_again = UrsulaPcmBuffer::empty();
+        assert_eq!(
+            ursula_stream_flush(stream, &mut flush_again, err.as_mut_ptr(), err.len()),
+            URSULA_OK
+        );
+        assert_eq!(flush_again.sample_count, 0);
+        assert!(flush_again.samples.is_null());
+
+        let rc_post_flush = ursula_stream_push(
+            stream,
+            dummy_mel.as_ptr(),
+            dummy_f0.as_ptr(),
+            2,
+            &mut pcm,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_post_flush, URSULA_ERR_SYNTH);
+
+        ursula_stream_destroy(stream);
+    }
+
+    fn build_synthetic_svc_engine_handle() -> UrsulaEngineHandle {
+        use crate::nn::{Conv1d, LayerNorm};
+        use crate::svc::{SVC_HOP_LENGTH, SVC_N_FFT, SVC_N_MELS, SVC_SAMPLE_RATE};
+        use crate::vocos::{
+            ConvNeXtBlock, DepthwiseConv1d, Linear, VoxVocosHeader, FLAG_CARRIER_COVERAGE_MASK,
+            FLAG_NOISE_RESIDUAL_WEIGHT, VOCOS_LN_EPS,
+        };
+
+        let mut base = build_synthetic_engine_handle(None);
+        let n_mels = SVC_N_MELS;
+        let dim = 16usize;
+        let hidden_dim = 32usize;
+        let n_fft = SVC_N_FFT;
+        let n_bins = n_fft / 2 + 1;
+        let vh = VoxVocosHeader {
+            n_mels,
+            dim,
+            hidden_dim,
+            n_blocks: 1,
+            dw_kernel: 7,
+            embed_kernel: 7,
+            n_fft,
+            hop_length: SVC_HOP_LENGTH,
+            sample_rate: SVC_SAMPLE_RATE,
+            n_harmonics: 16,
+            in_channels: n_mels + 2,
+            head_out_dim: 4 * n_bins,
+            flags: FLAG_CARRIER_COVERAGE_MASK | FLAG_NOISE_RESIDUAL_WEIGHT,
+            reserved: 0,
+        };
+        let make_ln = |ch: usize| LayerNorm {
+            channels: ch,
+            eps: VOCOS_LN_EPS,
+            weight: vec![1.0; ch],
+            bias: vec![0.0; ch],
+        };
+        let make_lin = |i: usize, o: usize| Linear {
+            in_features: i,
+            out_features: o,
+            weight: vec![0.01; o * i],
+            bias: vec![0.0; o],
+        };
+        let mut head = make_lin(dim, vh.head_out_dim);
+        for b in 0..n_bins {
+            head.bias[b] = -1.5;
+            head.bias[2 * n_bins + b] = -4.5;
+        }
+        base.vocoder = Arc::new(VoxVocosModel {
+            mel_mean: vec![-5.0; n_mels],
+            mel_std: vec![2.0; n_mels],
+            embed_conv: Conv1d {
+                c_in: vh.in_channels,
+                c_out: dim,
+                kernel_size: vh.embed_kernel,
+                stride: 1,
+                padding: vh.embed_kernel / 2,
+                dilation: 1,
+                weight: vec![0.01; dim * vh.in_channels * vh.embed_kernel],
+                bias: vec![0.0; dim],
+            },
+            embed_norm: make_ln(dim),
+            blocks: vec![ConvNeXtBlock {
+                dwconv: DepthwiseConv1d {
+                    channels: dim,
+                    kernel_size: vh.dw_kernel,
+                    padding: vh.dw_kernel / 2,
+                    weight: vec![0.01; dim * vh.dw_kernel],
+                    bias: vec![0.0; dim],
+                },
+                norm: make_ln(dim),
+                pwconv1: make_lin(dim, hidden_dim),
+                pwconv2: make_lin(hidden_dim, dim),
+                gamma: vec![0.1; dim],
+            }],
+            final_norm: make_ln(dim),
+            head,
+            header: vh,
+        });
+        base
+    }
+
+    #[test]
+    fn test_ffi_svc_pcm_guards_and_conversion() {
+        let engine = build_synthetic_svc_engine_handle();
+        let mut err = vec![0 as c_char; 256];
+
+        let sr = 48_000u32;
+        let n_frames = 30usize; // 0.15 s
+        let n_samples = n_frames * crate::svc::SVC_HOP_LENGTH;
+        let input: Vec<f32> = (0..n_samples)
+            .map(|i| {
+                let t = (i as f64) / (sr as f64);
+                let mut acc = 0.0;
+                for h in 1..=6 {
+                    acc += (std::f64::consts::TAU * 220.0 * (h as f64) * t).sin() / (h as f64);
+                }
+                (0.28 * acc) as f32
+            })
+            .collect();
+
+        // 1. NULL & argument validation guards.
+        assert_eq!(
+            ursula_svc_pcm(
+                &engine,
+                input.as_ptr(),
+                input.len(),
+                sr,
+                0.0,
+                0.0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                42,
+                ptr::null_mut(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+
+        let mut pcm = UrsulaPcmBuffer {
+            samples: ptr::NonNull::dangling().as_ptr(),
+            sample_count: 12,
+            sample_rate: 44_100,
+            channels: 2,
+        };
+        assert_eq!(
+            ursula_svc_pcm(
+                ptr::null(),
+                input.as_ptr(),
+                input.len(),
+                sr,
+                0.0,
+                0.0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                42,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        assert!(pcm.samples.is_null() && pcm.sample_count == 0);
+
+        assert_eq!(
+            ursula_svc_pcm(
+                &engine,
+                ptr::null(),
+                input.len(),
+                sr,
+                0.0,
+                0.0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                42,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        assert_eq!(
+            ursula_svc_pcm(
+                &engine,
+                input.as_ptr(),
+                0,
+                sr,
+                0.0,
+                0.0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                42,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ursula_svc_pcm(
+                &engine,
+                input.as_ptr(),
+                input.len(),
+                0,
+                0.0,
+                0.0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                42,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ursula_svc_pcm(
+                &engine,
+                input.as_ptr(),
+                input.len(),
+                sr,
+                f32::NAN,
+                0.0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                42,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+
+        let bad_carrier = CString::new("kazoo").unwrap();
+        assert_eq!(
+            ursula_svc_pcm(
+                &engine,
+                input.as_ptr(),
+                input.len(),
+                sr,
+                0.0,
+                0.0,
+                bad_carrier.as_ptr(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                42,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        let bad_phys = CString::new("not_a_preset").unwrap();
+        assert_eq!(
+            ursula_svc_pcm(
+                &engine,
+                input.as_ptr(),
+                input.len(),
+                sr,
+                0.0,
+                0.0,
+                ptr::null(),
+                0,
+                bad_phys.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                42,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+
+        // 2. Neutral hum-to-sing conversion.
+        let mut pcm_base = UrsulaPcmBuffer::empty();
+        let rc_base = ursula_svc_pcm(
+            &engine,
+            input.as_ptr(),
+            input.len(),
+            sr,
+            0.0,
+            0.0,
+            ptr::null(),
+            0,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            42,
+            &mut pcm_base,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_base, URSULA_OK, "svc base err={}", buf_to_string(&err));
+        assert_eq!(pcm_base.channels, 1);
+        assert_eq!(pcm_base.sample_rate, 48_000);
+        assert_eq!(pcm_base.sample_count, n_samples);
+        assert!(!pcm_base.samples.is_null());
+
+        // 3. Hum-to-instrument conversion with pitch/formant shift + brass carrier + phase_mod_noise + physics + prompt.
+        let carrier_brass = CString::new("brass").unwrap();
+        let phys_silk = CString::new("vocal_silk").unwrap();
+        let prompt_bright = CString::new("bright").unwrap();
+        let mut pcm_brass = UrsulaPcmBuffer::empty();
+        let rc_brass = ursula_svc_pcm(
+            &engine,
+            input.as_ptr(),
+            input.len(),
+            sr,
+            5.0,
+            2.0,
+            carrier_brass.as_ptr(),
+            1,
+            phys_silk.as_ptr(),
+            ptr::null(),
+            prompt_bright.as_ptr(),
+            123,
+            &mut pcm_brass,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_brass, URSULA_OK, "svc brass err={}", buf_to_string(&err));
+        assert_eq!(pcm_brass.channels, 1);
+        assert_eq!(pcm_brass.sample_rate, 48_000);
+        assert_eq!(pcm_brass.sample_count, n_samples);
+
+        let base_s = unsafe { std::slice::from_raw_parts(pcm_base.samples, pcm_base.sample_count) };
+        let brass_s =
+            unsafe { std::slice::from_raw_parts(pcm_brass.samples, pcm_brass.sample_count) };
+        assert!(base_s.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+        assert!(brass_s.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+        let max_diff = base_s
+            .iter()
+            .zip(brass_s.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-4,
+            "pitched brass SVC output must differ from neutral baseline (max_diff={max_diff})"
+        );
+
+        ursula_engine_free_pcm(&mut pcm_base);
+        ursula_engine_free_pcm(&mut pcm_brass);
+    }
+
+    #[test]
+    fn test_ffi_synthesize_pcm_v2_morph_guards_parity_and_xy_glide() {
+        use crate::g2p::phoneme_to_id;
+
+        // Frozen ABI size invariant.
+        assert_eq!(std::mem::size_of::<UrsulaSynthOptions>(), 160);
+
+        // Give anchor vowels distinct embeddings so 2D bilinear XY morphing produces measurable deltas.
+        let mut engine = build_synthetic_engine_handle(None);
+        let ph_dim = engine.flow.header.ph_dim;
+        for (ph, vec_vals) in [
+            ("aa", [1.0f32, -0.5, 0.25, -0.75]),
+            ("iy", [-1.0f32, 0.8, -0.4, 0.9]),
+            ("eh", [0.4f32, 1.0, -0.9, 0.2]),
+            ("uw", [-0.6f32, -0.9, 1.0, 0.6]),
+        ] {
+            if let Some(id) = phoneme_to_id(ph) {
+                let start = id * ph_dim;
+                engine.flow.phoneme_emb[start..start + ph_dim].copy_from_slice(&vec_vals);
+            }
+        }
+        for (i, w) in engine.flow.in_proj.weight.iter_mut().enumerate() {
+            *w = if i % 2 == 0 { 0.25 } else { -0.2 };
+        }
+        for (i, w) in engine.flow.base_mel_head.weight.iter_mut().enumerate() {
+            *w = if i % 3 == 0 { 0.3 } else { -0.15 };
+        }
+        // With uniform weights the fixture is unvoiced and its vocoder phase is all zeros
+        // (silence, up to rounding): voice every frame and give it a constant phase.
+        engine.flow.pros_head.bias[2] = 1.0;
+        let vocoder = Arc::get_mut(&mut engine.vocoder).expect("fresh engine owns its vocoder");
+        let n_bins = vocoder.header.n_bins();
+        vocoder.head.bias[2 * n_bins..3 * n_bins].fill(1.0);
+
+        let mut err = vec![0 as c_char; 256];
+        let mut pcm = UrsulaPcmBuffer::empty();
+        let vowel_aa = CString::new("aa").unwrap();
+        let opts = UrsulaSynthOptions {
+            mode: URSULA_MODE_PLAY_NOTE,
+            vowel: vowel_aa.as_ptr(),
+            midi_note: 60.0,
+            dur_sec: 0.20,
+            seed: 42,
+            ..UrsulaSynthOptions::default()
+        };
+
+        // 1. NULL & non-finite guards.
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2_morph(
+                &engine,
+                &opts,
+                0,
+                0.0,
+                0.0,
+                0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                ptr::null_mut(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2_morph(
+                ptr::null(),
+                &opts,
+                0,
+                0.0,
+                0.0,
+                0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2_morph(
+                &engine,
+                &opts,
+                1,
+                f32::NAN,
+                0.0,
+                0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2_morph(
+                &engine,
+                &opts,
+                1,
+                0.0,
+                0.0,
+                1,
+                0.5,
+                f32::INFINITY,
+                1.0,
+                0.0,
+                0.0,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2_morph(
+                &engine,
+                &opts,
+                0,
+                0.0,
+                0.0,
+                0,
+                0.0,
+                0.0,
+                f32::NAN,
+                0.0,
+                0.0,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2_morph(
+                &engine,
+                &opts,
+                0,
+                0.0,
+                0.0,
+                0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                f32::NEG_INFINITY,
+                &mut pcm,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+
+        // 2. Zero-morph matches ursula_engine_synthesize_pcm_v2 bit-for-bit.
+        let mut pcm_v2 = UrsulaPcmBuffer::empty();
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2(
+                &engine,
+                &opts,
+                &mut pcm_v2,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_OK
+        );
+        let mut pcm_nomorph = UrsulaPcmBuffer::empty();
+        assert_eq!(
+            ursula_engine_synthesize_pcm_v2_morph(
+                &engine,
+                &opts,
+                0,
+                0.0,
+                0.0,
+                0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                &mut pcm_nomorph,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            URSULA_OK
+        );
+        assert_eq!(pcm_v2.sample_count, pcm_nomorph.sample_count);
+        let s_v2 = unsafe { std::slice::from_raw_parts(pcm_v2.samples, pcm_v2.sample_count) };
+        let s_nm =
+            unsafe { std::slice::from_raw_parts(pcm_nomorph.samples, pcm_nomorph.sample_count) };
+        assert_eq!(s_v2, s_nm, "zero-morph must match v2 bit-for-bit");
+
+        // 3. 2D XY vowel glide (0,0)->(1,1) + pitch-bend 0->+200 cents alters output cleanly.
+        let mut pcm_morph = UrsulaPcmBuffer::empty();
+        let rc_morph = ursula_engine_synthesize_pcm_v2_morph(
+            &engine,
+            &opts,
+            1,
+            0.0,
+            0.0,
+            1,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            200.0,
+            &mut pcm_morph,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_morph, URSULA_OK, "morph err={}", buf_to_string(&err));
+        assert_eq!(pcm_morph.channels, 1);
+        assert_eq!(pcm_morph.sample_count, pcm_v2.sample_count);
+        let s_m =
+            unsafe { std::slice::from_raw_parts(pcm_morph.samples, pcm_morph.sample_count) };
+        assert!(s_m.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+        let morph_diff = s_v2
+            .iter()
+            .zip(s_m.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            morph_diff > 1e-5,
+            "XY vowel glide + pitch-bend must alter synthesized PCM (diff={morph_diff})"
+        );
+
+        // 4. Stereo double_track with continuous morph also succeeds cleanly.
+        let opts_stereo = UrsulaSynthOptions {
+            double_track: 1,
+            ..opts
+        };
+        let mut pcm_morph_st = UrsulaPcmBuffer::empty();
+        let rc_st = ursula_engine_synthesize_pcm_v2_morph(
+            &engine,
+            &opts_stereo,
+            1,
+            0.2,
+            0.8,
+            1,
+            0.9,
+            0.1,
+            0.75,
+            -100.0,
+            100.0,
+            &mut pcm_morph_st,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_st, URSULA_OK, "stereo morph err={}", buf_to_string(&err));
+        assert_eq!(pcm_morph_st.channels, 2);
+        assert!(pcm_morph_st.sample_count > 0 && pcm_morph_st.sample_count % 2 == 0);
+
+        ursula_engine_free_pcm(&mut pcm_v2);
+        ursula_engine_free_pcm(&mut pcm_nomorph);
+        ursula_engine_free_pcm(&mut pcm_morph);
+        ursula_engine_free_pcm(&mut pcm_morph_st);
+    }
+
+    #[test]
+    fn test_ffi_pcm_to_wav16_guards_probe_and_exact_riff_parity() {
+        let samples = [
+            -1.5f32,
+            -1.0,
+            -0.5,
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let sr = 48_000u32;
+        let channels = 2u32;
+        let expected_size = 44 + samples.len() * 2;
+        let mut written = 999usize;
+
+        // 1. Null & invalid argument guards.
+        assert_eq!(
+            ursula_pcm_to_wav16(
+                samples.as_ptr(),
+                samples.len(),
+                sr,
+                channels,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        assert_eq!(
+            ursula_pcm_to_wav16(
+                samples.as_ptr(),
+                samples.len(),
+                0,
+                channels,
+                ptr::null_mut(),
+                0,
+                &mut written,
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert_eq!(written, 0);
+        assert_eq!(
+            ursula_pcm_to_wav16(
+                samples.as_ptr(),
+                samples.len(),
+                sr,
+                0,
+                ptr::null_mut(),
+                0,
+                &mut written,
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ursula_pcm_to_wav16(
+                samples.as_ptr(),
+                samples.len() - 1, // odd sample count for stereo
+                sr,
+                2,
+                ptr::null_mut(),
+                0,
+                &mut written,
+            ),
+            URSULA_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ursula_pcm_to_wav16(
+                ptr::null(),
+                samples.len(),
+                sr,
+                channels,
+                ptr::null_mut(),
+                0,
+                &mut written,
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+
+        // 2. Size probe with NULL out_bytes -> URSULA_ERR_BUFFER_TOO_SMALL + *out_written == needed.
+        assert_eq!(
+            ursula_pcm_to_wav16(
+                samples.as_ptr(),
+                samples.len(),
+                sr,
+                channels,
+                ptr::null_mut(),
+                0,
+                &mut written,
+            ),
+            URSULA_ERR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(written, expected_size);
+
+        // Undersized non-null buffer -> URSULA_ERR_BUFFER_TOO_SMALL without touching bytes.
+        let mut small = vec![0xAAu8; expected_size - 1];
+        written = 0;
+        assert_eq!(
+            ursula_pcm_to_wav16(
+                samples.as_ptr(),
+                samples.len(),
+                sr,
+                channels,
+                small.as_mut_ptr(),
+                small.len(),
+                &mut written,
+            ),
+            URSULA_ERR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(written, expected_size);
+        assert!(small.iter().all(|&b| b == 0xAA));
+
+        // 3. Empty 0-sample WAV (samples == NULL, sample_count == 0) writes valid 44-byte header.
+        let mut empty_wav = vec![0u8; 44];
+        written = 0;
+        assert_eq!(
+            ursula_pcm_to_wav16(
+                ptr::null(),
+                0,
+                sr,
+                1,
+                empty_wav.as_mut_ptr(),
+                empty_wav.len(),
+                &mut written,
+            ),
+            URSULA_OK
+        );
+        assert_eq!(written, 44);
+        assert_eq!(&empty_wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(empty_wav[4..8].try_into().unwrap()), 36);
+        assert_eq!(&empty_wav[8..12], b"WAVE");
+        assert_eq!(&empty_wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(empty_wav[40..44].try_into().unwrap()), 0);
+
+        // 4. Full encode matches wav.rs::write_wav_format(..., WavFormat::Pcm16) byte-for-byte!
+        let mut wav_buf = vec![0u8; expected_size];
+        written = 0;
+        assert_eq!(
+            ursula_pcm_to_wav16(
+                samples.as_ptr(),
+                samples.len(),
+                sr,
+                channels,
+                wav_buf.as_mut_ptr(),
+                wav_buf.len(),
+                &mut written,
+            ),
+            URSULA_OK
+        );
+        assert_eq!(written, expected_size);
+
+        // Explicit RIFF/WAVE header verification.
+        assert_eq!(&wav_buf[0..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(wav_buf[4..8].try_into().unwrap()),
+            (36 + samples.len() * 2) as u32
+        );
+        assert_eq!(&wav_buf[8..12], b"WAVE");
+        assert_eq!(&wav_buf[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(wav_buf[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(wav_buf[20..22].try_into().unwrap()), 1); // PCM
+        assert_eq!(u16::from_le_bytes(wav_buf[22..24].try_into().unwrap()), 2); // stereo
+        assert_eq!(u32::from_le_bytes(wav_buf[24..28].try_into().unwrap()), sr);
+        assert_eq!(
+            u32::from_le_bytes(wav_buf[28..32].try_into().unwrap()),
+            sr * 4
+        ); // byte_rate
+        assert_eq!(u16::from_le_bytes(wav_buf[32..34].try_into().unwrap()), 4); // block_align
+        assert_eq!(u16::from_le_bytes(wav_buf[34..36].try_into().unwrap()), 16); // bits_per_sample
+        assert_eq!(&wav_buf[36..40], b"data");
+        assert_eq!(
+            u32::from_le_bytes(wav_buf[40..44].try_into().unwrap()),
+            (samples.len() * 2) as u32
+        );
+
+        let tmp_wav = std::env::temp_dir().join(format!(
+            "ursula_ffi_wav16_parity_{}.wav",
+            std::process::id()
+        ));
+        crate::wav::write_wav_format(&tmp_wav, &samples, channels as u16, sr, WavFormat::Pcm16)
+            .expect("write reference wav");
+        let ref_bytes = fs::read(&tmp_wav).expect("read reference wav");
+        let _ = fs::remove_file(&tmp_wav);
+        assert_eq!(
+            wav_buf, ref_bytes,
+            "ursula_pcm_to_wav16 must match wav.rs PCM16 output byte-for-byte"
+        );
     }
 }
