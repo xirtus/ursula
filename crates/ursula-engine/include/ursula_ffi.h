@@ -11,6 +11,9 @@ extern "C" {
 /** Opaque handle holding preloaded VOXFLOW2 + VOXVOC01/VOXVOC02 weights and caches in RAM. */
 typedef struct UrsulaEngineHandle UrsulaEngineHandle;
 
+/** Opaque thread-safe handle holding an owned phase-continuous streaming HNM-Vocos session. */
+typedef struct UrsulaStreamHandle UrsulaStreamHandle;
+
 /** Owned interleaved f32 PCM audio buffer returned by ursula_engine_sing_pcm() / ursula_engine_play_note_pcm() / ursula_engine_synthesize_pcm_v2(). */
 typedef struct {
     float* samples;       /* interleaved f32 PCM in [-1.0, 1.0] */
@@ -261,6 +264,151 @@ int32_t ursula_engine_synthesize_pcm_v2(
     UrsulaPcmBuffer* out_pcm,
     char* err_buf,
     size_t err_cap
+);
+
+/**
+ * Additive continuous 2D XY vowel morphing + linear pitch-bend variant of
+ * ursula_engine_synthesize_pcm_v2() (0.0 ms model reload, UrsulaSynthOptions layout
+ * 100% unchanged).
+ *
+ * - has_vowel_xy != 0 enables 2D bilinear vowel coordinate (vx0, vy0) clamped to [0, 1]^2.
+ * - has_vowel_xy_end != 0 enables glide end coordinate (vx1, vy1) clamped to [0, 1]^2.
+ * - vowel_xy_mix controls blend [0, 1] with score phoneme embeddings.
+ * - pitch_bend_start_cents / pitch_bend_end_cents ramp linearly across voiced frames
+ *   (clamped to [-3600, 3600] cents).
+ *
+ * Always release successful buffers with ursula_engine_free_pcm().
+ *
+ * Returns URSULA_OK (0) on success, or a negative error code with details in err_buf.
+ */
+int32_t ursula_engine_synthesize_pcm_v2_morph(
+    const UrsulaEngineHandle* handle,
+    const UrsulaSynthOptions* opts,
+    int32_t has_vowel_xy,
+    float vx0,
+    float vy0,
+    int32_t has_vowel_xy_end,
+    float vx1,
+    float vy1,
+    float vowel_xy_mix,
+    float pitch_bend_start_cents,
+    float pitch_bend_end_cents,
+    UrsulaPcmBuffer* out_pcm,
+    char* err_buf,
+    size_t err_cap
+);
+
+/**
+ * Creates a phase-continuous, chunked overlap-add streaming HNM-Vocos session backed by
+ * an Arc-cloned reference to the preloaded vocoder weights (remains valid even if handle
+ * is destroyed afterwards).
+ *
+ * carrier_mode may be NULL, "", "default", "flat", "lf", "brass", "bowed", or "reed".
+ * phase_mod_noise != 0 enables FLAG_PHASE_MOD_NOISE.
+ *
+ * Returns a non-NULL handle on success, or NULL on error (writing a NUL-terminated
+ * message into err_buf when err_buf != NULL && err_cap > 0).
+ * Free the returned handle with ursula_stream_destroy().
+ */
+UrsulaStreamHandle* ursula_stream_create(
+    const UrsulaEngineHandle* handle,
+    uint32_t left_ctx,
+    uint32_t right_ctx,
+    const char* carrier_mode,
+    int32_t phase_mod_noise,
+    uint64_t seed,
+    char* err_buf,
+    size_t err_cap
+);
+
+/**
+ * Pushes n_frames of channel-major log-Mel features mel_cm [n_mels * n_frames] and
+ * frame-rate f0_hz [n_frames] into the streaming vocoder and writes newly finalized
+ * mono f32 PCM samples into out_pcm (samples may be NULL with sample_count == 0 while
+ * buffering right_ctx lookahead).
+ *
+ * Always release out_pcm with ursula_engine_free_pcm().
+ *
+ * Returns URSULA_OK (0) on success, or a negative error code with details in err_buf.
+ */
+int32_t ursula_stream_push(
+    UrsulaStreamHandle* stream,
+    const float* mel_cm,
+    const float* f0_hz,
+    size_t n_frames,
+    UrsulaPcmBuffer* out_pcm,
+    char* err_buf,
+    size_t err_cap
+);
+
+/**
+ * Flushes all buffered right_ctx lookahead frames and the iSTFT overlap-add tail from
+ * the streaming vocoder, writing remaining mono f32 PCM samples into out_pcm.
+ *
+ * Always release out_pcm with ursula_engine_free_pcm().
+ *
+ * Returns URSULA_OK (0) on success, or a negative error code with details in err_buf.
+ */
+int32_t ursula_stream_flush(
+    UrsulaStreamHandle* stream,
+    UrsulaPcmBuffer* out_pcm,
+    char* err_buf,
+    size_t err_cap
+);
+
+/**
+ * Destroys an UrsulaStreamHandle created by ursula_stream_create().
+ * Passing NULL is a safe no-op.
+ */
+void ursula_stream_destroy(UrsulaStreamHandle* stream);
+
+/**
+ * Zero-disk in-RAM hum-to-sing / voice-to-voice / hum-to-instrument (SVC) conversion
+ * through the preloaded 80-mel 48 kHz HNM-Vocos vocoder.
+ *
+ * Optional C-string parameters (carrier_mode, physics_preset, shell_path, prompt) may be
+ * NULL or "". Writes mono f32 PCM in [-1.0, 1.0] into out_pcm (zeroed on error).
+ * Always release successful buffers with ursula_engine_free_pcm().
+ *
+ * Returns URSULA_OK (0) on success, or a negative error code with details in err_buf.
+ */
+int32_t ursula_svc_pcm(
+    const UrsulaEngineHandle* handle,
+    const float* input_samples,
+    size_t input_count,
+    uint32_t input_sr,
+    float pitch_shift_st,
+    float formant_shift_st,
+    const char* carrier_mode,
+    int32_t phase_mod_noise,
+    const char* physics_preset,
+    const char* shell_path,
+    const char* prompt,
+    uint64_t seed,
+    UrsulaPcmBuffer* out_pcm,
+    char* err_buf,
+    size_t err_cap
+);
+
+/**
+ * Zero-allocation, sub-millisecond in-RAM RIFF/WAVE PCM16 encoder (exact 44-byte header +
+ * clamped little-endian i16 sample encoding matching wav.rs).
+ *
+ * Writes the exact required size (44 + sample_count * 2) into *out_written on valid inputs.
+ * If out_bytes == NULL or out_cap < needed, sets *out_written = needed and returns
+ * URSULA_ERR_BUFFER_TOO_SMALL (-7) cleanly (size-probe pattern).
+ *
+ * Returns URSULA_OK (0) on success, URSULA_ERR_BUFFER_TOO_SMALL (-7) on size probe or
+ * insufficient capacity, or another negative error code on invalid arguments.
+ */
+int32_t ursula_pcm_to_wav16(
+    const float* samples,
+    size_t sample_count,
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint8_t* out_bytes,
+    size_t out_cap,
+    size_t* out_written
 );
 
 /**

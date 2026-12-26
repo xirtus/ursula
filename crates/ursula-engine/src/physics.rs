@@ -958,9 +958,9 @@ impl PhysicsSculptParams {
             preset_name: "vocal_silk".to_string(),
             piriform_hz: 4650.0,
             piriform_q: 3.8,
-            piriform_db: -6.0,
-            lip_air: 0.18,
-            breath_floor: 0.012,
+            piriform_db: -2.8,
+            lip_air: 0.0,
+            breath_floor: 0.003,
             limiter_ceiling: 0.95,
             bypass: false,
             seed: 42,
@@ -972,9 +972,9 @@ impl PhysicsSculptParams {
             preset_name: "operatic_ring".to_string(),
             piriform_hz: 4600.0,
             piriform_q: 4.0,
-            piriform_db: -10.5,
-            lip_air: 0.30,
-            breath_floor: 0.008,
+            piriform_db: -6.0,
+            lip_air: 0.0,
+            breath_floor: 0.002,
             limiter_ceiling: 0.95,
             bypass: false,
             seed: 42,
@@ -986,9 +986,9 @@ impl PhysicsSculptParams {
             preset_name: "breathy_intimate".to_string(),
             piriform_hz: 4720.0,
             piriform_q: 3.6,
-            piriform_db: -4.5,
-            lip_air: 0.12,
-            breath_floor: 0.032,
+            piriform_db: -2.2,
+            lip_air: 0.0,
+            breath_floor: 0.008,
             limiter_ceiling: 0.94,
             bypass: false,
             seed: 42,
@@ -1384,5 +1384,39 @@ mod tests {
         let st_d = apply_physics_sculpt_with_stats(&mut dirty, sr, &silk);
         assert_eq!(st_d.sanitized_samples, 3);
         assert!(dirty.iter().all(|&s| s.is_finite() && s.abs() <= silk.limiter_ceiling + 1e-5));
+    }
+
+    #[test]
+    fn test_vocal_presets_zero_double_lip_radiation_screech() {
+        // Reference-synth and mic-trained neural vocoder outputs already contain natural lip radiation.
+        // Stacking LipRadiationFilter on top caused +12.2 dB HF screech on operatic_ring.
+        let sr = 48_000u32;
+        let n = 4800usize;
+        let hi_tone: Vec<f32> = (0..n)
+            .map(|i| 0.25 * (TAU * 12_000.0 * i as f64 / sr as f64).sin() as f32)
+            .collect();
+        let in_db = tone_rms_db(&hi_tone[1200..], sr, 12_000.0);
+
+        for name in ["vocal_silk", "operatic_ring", "breathy_intimate"] {
+            let p = PhysicsSculptParams::from_preset(name).unwrap();
+            assert!(
+                p.lip_air <= 1e-6,
+                "vocal preset {name} must not double-apply LipRadiationFilter (lip_air={})",
+                p.lip_air
+            );
+            assert!(
+                p.breath_floor <= 0.01,
+                "vocal preset {name} breath_floor={} risks WHITE_HISS_OVERSHOOT",
+                p.breath_floor
+            );
+            let mut buf = hi_tone.clone();
+            apply_physics_sculpt(&mut buf, sr, &p);
+            let out_db = tone_rms_db(&buf[1200..], sr, 12_000.0);
+            assert!(
+                out_db - in_db <= 1.0,
+                "vocal preset {name} boosted 12 kHz by {:+.2} dB (must stay <= +1.0 dB)",
+                out_db - in_db
+            );
+        }
     }
 }

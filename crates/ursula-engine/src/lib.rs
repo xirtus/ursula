@@ -15,10 +15,10 @@ pub mod nn;
 pub mod nsf;
 pub mod oscore;
 pub mod osing;
-pub mod perform;
 pub mod physics;
 pub mod presets;
 pub mod shell;
+pub mod svc;
 pub mod synth_dsp;
 pub mod verify;
 pub mod vocos;
@@ -785,7 +785,6 @@ mod tests {
             ref_in,
             ref_blocks,
             ref_out,
-            performer: None,
         }
     }
 
