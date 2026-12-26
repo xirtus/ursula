@@ -35,6 +35,7 @@ use crate::flow::{
 };
 use crate::g2p::{is_pause_id, is_vowel_id, phoneme_to_id, PH_BR, PH_SIL};
 use crate::nn::{linear_frame_major_f32, silu_inplace, Conv1d, DilatedResBlock, LayerNorm, Rng};
+use crate::perform::{Performer, URSPERF1_MAGIC};
 use crate::vocos::{gelu_tanh, DepthwiseConv1d, Linear};
 
 pub const VOXFLOW2_MAGIC: &[u8; 8] = b"VOXFLOW2";
@@ -479,6 +480,8 @@ pub struct VoxFlow2Model {
     pub ref_in: Conv1d,                   // ref_in_dim -> ref_ch, k=1
     pub ref_blocks: Vec<DilatedResBlock>, // 4 x DilatedResBlock(ref_ch, k=5, d=[1,2,4,1])
     pub ref_out: Conv1d,                  // ref_ch -> n_mels, k=1
+    /// Optional `URSPERF1` section: sings a take instead of the average (see `perform.rs`).
+    pub performer: Option<Box<Performer>>,
 }
 
 impl VoxFlow2Model {
@@ -589,7 +592,8 @@ impl VoxFlow2Model {
         }
         let ref_out = Conv1d::read(data, &mut cur, header.ref_ch, header.n_mels, 1, 1, 0, 1)?;
 
-        if cur != data.len() {
+        let has_performer = data[cur..].starts_with(URSPERF1_MAGIC);
+        if cur != data.len() && !has_performer {
             return Err(format!(
                 "VOXFLOW2 trailing bytes: parsed {} bytes, file has {} bytes",
                 cur,
@@ -597,7 +601,7 @@ impl VoxFlow2Model {
             ));
         }
 
-        Ok(Self {
+        let mut model = Self {
             header,
             mel_mean,
             mel_std,
@@ -615,7 +619,20 @@ impl VoxFlow2Model {
             ref_in,
             ref_blocks,
             ref_out,
-        })
+            performer: None,
+        };
+        if has_performer {
+            let performer = Performer::read(data, &mut cur, &model)?;
+            if cur != data.len() {
+                return Err(format!(
+                    "URSPERF1 trailing bytes: parsed {} bytes, file has {} bytes",
+                    cur,
+                    data.len()
+                ));
+            }
+            model.performer = Some(Box::new(performer));
+        }
+        Ok(model)
     }
 
     /// Serialize this model to exact `VOXFLOW2` binary format.
@@ -669,6 +686,9 @@ impl VoxFlow2Model {
             blk.write(&mut out);
         }
         self.ref_out.write(&mut out);
+        if let Some(p) = &self.performer {
+            p.write(&mut out);
+        }
 
         out
     }
@@ -725,7 +745,7 @@ impl VoxFlow2Model {
     }
 
     #[inline]
-    fn phoneme_slice(&self, ph_id: usize) -> &[f32] {
+    pub(crate) fn phoneme_slice(&self, ph_id: usize) -> &[f32] {
         let id = ph_id.min(self.header.n_phonemes.saturating_sub(1));
         let d = self.header.ph_dim;
         &self.phoneme_emb[id * d..(id + 1) * d]
@@ -826,8 +846,6 @@ impl VoxFlow2Model {
         }
 
         let d_model = self.header.d_model;
-        let n_heads = self.header.n_heads;
-        let head_dim = self.header.head_dim();
         let n_mels = self.header.n_mels;
 
         if let Some(x0) = x0_override {
@@ -842,64 +860,7 @@ impl VoxFlow2Model {
             }
         }
 
-        // Fetch (or lazily build + cache) oc8-packed Conformer linear weights keyed by exact weight fingerprint.
-        let conformer_pack = get_or_build_conformer_pack(self);
-
-        // 1. Conformer Input projection + LayerNorm: [T, cond_in_dim] -> [T, d_model]
-        let mut h = vec![0.0f32; n_frames * d_model];
-        linear_frame_major_packed_parallel(
-            &conformer_pack.in_proj,
-            &self.in_proj.bias,
-            frame_feats,
-            n_frames,
-            &mut h,
-        );
-        layer_norm_frame_major_inplace(&self.in_norm, &mut h, n_frames);
-
-        // 2. Precompute RoPE sin/cos tables (theta = 10000.0) and run n_layers ConformerBlocks
-        let (rope_cos, rope_sin) = precompute_rope(n_frames, head_dim, FLOW2_ROPE_THETA);
-        let mut scratch = ConformerScratch::new(n_frames, d_model, n_heads, self.header.ff_dim);
-        for (idx, layer) in self.layers.iter().enumerate() {
-            layer.forward_inplace(
-                &conformer_pack.layers[idx],
-                &mut h,
-                n_frames,
-                n_heads,
-                &rope_cos,
-                &rope_sin,
-                &mut scratch,
-            );
-        }
-
-        // 3. Final encoder LayerNorm -> Prosody Head -> Base-Mel Head
-        layer_norm_frame_major_inplace(&self.enc_norm, &mut h, n_frames);
-        let enc_h = h; // [T, d_model]
-
-        let mut pros_tm = vec![0.0f32; n_frames * PROS_DIM];
-        linear_frame_major_packed_parallel(
-            &conformer_pack.pros_head,
-            &self.pros_head.bias,
-            &enc_h,
-            n_frames,
-            &mut pros_tm,
-        );
-
-        // Concatenate [enc_h, pros_tm] per frame -> [T, d_model + 3]
-        let base_in_dim = d_model + PROS_DIM;
-        let mut base_in = vec![0.0f32; n_frames * base_in_dim];
-        for t in 0..n_frames {
-            let dst = &mut base_in[t * base_in_dim..(t + 1) * base_in_dim];
-            dst[0..d_model].copy_from_slice(&enc_h[t * d_model..(t + 1) * d_model]);
-            dst[d_model..base_in_dim].copy_from_slice(&pros_tm[t * PROS_DIM..(t + 1) * PROS_DIM]);
-        }
-        let mut base_mel_tm = vec![0.0f32; n_frames * n_mels];
-        linear_frame_major_packed_parallel(
-            &conformer_pack.base_mel_head,
-            &self.base_mel_head.bias,
-            &base_in,
-            n_frames,
-            &mut base_mel_tm,
-        );
+        let (enc_h, pros_tm, base_mel_tm) = self.encode_frame_major(frame_feats, n_frames);
 
         // Transpose prosody [3, T] for FlowOutput and prosody_to_f0
         let prosody = transpose_frame_to_channel(&pros_tm, n_frames, PROS_DIM);
@@ -996,6 +957,79 @@ impl VoxFlow2Model {
             prosody,
             dur_scales: Vec::new(),
         })
+    }
+
+    /// Run the Conformer trunk and its two heads on frame-major conditioning.
+    /// Returns frame-major `(enc_h [T, d_model], prosody [T, 3], normalized base mel [T, n_mels])`.
+    pub(crate) fn encode_frame_major(
+        &self,
+        frame_feats: &[f32],
+        n_frames: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let d_model = self.header.d_model;
+        let n_heads = self.header.n_heads;
+        let head_dim = self.header.head_dim();
+        let n_mels = self.header.n_mels;
+
+        // Fetch (or lazily build + cache) oc8-packed Conformer linear weights keyed by exact weight fingerprint.
+        let conformer_pack = get_or_build_conformer_pack(self);
+
+        // 1. Conformer Input projection + LayerNorm: [T, cond_in_dim] -> [T, d_model]
+        let mut h = vec![0.0f32; n_frames * d_model];
+        linear_frame_major_packed_parallel(
+            &conformer_pack.in_proj,
+            &self.in_proj.bias,
+            frame_feats,
+            n_frames,
+            &mut h,
+        );
+        layer_norm_frame_major_inplace(&self.in_norm, &mut h, n_frames);
+
+        // 2. Precompute RoPE sin/cos tables (theta = 10000.0) and run n_layers ConformerBlocks
+        let (rope_cos, rope_sin) = precompute_rope(n_frames, head_dim, FLOW2_ROPE_THETA);
+        let mut scratch = ConformerScratch::new(n_frames, d_model, n_heads, self.header.ff_dim);
+        for (idx, layer) in self.layers.iter().enumerate() {
+            layer.forward_inplace(
+                &conformer_pack.layers[idx],
+                &mut h,
+                n_frames,
+                n_heads,
+                &rope_cos,
+                &rope_sin,
+                &mut scratch,
+            );
+        }
+
+        // 3. Final encoder LayerNorm -> Prosody Head -> Base-Mel Head
+        layer_norm_frame_major_inplace(&self.enc_norm, &mut h, n_frames);
+        let enc_h = h; // [T, d_model]
+
+        let mut pros_tm = vec![0.0f32; n_frames * PROS_DIM];
+        linear_frame_major_packed_parallel(
+            &conformer_pack.pros_head,
+            &self.pros_head.bias,
+            &enc_h,
+            n_frames,
+            &mut pros_tm,
+        );
+
+        // Concatenate [enc_h, pros_tm] per frame -> [T, d_model + 3]
+        let base_in_dim = d_model + PROS_DIM;
+        let mut base_in = vec![0.0f32; n_frames * base_in_dim];
+        for t in 0..n_frames {
+            let dst = &mut base_in[t * base_in_dim..(t + 1) * base_in_dim];
+            dst[0..d_model].copy_from_slice(&enc_h[t * d_model..(t + 1) * d_model]);
+            dst[d_model..base_in_dim].copy_from_slice(&pros_tm[t * PROS_DIM..(t + 1) * PROS_DIM]);
+        }
+        let mut base_mel_tm = vec![0.0f32; n_frames * n_mels];
+        linear_frame_major_packed_parallel(
+            &conformer_pack.base_mel_head,
+            &self.base_mel_head.bias,
+            &base_in,
+            n_frames,
+            &mut base_mel_tm,
+        );
+        (enc_h, pros_tm, base_mel_tm)
     }
 
     #[inline]
@@ -1097,6 +1131,9 @@ impl VoxFlow2Model {
     ) -> Result<FlowOutput, String> {
         if score.is_empty() {
             return Err("score must contain at least one phoneme".to_string());
+        }
+        if let Some(performer) = &self.performer {
+            return self.perform_score(performer, score, params);
         }
         let n_ph = score.len();
         let ph_dim = self.header.ph_dim;
@@ -3428,6 +3465,7 @@ mod tests {
             ref_in,
             ref_blocks,
             ref_out,
+            performer: None,
         };
 
         let score = build_play_note_score("aa", 64.0, 0.15).expect("play_note score");
@@ -3718,6 +3756,7 @@ mod tests {
                 })
                 .collect(),
             ref_out: mk_conv(&mut rng, header.ref_ch, header.n_mels, 1, 1),
+            performer: None,
             header,
         };
 

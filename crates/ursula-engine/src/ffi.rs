@@ -2190,6 +2190,7 @@ mod tests {
             ref_in: make_conv(fh.ref_in_dim(), fh.ref_ch, 1, 1),
             ref_blocks: FLOW2_REF_DILATIONS.iter().map(|&d| make_res(fh.ref_ch, 5, d)).collect(),
             ref_out: make_conv(fh.ref_ch, fh.n_mels, 1, 1),
+            performer: None,
             header: fh,
         };
 
