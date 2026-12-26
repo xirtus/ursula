@@ -879,7 +879,7 @@ private actor UrsulaFFIActor {
         prompt: String?
     ) throws -> FFIPcmPayload? {
         guard ensureLoaded(),
-              let synthV2 = fnSynthesizePcmV2,
+              let synthesizeV2 = fnSynthesizePcmV2,
               let freePcm = fnFreePcm else {
             return nil
         }
@@ -946,7 +946,7 @@ private actor UrsulaFFIActor {
         optsRaw.storeBytes(of: dupOptionalCString(prompt), toByteOffset: 152, as: UnsafePointer<CChar>?.self)
 
         let status: Int32 = errBuf.withUnsafeMutableBufferPointer { errPtr in
-            synthV2(engine, optsRaw, pcmRaw, errPtr.baseAddress, errPtr.count)
+            synthesizeV2(engine, optsRaw, pcmRaw, errPtr.baseAddress, errPtr.count)
         }
 
         guard status == Self.statusOK else {

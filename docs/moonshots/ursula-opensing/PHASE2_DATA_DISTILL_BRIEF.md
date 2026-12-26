@@ -50,7 +50,7 @@
 
 ### Strategic Licensing Takeaway for Ursula
 1. **Commercial-clean base (`v3` target):** Start from **VocalSet (`CC BY 4.0`, 10.1 h) + CSD (`CC BY 4.0`, 4.9 h) + SingStyle111 (`CC BY 4.0`, 12.8 h) + Choral Singing Dataset (`CC BY 4.0`) + VCTK 48 kHz (`CC BY 4.0`, 44 h) + Hi-Fi TTS (`CC BY 4.0`, 292 h)** = **~28 h commercial-safe singing + ~336 h commercial-safe 44.1/48 kHz speech**, then **amplify 10–50× with `SoulX-Singer` (`Apache-2.0`) synthetic dry stems!**
-2. **Urgent Audit Flag:** Ursula's current `voices.json` includes `nus48e: 12`, `gtsinger: 2`, `synthv2: 8`, `suno: 7` (`BASELINE.md`). For any commercial ship, verify redistribution terms of SynthV/Suno/NUS-48E/GTSinger and plan a **100% permissive replacement checkpoint** (built on the CC-BY + Apache-2.0 teacher pipeline below).
+2. **Urgent Audit Flag:** Ursula's current `voices.json` includes `nus48e: 12`, `gtsinger: 2`, `refsynth: 8`, `custom: 7` (`BASELINE.md`). For any commercial ship, verify redistribution terms of Ref Synth/Custom/NUS-48E/GTSinger and plan a **100% permissive replacement checkpoint** (built on the CC-BY + Apache-2.0 teacher pipeline below).
 
 ---
 

@@ -9,7 +9,7 @@
 Manual toil loops we keep paying repeatedly across sessions:
 1. **Positional 21-arg FFI drift:** Every new engine feature (`carrier`, `phase_mod_noise`, `lang`) forces editing `ffi.rs`, `ursula_ffi.h`, `UrsulaEngineBridge.swift`, and `ursula_server.py` separately.
 2. **Manual acoustic verification:** Running `ursula verify` by hand after renders instead of automatic in-RAM ECHOGRAM `E_ih` / peak / RMS quality telemetry on every synth buffer.
-3. **Hand-typed MIDI CSVs:** Typing `"60,64,67,71"` by hand instead of importing real Standard MIDI Files (`.mid`) from DAWs (Logic, Ableton, Moan) or exporting synthesized melodies back as `.mid`.
+3. **Hand-typed MIDI CSVs:** Typing `"60,64,67,71"` by hand instead of importing real Standard MIDI Files (`.mid`) from DAWs (such as Moan) or exporting synthesized melodies back as `.mid`.
 4. **Ad-hoc shell orchestration from AI agents / Moan / Splicy:** No built-in MCP server (`ursula --mcp`) despite `splicy-studio --mcp` proving how fast native JSON-RPC stdio compounds multi-tool workflows.
 
 ---
@@ -23,7 +23,7 @@ Manual toil loops we keep paying repeatedly across sessions:
    - **`ursula --mcp`**: Zero-dependency JSON-RPC 2.0 stdio MCP server exposing `ursula_sing`, `ursula_play_note`, `ursula_clone_shell`, `ursula_prompt_to_sliders`, `ursula_verify_wav`, `ursula_presets`, `ursula_bench`, and `ursula_midi_inspect` so every future agent, Moan stem job, or Splicy timeline drives Ursula directly.
    - **`ursula bench --json`** + **`ursula_verify_pcm_json`**: Automated speed + acoustic quality telemetry preventing any future regression.
 3. **Tech, Hardware & Competitor Horizon:**
-   - Beat SynthV 2 (DRM/sample-packs) and Suno/ACE-Step (cloud wet mixes) by shipping an open, `<1 MB` embeddable `Send + Sync` C-ABI engine with zero-sample physical carriers, instant cloning, and native agent/DAW control.
+   - Beat Ref Synth (DRM/sample-packs) and cloud song generators (cloud wet mixes) by shipping an open, `<1 MB` embeddable `Send + Sync` C-ABI engine with zero-sample physical carriers, instant cloning, and native agent/DAW control.
 4. **Stack Sovereignty:**
    - Strictly **`0` external Rust runtime crates** forever (`std` only); zero `pip` deps for Studio; pure-Swift `UrsulaGlass.app` talking directly to `libursula_engine.dylib`.
 

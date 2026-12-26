@@ -4,7 +4,7 @@ PyTorch M5 MPS Optimal-Transport Conditional Flow-Matching (VOXFLOW1)
 Elastic Duration + 4-Step Prosody OT-CFM + 6-Step Mel OT-CFM Acoustic Trainer.
 
 Trains a compact 8-singer VOXFLOW1 model directly on aligned studio-dry 48 kHz
-Synthesizer V Studio 2 corpora (strictly excluding held-out evaluation sets),
+Ref Synth corpora (strictly excluding held-out evaluation sets),
 exports /Users/xmacbookm5/Projects/vox/neural/nsf_flow/models/vox_flow.bin
 matching the VOXFLOW1 binary contract byte-for-byte, and runs a pure-NumPy
 roundtrip verification suite.
@@ -39,6 +39,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from local_names import on_disk  # noqa: E402
 from mel import (  # noqa: E402
     HOP_LENGTH,
     N_FFT,
@@ -78,17 +79,17 @@ SIGMA_INIT = 0.5
 BLICKS_PER_SECOND = 1_411_200_000.0
 
 SINGERS: List[str] = [
-    "natalie_2",  # 0
-    "hayden_2",   # 1
-    "ritchy_2",   # 2
-    "sheena_2",   # 3
-    "mo_xu",      # 4
-    "kevin",      # 5
-    "nyl_ii",     # 6
-    "solaria",    # 7
+    "chiffon",  # 0
+    "flannel",   # 1
+    "velour",   # 2
+    "sateen",   # 3
+    "damask",      # 4
+    "corduroy",      # 5
+    "voile",     # 6
+    "organdy",    # 7
 ]
 SINGER_TO_IDX: Dict[str, int] = {s: i for i, s in enumerate(SINGERS)}
-REALTIME_SINGERS = {"sheena_2", "mo_xu", "kevin", "nyl_ii", "solaria"}
+REALTIME_SINGERS = {"sateen", "damask", "corduroy", "voile", "organdy"}
 
 PHONEMES_42: List[str] = [
     "sil", "br",
@@ -675,9 +676,10 @@ def discover_corpus() -> List[CorpusJob]:
     pairs_scores = json.loads(pairs_scores_path.read_text()) if pairs_scores_path.exists() else []
 
     for s_id, singer in enumerate(SINGERS):
+        disk = on_disk(singer)
         # 1. Core 4 capture suites (using realtime WAVs for the 5 recaptured singers)
-        audio_base = REF_DIR / ("realtime" if singer in REALTIME_SINGERS else "captures") / singer
-        svp_base = REF_DIR / "captures" / singer
+        audio_base = REF_DIR / ("realtime" if singer in REALTIME_SINGERS else "captures") / disk
+        svp_base = REF_DIR / "captures" / disk
         for suite in CAPTURE_SUITES:
             wav_p = audio_base / f"{suite}.wav"
             svp_p = svp_base / f"{suite}.svp"
@@ -689,8 +691,8 @@ def discover_corpus() -> List[CorpusJob]:
                 ))
 
         # 2. Connected corpus (STRICTLY truncated to t < 55.0s before TEST scores!)
-        conn_wav = REF_DIR / "connected" / f"{singer}.wav"
-        conn_svp = REF_DIR / "connected" / f"{singer}.svp"
+        conn_wav = REF_DIR / "connected" / f"{disk}.wav"
+        conn_svp = REF_DIR / "connected" / f"{disk}.svp"
         if conn_wav.exists() and conn_svp.exists():
             jobs.append(CorpusJob(
                 uid=f"{singer}_connected",
@@ -700,8 +702,8 @@ def discover_corpus() -> List[CorpusJob]:
 
         # 3. Articulation training blocks (0, 1, 2)
         for blk in range(3):
-            w = REF_DIR / "articulation" / f"{singer}-{blk}.wav"
-            s = REF_DIR / "articulation" / f"{singer}-{blk}.svp"
+            w = REF_DIR / "articulation" / f"{disk}-{blk}.wav"
+            s = REF_DIR / "articulation" / f"{disk}-{blk}.svp"
             if w.exists() and s.exists():
                 jobs.append(CorpusJob(
                     uid=f"{singer}_art_{blk}",
@@ -711,8 +713,8 @@ def discover_corpus() -> List[CorpusJob]:
 
         # 4. Legato VCV bridge blocks (0=train, 1=val)
         for blk in range(2):
-            w = REF_DIR / "legato" / f"{singer}-{blk}.wav"
-            s = REF_DIR / "legato" / f"{singer}-{blk}.svp"
+            w = REF_DIR / "legato" / f"{disk}-{blk}.wav"
+            s = REF_DIR / "legato" / f"{disk}-{blk}.svp"
             if w.exists() and s.exists():
                 jobs.append(CorpusJob(
                     uid=f"{singer}_leg_{blk}",
@@ -722,7 +724,7 @@ def discover_corpus() -> List[CorpusJob]:
 
         # 5. Contour train exercises (hold out last available index per singer for val)
         train_wavs = sorted(
-            (REF_DIR / "contour" / "train").glob(f"{singer}-*.wav"),
+            (REF_DIR / "contour" / "train").glob(f"{disk}-*.wav"),
             key=lambda p: int(p.stem.split("-")[-1]),
         )
         max_train_idx = int(train_wavs[-1].stem.split("-")[-1]) if train_wavs else -1
@@ -738,7 +740,7 @@ def discover_corpus() -> List[CorpusJob]:
 
         # 6. Contour pairs (balanced transitions; hold out index 4 for val)
         pairs_wavs = sorted(
-            (REF_DIR / "contour" / "pairs").glob(f"{singer}-*.wav"),
+            (REF_DIR / "contour" / "pairs").glob(f"{disk}-*.wav"),
             key=lambda p: int(p.stem.split("-")[-1]),
         )
         for w in pairs_wavs:
@@ -760,7 +762,7 @@ def prepare_or_load_cache(jobs: List[CorpusJob], workers: int = 6) -> Tuple[List
     mel_fn.eval()
 
     def process_one(job: CorpusJob) -> Tuple[bool, Dict]:
-        cache_p = CACHE_DIR / f"{job.uid}.npz"
+        cache_p = CACHE_DIR / on_disk(f"{job.uid}.npz")
         if cache_p.exists():
             with np.load(cache_p) as data:
                 d = {k: data[k] for k in data.files}

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Studio Close-Mic & De-Reverbed Suno Vocal Auto-Ingestor for VOXFLOW1 & VOXNSF01.
+"""Studio Close-Mic & De-Reverbed Vocal Auto-Ingestor for VOXFLOW1 & VOXNSF01.
 
 Takes any dry 48 kHz mono/stereo WAV recorded from STUDIO_RECORDING_PROMPT_SHEET.md
-(or a cleaned, de-reverbed Suno vocal stem) and produces:
+(or a cleaned, de-reverbed vocal stem) and produces:
   1. Auto-sliced 48 kHz mono 24-bit WAV utterances split strictly on RMS/HF-VAD
      silence gaps (> 250 ms by default), aligned to exact HOP_LENGTH = 240 sample
      multiples so len(wav) == T * 240.
@@ -25,7 +25,7 @@ Usage:
     /Users/xmacbookm5/Projects/vox/neural/nsf_flow/ingest_mic_session.py \\
     --input /path/to/take_48k.wav \\
     --out-dir /tmp/mic_ingest_test \\
-    --singer natalie_2
+    --singer chiffon
 """
 
 from __future__ import annotations
@@ -769,7 +769,7 @@ def ingest_session(
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Auto-slice dry 48 kHz studio/Suno vocal takes and extract 200 Hz VOXFLOW1/VOXNSF01 features."
+        description="Auto-slice dry 48 kHz studio or de-reverbed vocal takes and extract 200 Hz VOXFLOW1/VOXNSF01 features."
     )
     p.add_argument("--input", "-i", type=Path, required=True, help="Input dry WAV path (48 kHz preferred).")
     p.add_argument("--out-dir", "-o", type=Path, required=True, help="Output directory for wavs/, features/, manifest.")

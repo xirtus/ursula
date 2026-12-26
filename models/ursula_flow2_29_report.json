@@ -14,7 +14,7 @@
     "min_lr": 2e-05,
     "warmup_steps": 120,
     "new_emb_lr_mult": 3.0,
-    "suno_prob": 0.55,
+    "custom_prob": 0.55,
     "ema_decay": 0.999,
     "sigma_ref_train": 0.12,
     "sigma_infer": 0.08
@@ -44,73 +44,73 @@
     "mel_mae_vs_f32_torch": 0.0008787666563875973,
     "passed_1e3_gate": true
   },
-  "suno_corpus_summary": {
-    "suno_anyone": {
+  "custom_corpus_summary": {
+    "custom_anyone": {
       "singer_id": 22,
       "n_total": 13,
       "n_train": 12,
       "n_val": 1,
-      "val_uid": "suno_anyone_010",
+      "val_uid": "custom_anyone_010",
       "val_frames": 2005,
       "total_seconds": 121.3,
       "clean_profile": "hybrid_0.5_1.0"
     },
-    "suno_silence": {
+    "custom_silence": {
       "singer_id": 23,
       "n_total": 9,
       "n_train": 8,
       "n_val": 1,
-      "val_uid": "suno_silence_008",
+      "val_uid": "custom_silence_008",
       "val_frames": 1841,
       "total_seconds": 76.7,
       "clean_profile": "clean_1.0"
     },
-    "suno_want": {
+    "custom_want": {
       "singer_id": 24,
       "n_total": 35,
       "n_train": 34,
       "n_val": 1,
-      "val_uid": "suno_want_033",
+      "val_uid": "custom_want_033",
       "val_frames": 1766,
       "total_seconds": 290.8,
       "clean_profile": "hybrid_0.5_1.0"
     },
-    "suno_hereboy": {
+    "custom_hereboy": {
       "singer_id": 25,
       "n_total": 22,
       "n_train": 21,
       "n_val": 1,
-      "val_uid": "suno_hereboy_009",
+      "val_uid": "custom_hereboy_009",
       "val_frames": 1656,
       "total_seconds": 190.7,
       "clean_profile": "clean_1.0"
     },
-    "suno_mystic": {
+    "custom_mystic": {
       "singer_id": 26,
       "n_total": 35,
       "n_train": 34,
       "n_val": 1,
-      "val_uid": "suno_mystic_023",
+      "val_uid": "custom_mystic_023",
       "val_frames": 1766,
       "total_seconds": 303.1,
       "clean_profile": "hybrid_0.5_1.0"
     },
-    "suno_weekend": {
+    "custom_weekend": {
       "singer_id": 27,
       "n_total": 17,
       "n_train": 16,
       "n_val": 1,
-      "val_uid": "suno_weekend_014",
+      "val_uid": "custom_weekend_014",
       "val_frames": 1191,
       "total_seconds": 119.8,
       "clean_profile": "clean_1.0"
     },
-    "suno_snalla": {
+    "custom_snalla": {
       "singer_id": 28,
       "n_total": 18,
       "n_train": 17,
       "n_val": 1,
-      "val_uid": "suno_snalla_008",
+      "val_uid": "custom_snalla_008",
       "val_frames": 1736,
       "total_seconds": 143.5,
       "clean_profile": "clean_1.0"
@@ -145,7 +145,7 @@
       "energy_db_mae": 4.258429508841971,
       "dur_log_mae": 0.17610603391476415
     },
-    "suno7": {
+    "custom7": {
       "n_files": 7,
       "total_frames": 11961,
       "base_mel_l1": 1.696260302852761,
@@ -159,7 +159,7 @@
       "energy_db_mae": 8.831788762697517,
       "dur_log_mae": 0.1838808645390802
     },
-    "synthv2": {
+    "refsynth": {
       "n_files": 24,
       "total_frames": 76800,
       "base_mel_l1": 0.4995615800221761,
@@ -215,10 +215,10 @@
       "energy_db_mae": 4.3861599464315315,
       "dur_log_mae": 0.22395300018000724
     },
-    "suno_per_singer": {
-      "suno_anyone": {
+    "custom_per_singer": {
+      "custom_anyone": {
         "singer_id": 22,
-        "uid": "suno_anyone_010",
+        "uid": "custom_anyone_010",
         "frames": 2005,
         "base_mel_l1": 2.0941,
         "base_mel_l1_active": 1.534,
@@ -229,9 +229,9 @@
         "energy_db_mae": 14.17,
         "dur_log_mae": 0.1185
       },
-      "suno_silence": {
+      "custom_silence": {
         "singer_id": 23,
-        "uid": "suno_silence_008",
+        "uid": "custom_silence_008",
         "frames": 1841,
         "base_mel_l1": 1.5249,
         "base_mel_l1_active": 1.2054,
@@ -242,9 +242,9 @@
         "energy_db_mae": 5.87,
         "dur_log_mae": 0.068
       },
-      "suno_want": {
+      "custom_want": {
         "singer_id": 24,
-        "uid": "suno_want_033",
+        "uid": "custom_want_033",
         "frames": 1766,
         "base_mel_l1": 1.6781,
         "base_mel_l1_active": 1.6325,
@@ -255,9 +255,9 @@
         "energy_db_mae": 7.76,
         "dur_log_mae": 0.1692
       },
-      "suno_hereboy": {
+      "custom_hereboy": {
         "singer_id": 25,
-        "uid": "suno_hereboy_009",
+        "uid": "custom_hereboy_009",
         "frames": 1656,
         "base_mel_l1": 1.742,
         "base_mel_l1_active": 1.5397,
@@ -268,9 +268,9 @@
         "energy_db_mae": 7.76,
         "dur_log_mae": 0.2307
       },
-      "suno_mystic": {
+      "custom_mystic": {
         "singer_id": 26,
-        "uid": "suno_mystic_023",
+        "uid": "custom_mystic_023",
         "frames": 1766,
         "base_mel_l1": 1.6217,
         "base_mel_l1_active": 1.4035,
@@ -281,9 +281,9 @@
         "energy_db_mae": 9.72,
         "dur_log_mae": 0.1825
       },
-      "suno_weekend": {
+      "custom_weekend": {
         "singer_id": 27,
-        "uid": "suno_weekend_014",
+        "uid": "custom_weekend_014",
         "frames": 1191,
         "base_mel_l1": 1.881,
         "base_mel_l1_active": 1.8103,
@@ -294,9 +294,9 @@
         "energy_db_mae": 9.71,
         "dur_log_mae": 0.1154
       },
-      "suno_snalla": {
+      "custom_snalla": {
         "singer_id": 28,
-        "uid": "suno_snalla_008",
+        "uid": "custom_snalla_008",
         "frames": 1736,
         "base_mel_l1": 1.3424,
         "base_mel_l1_active": 1.337,
@@ -338,7 +338,7 @@
       "energy_db_mae": 4.258878426003919,
       "dur_log_mae": 0.17875427826402787
     },
-    "suno7": {
+    "custom7": {
       "n_files": 7,
       "total_frames": 11961,
       "base_mel_l1": 1.0739792325546307,
@@ -352,7 +352,7 @@
       "energy_db_mae": 5.192253934989236,
       "dur_log_mae": 0.0566970640534742
     },
-    "synthv2": {
+    "refsynth": {
       "n_files": 24,
       "total_frames": 76800,
       "base_mel_l1": 0.509161229133606,
@@ -408,10 +408,10 @@
       "energy_db_mae": 4.434257495181947,
       "dur_log_mae": 0.22152845629580736
     },
-    "suno_per_singer": {
-      "suno_anyone": {
+    "custom_per_singer": {
+      "custom_anyone": {
         "singer_id": 22,
-        "uid": "suno_anyone_010",
+        "uid": "custom_anyone_010",
         "frames": 2005,
         "base_mel_l1": 1.2466,
         "base_mel_l1_active": 1.2891,
@@ -422,9 +422,9 @@
         "energy_db_mae": 9.66,
         "dur_log_mae": 0.0655
       },
-      "suno_silence": {
+      "custom_silence": {
         "singer_id": 23,
-        "uid": "suno_silence_008",
+        "uid": "custom_silence_008",
         "frames": 1841,
         "base_mel_l1": 1.1199,
         "base_mel_l1_active": 0.8809,
@@ -435,9 +435,9 @@
         "energy_db_mae": 4.32,
         "dur_log_mae": 0.0318
       },
-      "suno_want": {
+      "custom_want": {
         "singer_id": 24,
-        "uid": "suno_want_033",
+        "uid": "custom_want_033",
         "frames": 1766,
         "base_mel_l1": 0.9461,
         "base_mel_l1_active": 0.9523,
@@ -448,9 +448,9 @@
         "energy_db_mae": 4.94,
         "dur_log_mae": 0.0597
       },
-      "suno_hereboy": {
+      "custom_hereboy": {
         "singer_id": 25,
-        "uid": "suno_hereboy_009",
+        "uid": "custom_hereboy_009",
         "frames": 1656,
         "base_mel_l1": 0.9566,
         "base_mel_l1_active": 0.8086,
@@ -461,9 +461,9 @@
         "energy_db_mae": 3.53,
         "dur_log_mae": 0.0862
       },
-      "suno_mystic": {
+      "custom_mystic": {
         "singer_id": 26,
-        "uid": "suno_mystic_023",
+        "uid": "custom_mystic_023",
         "frames": 1766,
         "base_mel_l1": 0.9055,
         "base_mel_l1_active": 0.8556,
@@ -474,9 +474,9 @@
         "energy_db_mae": 4.19,
         "dur_log_mae": 0.0431
       },
-      "suno_weekend": {
+      "custom_weekend": {
         "singer_id": 27,
-        "uid": "suno_weekend_014",
+        "uid": "custom_weekend_014",
         "frames": 1191,
         "base_mel_l1": 1.7764,
         "base_mel_l1_active": 1.778,
@@ -487,9 +487,9 @@
         "energy_db_mae": 7.51,
         "dur_log_mae": 0.0518
       },
-      "suno_snalla": {
+      "custom_snalla": {
         "singer_id": 28,
-        "uid": "suno_snalla_008",
+        "uid": "custom_snalla_008",
         "frames": 1736,
         "base_mel_l1": 0.7574,
         "base_mel_l1_active": 0.7562,

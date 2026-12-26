@@ -582,7 +582,7 @@
             <td class="num-col">legacy</td>
             <td>16-harmonic baseline (<code>ursula_vocos_48k.bin</code>)</td>
             <td class="num-col">—</td>
-            <td class="num-col"><code>hayden dx_kurt=99.4</code></td>
+            <td class="num-col"><code>flannel dx_kurt=99.4</code></td>
             <td class="num-col">—</td>
             <td class="num-col"><span class="c-rose">ZCR 2.6–3.1×</span><br>E_ih tilt <code>-2.08..-2.86</code></td>
           </tr>
@@ -804,7 +804,7 @@
         <strong>Cynic Proof on <code>VOXVOC02-INST</code>:</strong> Between step 4k and 6k without <code>InterHarmonicVoidLoss (E_ih)</code>, <code>tinysol</code> Mel-L1 still ticked down (<code>0.2320 → 0.2243</code>) while <code>zcr_ratio</code> crept up <code>1.191 → 1.280</code> — proving Mel-L1 alone permits inter-harmonic HF buzz.
       </div>
       <div class="callout emerald">
-        <strong>Standalone <code>ursula sing</code> Restoration:</strong> Moving from legacy <code>VOXVOC01</code> to <code>VOXVOC02-P2</code> restored natural vocal tilt (tenor <code>hayden_2</code>: <code>-2.08 → -3.80 dB/oct</code>; soprano <code>natalie_2</code>: <code>-2.86 → -3.66 dB/oct</code>) and cut tenor derivative kurtosis <code>99.4 → 68.8</code>.
+        <strong>Standalone <code>ursula sing</code> Restoration:</strong> Moving from legacy <code>VOXVOC01</code> to <code>VOXVOC02-P2</code> restored natural vocal tilt (tenor <code>flannel</code>: <code>-2.08 → -3.80 dB/oct</code>; soprano <code>chiffon</code>: <code>-2.86 → -3.66 dB/oct</code>) and cut tenor derivative kurtosis <code>99.4 → 68.8</code>.
       </div>
       <div class="callout violet">
         <strong>Zero-Byte Wave 3 Distillation:</strong> <code>VOXVOC02-OMNI-ECHO</code> trains on all 4 domains with differentiable <code>E_ih</code> + frozen <code>WavLM-base</code>, exporting to the exact <code>19.9 MB</code> <code>VOXVOC02</code> binary with <code>0</code> additional Rust runtime bytes.
@@ -972,7 +972,7 @@
         <text x="892" y="100" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• studio/index.html</text>
         <text x="892" y="118" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• 18-voice Preset Vault</text>
         <text x="892" y="136" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• Prompt-to-Sliders UI</text>
-        <text x="892" y="154" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• Liquid-Glass VST3/AU</text>
+        <text x="892" y="154" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">• Glass VST3/AU</text>
         <text x="892" y="178" fill="#fde68a" font-family="ui-monospace, monospace" font-size="10.5">Commit 668c46e · 0169326</text>
       </svg>
     </div>
@@ -980,12 +980,12 @@
     <!-- Real VST v2 Visual Mockups -->
     <div class="gallery">
       <figure class="mockup-card">
-        <a href="../../mockups/vst_v2/01_ursula_vst_main_liquid_glass.jpg">
-          <img src="../../mockups/vst_v2/01_ursula_vst_main_liquid_glass.jpg" alt="Ursula VST v2 Main Liquid Glass UI">
+        <a href="../../mockups/vst_v2/01_ursula_vst_main_glass.jpg">
+          <img src="../../mockups/vst_v2/01_ursula_vst_main_glass.jpg" alt="Ursula VST v2 Main Glass UI">
         </a>
         <figcaption class="mockup-meta">
-          <strong>01 · Main Liquid-Glass Surface</strong>
-          <code>docs/mockups/vst_v2/01_ursula_vst_main_liquid_glass.jpg</code>
+          <strong>01 · Main Glass Surface</strong>
+          <code>docs/mockups/vst_v2/01_ursula_vst_main_glass.jpg</code>
         </figcaption>
       </figure>
       <figure class="mockup-card">

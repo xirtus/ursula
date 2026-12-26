@@ -248,7 +248,7 @@ Freeze the base `VOXVOC01` + `VOXFLOW2`/`VOXINST2` weights and store only Rank-1
 - **Zero Audio Samples Ever Distributed:** A `.shell` file contains strictly low-rank linear matrices and spectral bias vectors—zero PCM snippets, zero wavetables—making shells instant to download (`< 0.4 MB`), DAW-project-embeddable, and free of raw sample-redistribution bloat.
 - **Zero-Overhead Runtime Merge & Continuous Timbre Morphing:**
   - For static playback, `B @ A` merges once into the in-memory layer weights on shell load (`< 2 ms`), incurring **0% extra inference latency**!
-  - For live morphing between two shells (e.g., `60% Solaria + 40% Solo Cello`, or `70% Alto Sax + 30% Clarinet`), Ursula evaluates `x @ A_1^T @ B_1^T * (1 - μ) + x @ A_2^T @ B_2^T * μ` dynamically in `< 3%` extra FLOPs!
+  - For live morphing between two shells (e.g., `60% Organdy + 40% Solo Cello`, or `70% Alto Sax + 30% Clarinet`), Ursula evaluates `x @ A_1^T @ B_1^T * (1 - μ) + x @ A_2^T @ B_2^T * μ` dynamically in `< 3%` extra FLOPs!
 
 ---
 
@@ -319,7 +319,7 @@ All targets share one `#![no_std]`-compatible DSP core (`ursula-core`, using `al
 
 | Target Platform | Packaging & API | SIMD Backend | Key Capabilities |
 |---|---|---|---|
-| **macOS** | **AUv3 + VST3** Universal Binary (`aarch64` + `x86_64`) | `core::arch::aarch64` NEON+FP16 / AVX2 | Native Logic Pro / Ableton / Reaper MPE + `.shell` drag-and-drop |
+| **macOS** | **AUv3 + VST3** Universal Binary (`aarch64` + `x86_64`) | `core::arch::aarch64` NEON+FP16 / AVX2 | Native DAW MPE + `.shell` drag-and-drop |
 | **Windows & Linux** | **VST3 + CLAP** (`x86_64` + `aarch64`) | Runtime CPUID dispatch (`AVX2+FMA+F16C` / `SSE4.2` / `NEON`) | CLAP polyphonic per-note modulation for all 18 `VOXINST2` physical axes |
 | **Web / Browser** | **WebAssembly `AudioWorklet`** (`wasm32-unknown-unknown`) | `wasm32` `simd128` (`f32x4`) | Streams `< 500 KB` `.shell` files over HTTP; zero-install Ursula Studio in any browser |
 | **SexOS** | **Native Non-POSIX Microkernel Audio Service (`ursula-svc`)** | `aarch64` NEON / `x86_64` AVX2 | Zero-copy shared-memory IPC ring; deterministic RT execution |

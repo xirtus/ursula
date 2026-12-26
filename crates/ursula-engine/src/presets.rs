@@ -2163,7 +2163,7 @@ mod tests {
             .find_by_id_or_name("01_pop_lead_silk")
             .expect("lookup by id");
         assert_eq!(silk.voice_id, 0);
-        assert_eq!(silk.voice_slug, "natalie_2");
+        assert_eq!(silk.voice_slug, "chiffon");
         assert_eq!(silk.model_file, "ursula_flow2_22.bin");
         assert!(!silk.preview);
 
@@ -2175,7 +2175,7 @@ mod tests {
         assert!(smoky.preview);
 
         let retro = vault
-            .find_by_id_or_name("NYL_II")
+            .find_by_id_or_name("VOILE")
             .expect("lookup by voice_slug");
         assert_eq!(retro.vocoder, VocoderKind::Retro);
         assert_eq!(retro.sliders.mode, PerfMode::Deadpan);

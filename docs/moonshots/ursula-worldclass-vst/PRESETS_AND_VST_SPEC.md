@@ -35,36 +35,36 @@ Every slider in `ursula/presets/v1` explicitly declares its real backing path in
 | `fry` | **Not modeled natively today.** UI badges slider as `SLATED (VOXFLOW3/VOXVOC02)`; optional pulse-AM emulation defaults **OFF**. | **SLATED ONLY** | True glottal fry in `VOXFLOW3` / `VOXVOC02` |
 
 ### Manifest Drift Flag (Observed While Auditing)
-`studio/ursula_server.py`'s `VOICE_ROSTER` carries older descriptions/ranges for Suno IDs `22..28` (for instance, `id 22 suno_anyone` is listed as `"Indie Confessional Alto"` in `ursula_server.py`, whereas `models/voices.json` — backed by `corpus_phrases` & `val_metrics` — defines it as `"Deep warm English baritone character voice"`, `midi_range: [46, 57]`). `ursula_presets_v1.json` anchors **strictly to `models/voices.json`** for `voice_slug`, `display_name`, `language`, and `midi_range`, while preserving `ursula_server.py`'s model-routing allowlist (`0..21 -> ursula_flow2_22.bin`, `22..28 -> ursula_flow2_29.bin`). Syncing `VOICE_ROSTER` from `models/voices.json` is recommended as a P1 hygiene fix.
+`studio/ursula_server.py`'s `VOICE_ROSTER` carries older descriptions/ranges for Custom IDs `22..28` (for instance, `id 22 custom_anyone` is listed as `"Indie Confessional Alto"` in `ursula_server.py`, whereas `models/voices.json` — backed by `corpus_phrases` & `val_metrics` — defines it as `"Deep warm English baritone character voice"`, `midi_range: [46, 57]`). `ursula_presets_v1.json` anchors **strictly to `models/voices.json`** for `voice_slug`, `display_name`, `language`, and `midi_range`, while preserving `ursula_server.py`'s model-routing allowlist (`0..21 -> ursula_flow2_22.bin`, `22..28 -> ursula_flow2_29.bin`). Syncing `VOICE_ROSTER` from `models/voices.json` is recommended as a P1 hygiene fix.
 
 ---
 
 ## 2. Preset Vault Overview (18 Ready-to-Play Voice Presets)
 
-All 18 presets use **unique, real Ursula voice IDs `0..28`** (12 base voices on `ursula_flow2_22.bin`, 6 Suno expansion voices on `ursula_flow2_29.bin` flagged `preview: true`, 1 using the 1 MB `VOXNSF01` retro vocalizer). Full slider coordinates live in `models/presets/ursula_presets_v1.json`.
+All 18 presets use **unique, real Ursula voice IDs `0..28`** (12 base voices on `ursula_flow2_22.bin`, 6 Custom expansion voices on `ursula_flow2_29.bin` flagged `preview: true`, 1 using the 1 MB `VOXNSF01` retro vocalizer). Full slider coordinates live in `models/presets/ursula_presets_v1.json`.
 
 | # | Preset ID | Display Name | Voice (`id` / `slug`) | Model / Vocoder | Sweet Spot | Mode |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `01_pop_lead_silk` | Silk Pop Lead | `0` / `natalie_2` | `flow2_22` / `studio` | C4–B4 (`64`) | `bright` |
+| 1 | `01_pop_lead_silk` | Silk Pop Lead | `0` / `chiffon` | `flow2_22` / `studio` | C4–B4 (`64`) | `bright` |
 | 2 | `02_velvet_alto` | Velvet Alto | `20` / `gtsinger_EN-Alto-1` | `flow2_22` / `studio` | A#3–G#4 (`62`) | `soft` |
-| 3 | `03_glass_soprano` | Glass Soprano | `7` / `solaria` | `flow2_22` / `studio` | E4–D#5 (`69`) | `bright` |
-| 4 | `04_smoky_baritone` | Smoky Baritone | `22` / `suno_anyone` *(preview)* | `flow2_29` / `studio` | C3–G#3 (`52`) | `soft` |
+| 3 | `03_glass_soprano` | Glass Soprano | `7` / `organdy` | `flow2_22` / `studio` | E4–D#5 (`69`) | `bright` |
+| 4 | `04_smoky_baritone` | Smoky Baritone | `22` / `custom_anyone` *(preview)* | `flow2_29` / `studio` | C3–G#3 (`52`) | `soft` |
 | 5 | `05_choir_silk` | Choir Silk | `9` / `nus48e_JLEE` | `flow2_22` / `studio` | A3–G4 (`62`) | `soft` |
 | 6 | `06_opera_ring` | Opera Ring | `21` / `gtsinger_EN-Tenor-1` | `flow2_22` / `studio` | F3–F4 (`60`) | `power` |
-| 7 | `07_rock_tenor` | Arena Rock Tenor | `5` / `kevin` | `flow2_22` / `studio` | E3–E4 (`59`) | `power` |
-| 8 | `08_rap_chant` | Tight Rap / Chant | `2` / `ritchy_2` | `flow2_22` / `studio` | D3–C4 (`55`) | `deadpan` |
-| 9 | `09_airy_indie` | Airy Indie | `24` / `suno_want` *(preview)* | `flow2_29` / `studio` | F3–E4 (`59`) | `soft` |
+| 7 | `07_rock_tenor` | Arena Rock Tenor | `5` / `corduroy` | `flow2_22` / `studio` | E3–E4 (`59`) | `power` |
+| 8 | `08_rap_chant` | Tight Rap / Chant | `2` / `velour` | `flow2_22` / `studio` | D3–C4 (`55`) | `deadpan` |
+| 9 | `09_airy_indie` | Airy Indie | `24` / `custom_want` *(preview)* | `flow2_29` / `studio` | F3–E4 (`59`) | `soft` |
 | 10 | `10_breathy_folk` | Breathy Folk | `12` / `nus48e_MCUR` | `flow2_22` / `studio` | A3–G4 (`62`) | `soft` |
-| 11 | `11_whisper_intimate` | Whisper Intimate | `25` / `suno_hereboy` *(preview)* | `flow2_29` / `studio` | C4–G#4 (`64`) | `soft` |
-| 12 | `12_bright_anime_jpop` | Bright Anime / J-Pop | `3` / `sheena_2` | `flow2_22` / `studio` | C4–B4 (`67`) | `bright` |
-| 13 | `13_swedish_nordic_folk` | Swedish Nordic Folk | `28` / `suno_snalla` *(sv, preview)* | `flow2_29` / `studio` | D4–A#4 (`66`) | `soft` |
-| 14 | `14_warm_soul` | Warm Soul | `1` / `hayden_2` | `flow2_22` / `studio` | E3–D#4 (`57`) | `bright` |
+| 11 | `11_whisper_intimate` | Whisper Intimate | `25` / `custom_hereboy` *(preview)* | `flow2_29` / `studio` | C4–G#4 (`64`) | `soft` |
+| 12 | `12_bright_anime_jpop` | Bright Anime / J-Pop | `3` / `sateen` | `flow2_22` / `studio` | C4–B4 (`67`) | `bright` |
+| 13 | `13_swedish_nordic_folk` | Swedish Nordic Folk | `28` / `custom_snalla` *(sv, preview)* | `flow2_29` / `studio` | D4–A#4 (`66`) | `soft` |
+| 14 | `14_warm_soul` | Warm Soul | `1` / `flannel` | `flow2_22` / `studio` | E3–D#4 (`57`) | `bright` |
 | 15 | `15_dark_chest_bass` | Dark Chest Bass | `11` / `nus48e_KENN` | `flow2_22` / `studio` | B2–A#3 (`51`) | `soft` |
-| 16 | `16_crispy_hyperpop` | Crispy Hyperpop | `23` / `suno_silence` *(preview)* | `flow2_29` / `studio` | D4–A#4 (`66`) | `deadpan` |
-| 17 | `17_double_tracked_radio_lead` | Double-Tracked Radio Lead | `27` / `suno_weekend` *(sv, preview)* | `flow2_29` / `studio` | C4–G4 (`64`) | `bright` |
-| 18 | `18_vintage_retro_vocalizer` | Vintage Retro Vocalizer | `6` / `nyl_ii` | `flow2_22` / `retro` (`VOXNSF01`) | B3–A4 (`64`) | `deadpan` |
+| 16 | `16_crispy_hyperpop` | Crispy Hyperpop | `23` / `custom_silence` *(preview)* | `flow2_29` / `studio` | D4–A#4 (`66`) | `deadpan` |
+| 17 | `17_double_tracked_radio_lead` | Double-Tracked Radio Lead | `27` / `custom_weekend` *(sv, preview)* | `flow2_29` / `studio` | C4–G4 (`64`) | `bright` |
+| 18 | `18_vintage_retro_vocalizer` | Vintage Retro Vocalizer | `6` / `voile` | `flow2_22` / `retro` (`VOXNSF01`) | B3–A4 (`64`) | `deadpan` |
 
-> Unfeatured voices (`mo_xu`, `nus48e_ADIZ/JTAN/MPOL/MPUR/NJAT/PMAR/SAMF/VKOW/ZHIY`, `suno_mystic`) remain immediately selectable from the Voice Picker with **Lock Sliders** enabled so any preset timbre can drive any of the 29 singers.
+> Unfeatured voices (`damask`, `nus48e_ADIZ/JTAN/MPOL/MPUR/NJAT/PMAR/SAMF/VKOW/ZHIY`, `custom_mystic`) remain immediately selectable from the Voice Picker with **Lock Sliders** enabled so any preset timbre can drive any of the 29 singers.
 
 ---
 
@@ -113,7 +113,7 @@ When a user types a phrase into the optional **Prompt Bar** (e.g. `"warmer smoky
 | `bigger`, `older`, `masculine`, `heavier`, `chest` | `formant_shift_st -1.5`, `chest_weight +0.25` | — |
 | `smaller`, `younger`, `cute`, `anime`, `j-pop`, `hyperpop` | `formant_shift_st +1.8`, `brightness +0.30`, `chest_weight -0.25`, `flip +0.30` | — |
 | `retro`, `vintage`, `lofi`, `lo-fi`, `vocalizer`, `nsf` | `brightness -0.25`, `air -0.20` | `vocoder: retro` |
-| `swedish`, `nordic`, `sv` | — | hint `id 28` (`suno_snalla`) or `id 27` (`suno_weekend`) |
+| `swedish`, `nordic`, `sv` | — | hint `id 28` (`custom_snalla`) or `id 27` (`custom_weekend`) |
 | `alto` / `soprano` / `tenor` / `baritone` / `bass` | register hint (if Lock Voice OFF) | `20` / `0` or `7` / `1` or `5` / `22` / `11` |
 
 ### 3.3 Worked Example: `"warmer smoky breathy alto"`
@@ -151,7 +151,7 @@ Normalized host range is always `[0.0, 1.0]` (`f32`). All continuous parameters 
 | `0x00F` | `Refine Sigma` | `0.00 .. 1.00` | `0.10` | `σ` | Linear | CC26 | "Refiner initial noise scale, active only when refine steps is greater than zero" |
 | `0x010` | `Clean Studio` | `0.00 .. 1.00` | `1.00` | `%` (`0–100`) | Linear | CC27 | "Studio floor cleanliness, one hundred percent removes room bleed and noise" |
 | `0x011` | `Perf Mode` | `0..3` enum | `0 (bright)` | `enum` | Stepped | CC28 | "Performance mode: bright, soft, power, or deadpan pitch lock" |
-| `0x012` | `Voice Select` | `0..28` enum | `0 (natalie_2)` | `voice` | Stepped | — | "Singer voice selection across twenty-nine models; zero to twenty-one base, twenty-two to twenty-eight preview" |
+| `0x012` | `Voice Select` | `0..28` enum | `0 (chiffon)` | `voice` | Stepped | — | "Singer voice selection across twenty-nine models; zero to twenty-one base, twenty-two to twenty-eight preview" |
 | `0x013` | `Vocoder` | `0..1` enum | `0 (studio)` | `enum` | Stepped | — | "Vocoder engine: studio 48 kilohertz HNM-Vocos or retro 1 megabyte vocalizer" |
 | `0x014` | `A/B Morph` | `0.00 .. 1.00` | `0.00` | `%` (`A->B`) | Linear | CC29 | "A to B preset morph crossfader; zero is slot A, one hundred is slot B" |
 | `0x015` | `Lock Pitch` | `0..1` bool | `0` | `bool` | Stepped | — | "Lock pitch contour and MIDI notes while auditioning presets or morphing" |

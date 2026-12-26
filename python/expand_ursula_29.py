@@ -2,17 +2,17 @@
 """
 Expand Ursula's VOXFLOW2 Conformer Acoustic & Prosody Model from 22 -> 29 Singers on M5 MPS.
 
-Adds all 7 preprocessed Suno character voices (IDs 22..28):
-  22: suno_anyone   (EN, warm deep baritone/tenor)
-  23: suno_silence  (EN, crisp bright pop female / SH-S-CH sibilance specialist)
-  24: suno_want     (EN, expressive dynamic indie vocal)
-  25: suno_hereboy  (EN, intimate clear alto/mezzo)
-  26: suno_mystic   (EN, resonant theatrical low-mid character)
-  27: suno_weekend  (SV, crisp Swedish modern pop vocal)
-  28: suno_snalla   (SV, expressive Swedish airy soprano/mezzo)
+Adds all 7 preprocessed Custom character voices (IDs 22..28):
+  22: custom_anyone   (EN, warm deep baritone/tenor)
+  23: custom_silence  (EN, crisp bright pop female / SH-S-CH sibilance specialist)
+  24: custom_want     (EN, expressive dynamic indie vocal)
+  25: custom_hereboy  (EN, intimate clear alto/mezzo)
+  26: custom_mystic   (EN, resonant theatrical low-mid character)
+  27: custom_weekend  (SV, crisp Swedish modern pop vocal)
+  28: custom_snalla   (SV, expressive Swedish airy soprano/mezzo)
 
 Strict Isolation:
-  - Reads read-only from /Users/xmacbookm5/Projects/vox/neural/nsf_flow/{models,cache,cache_human,cache_suno}
+  - Reads read-only from /Users/xmacbookm5/Projects/vox/neural/nsf_flow/{models,cache,cache_human,cache_custom}
   - Writes ONLY inside /Users/xmacbookm5/Projects/ursula/models/:
       - ursula_flow2_29.bin         (exact VOXFLOW2 FP16 binary, n_singers=29)
       - ursula_flow2_29_best.pt     (PyTorch checkpoint with EMA weights & metrics)
@@ -47,14 +47,15 @@ URSULA_MODELS_DIR = URSULA_ROOT / "models"
 VOX_FLOW_DIR = Path("/Users/xmacbookm5/Projects/vox/neural/nsf_flow")
 VOX_ROOT = Path("/Users/xmacbookm5/Projects/vox")
 BASE_CKPT_DEFAULT = VOX_FLOW_DIR / "models" / "vox_flow2_best.pt"
-SYNTHV_CACHE_DIR = VOX_FLOW_DIR / "cache"
+REFSYNTH_CACHE_DIR = VOX_FLOW_DIR / "cache"
 HUMAN_CACHE_DIR = VOX_FLOW_DIR / "cache_human"
-SUNO_CACHE_DIR = VOX_FLOW_DIR / "cache_suno"
+CUSTOM_CACHE_DIR = VOX_FLOW_DIR / on_disk("cache_custom")
 OPEN_MANIFEST_PATH = VOX_ROOT / "ref" / "open_singers" / "open_corpus_manifest.json"
 
 if str(URSULA_PY_DIR) not in sys.path:
     sys.path.insert(0, str(URSULA_PY_DIR))
 
+from local_names import from_disk, on_disk  # noqa: E402
 from train_flow2_conformer import (  # noqa: E402
     N_MELS_V2,
     REF_ODE_STEPS,
@@ -71,41 +72,41 @@ from train_flow2_conformer import (  # noqa: E402
 )
 import train_flow_acoustic as _tfa  # noqa: E402
 _tfa.REF_DIR = VOX_ROOT / "ref"
-from train_flow_acoustic import discover_corpus as discover_synthv_corpus  # noqa: E402
+from train_flow_acoustic import discover_corpus as discover_refsynth_corpus  # noqa: E402
 from train_flow_human import SINGERS_22, discover_human_corpus  # noqa: E402
 
 
 # =============================================================================
 # Canonical 29-Singer Roster (Matches crates/ursula-engine/src/flow.rs 1:1)
 # =============================================================================
-SUNO_SINGERS_7: List[str] = [
-    "suno_anyone",   # 22
-    "suno_silence",  # 23
-    "suno_want",     # 24
-    "suno_hereboy",  # 25
-    "suno_mystic",   # 26
-    "suno_weekend",  # 27
-    "suno_snalla",   # 28
+CUSTOM_SINGERS_7: List[str] = [
+    "custom_anyone",   # 22
+    "custom_silence",  # 23
+    "custom_want",     # 24
+    "custom_hereboy",  # 25
+    "custom_mystic",   # 26
+    "custom_weekend",  # 27
+    "custom_snalla",   # 28
 ]
 
-SINGERS_29: List[str] = list(SINGERS_22) + list(SUNO_SINGERS_7)
+SINGERS_29: List[str] = list(SINGERS_22) + list(CUSTOM_SINGERS_7)
 assert len(SINGERS_29) == 29
 
-# Clean-studio conditioning profiles for Suno voices:
+# Clean-studio conditioning profiles for Custom voices:
 # Clean stems -> clean_studio=1.0 (with strictly eroded pure-silence gating)
 # Slightly atmospheric stems -> 50% clean_studio=0.5 raw + 50% clean_studio=1.0 silence-gated
-CLEAN_SUNO_IDS = {23, 25, 27, 28}  # suno_silence, suno_hereboy, suno_weekend, suno_snalla
-ATMO_SUNO_IDS = {22, 24, 26}       # suno_anyone, suno_want, suno_mystic
+CLEAN_CUSTOM_IDS = {23, 25, 27, 28}  # custom_silence, custom_hereboy, custom_weekend, custom_snalla
+ATMO_CUSTOM_IDS = {22, 24, 26}       # custom_anyone, custom_want, custom_mystic
 
 VOICE_CATALOG_META: Dict[str, Dict[str, Any]] = {
-    "natalie_2":           {"display": "Natalie 2",          "category": "synthv2",  "lang": "en", "midi_range": [57, 74], "desc": "Crisp SynthV 2 pop soprano"},
-    "hayden_2":            {"display": "Hayden 2",           "category": "synthv2",  "lang": "en", "midi_range": [48, 66], "desc": "Warm SynthV 2 pop/rock tenor"},
-    "ritchy_2":            {"display": "Ritchy 2",           "category": "synthv2",  "lang": "en", "midi_range": [48, 65], "desc": "Smooth SynthV 2 R&B/rap baritenor"},
-    "sheena_2":            {"display": "Sheena 2",           "category": "synthv2",  "lang": "en", "midi_range": [56, 72], "desc": "Bright SynthV 2 modern mezzo"},
-    "mo_xu":               {"display": "Mo Xu",              "category": "synthv2",  "lang": "en", "midi_range": [52, 69], "desc": "Expressive SynthV 2 tenor"},
-    "kevin":               {"display": "Kevin",              "category": "synthv2",  "lang": "en", "midi_range": [47, 65], "desc": "Rich SynthV 2 pop tenor"},
-    "nyl_ii":              {"display": "NYL II",             "category": "synthv2",  "lang": "en", "midi_range": [55, 72], "desc": "Clear SynthV 2 indie mezzo"},
-    "solaria":             {"display": "SOLARIA",            "category": "synthv2",  "lang": "en", "midi_range": [57, 76], "desc": "Powerhouse SynthV 2 soprano"},
+    "chiffon":           {"display": "Chiffon",          "category": "refsynth",  "lang": "en", "midi_range": [57, 74], "desc": "Crisp pop soprano"},
+    "flannel":            {"display": "Flannel",           "category": "refsynth",  "lang": "en", "midi_range": [48, 66], "desc": "Warm pop/rock tenor"},
+    "velour":            {"display": "Velour",           "category": "refsynth",  "lang": "en", "midi_range": [48, 65], "desc": "Smooth R&B/rap baritenor"},
+    "sateen":            {"display": "Sateen",           "category": "refsynth",  "lang": "en", "midi_range": [56, 72], "desc": "Bright modern mezzo"},
+    "damask":               {"display": "Damask",              "category": "refsynth",  "lang": "en", "midi_range": [52, 69], "desc": "Expressive tenor"},
+    "corduroy":               {"display": "Corduroy",              "category": "refsynth",  "lang": "en", "midi_range": [47, 65], "desc": "Rich pop tenor"},
+    "voile":              {"display": "Voile",             "category": "refsynth",  "lang": "en", "midi_range": [55, 72], "desc": "Clear indie mezzo"},
+    "organdy":             {"display": "Organdy",            "category": "refsynth",  "lang": "en", "midi_range": [57, 76], "desc": "Powerhouse soprano"},
     "nus48e_ADIZ":         {"display": "NUS-48E ADIZ",       "category": "nus48e",   "lang": "en", "midi_range": [55, 70], "desc": "Real human dry studio female vocalist (ADIZ)"},
     "nus48e_JLEE":         {"display": "NUS-48E JLEE",       "category": "nus48e",   "lang": "en", "midi_range": [54, 69], "desc": "Real human dry studio female vocalist (JLEE)"},
     "nus48e_JTAN":         {"display": "NUS-48E JTAN",       "category": "nus48e",   "lang": "en", "midi_range": [48, 64], "desc": "Real human dry studio male vocalist (JTAN)"},
@@ -120,33 +121,33 @@ VOICE_CATALOG_META: Dict[str, Dict[str, Any]] = {
     "nus48e_ZHIY":         {"display": "NUS-48E ZHIY",       "category": "nus48e",   "lang": "en", "midi_range": [54, 69], "desc": "Real human dry studio female vocalist (ZHIY)"},
     "gtsinger_EN-Alto-1":  {"display": "GTSinger EN-Alto-1", "category": "gtsinger", "lang": "en", "midi_range": [56, 72], "desc": "Real human multi-technique studio alto (7 techniques)"},
     "gtsinger_EN-Tenor-1": {"display": "GTSinger EN-Tenor-1","category": "gtsinger", "lang": "en", "midi_range": [48, 67], "desc": "Real human multi-technique studio tenor (7 techniques)"},
-    "suno_anyone":         {"display": "Suno Anyone",        "category": "suno",     "lang": "en", "midi_range": [46, 57], "desc": "Deep warm English baritone character voice"},
-    "suno_silence":        {"display": "Suno Silence",       "category": "suno",     "lang": "en", "midi_range": [60, 71], "desc": "Crisp English pop female with hyper-clear SH/S/CH sibilance"},
-    "suno_want":           {"display": "Suno Want",          "category": "suno",     "lang": "en", "midi_range": [50, 66], "desc": "Expressive dynamic English indie vocal"},
-    "suno_hereboy":        {"display": "Suno Here Boy",      "category": "suno",     "lang": "en", "midi_range": [59, 70], "desc": "Intimate clean English alto/mezzo character"},
-    "suno_mystic":         {"display": "Suno Mystic",        "category": "suno",     "lang": "en", "midi_range": [53, 63], "desc": "Resonant theatrical English low-mid character"},
-    "suno_weekend":        {"display": "Suno Weekend (SV)",  "category": "suno",     "lang": "sv", "midi_range": [59, 68], "desc": "Crisp Swedish modern pop character voice"},
-    "suno_snalla":         {"display": "Suno Snalla (SV)",   "category": "suno",     "lang": "sv", "midi_range": [61, 72], "desc": "Airy expressive Swedish soprano/mezzo character voice"},
+    "custom_anyone":         {"display": "Custom Anyone",        "category": "custom",     "lang": "en", "midi_range": [46, 57], "desc": "Deep warm English baritone character voice"},
+    "custom_silence":        {"display": "Custom Silence",       "category": "custom",     "lang": "en", "midi_range": [60, 71], "desc": "Crisp English pop female with hyper-clear SH/S/CH sibilance"},
+    "custom_want":           {"display": "Custom Want",          "category": "custom",     "lang": "en", "midi_range": [50, 66], "desc": "Expressive dynamic English indie vocal"},
+    "custom_hereboy":        {"display": "Custom Here Boy",      "category": "custom",     "lang": "en", "midi_range": [59, 70], "desc": "Intimate clean English alto/mezzo character"},
+    "custom_mystic":         {"display": "Custom Mystic",        "category": "custom",     "lang": "en", "midi_range": [53, 63], "desc": "Resonant theatrical English low-mid character"},
+    "custom_weekend":        {"display": "Custom Weekend (SV)",  "category": "custom",     "lang": "sv", "midi_range": [59, 68], "desc": "Crisp Swedish modern pop character voice"},
+    "custom_snalla":         {"display": "Custom Snalla (SV)",   "category": "custom",     "lang": "sv", "midi_range": [61, 72], "desc": "Airy expressive Swedish soprano/mezzo character voice"},
 }
 
 
 # =============================================================================
-# Fast Read-Only Corpus Loaders (Base 22 + Suno 7)
+# Fast Read-Only Corpus Loaders (Base 22 + Custom 7)
 # =============================================================================
 def load_base_22_caches(workers: int = 8) -> Tuple[List[Dict], List[Dict]]:
     """Load precomputed 22-singer .npz caches from vox/neural/nsf_flow/ (strictly read-only)."""
     t0 = time.time()
-    sv_jobs = discover_synthv_corpus()
+    sv_jobs = discover_refsynth_corpus()
     hu_jobs = discover_human_corpus(OPEN_MANIFEST_PATH)
 
     def _load_sv(job) -> Tuple[bool, Dict]:
-        p = SYNTHV_CACHE_DIR / f"{job.uid}.npz"
+        p = REFSYNTH_CACHE_DIR / on_disk(f"{job.uid}.npz")
         if not p.exists():
-            raise FileNotFoundError(f"Missing SynthV cache: {p}")
+            raise FileNotFoundError(f"Missing Ref Synth cache: {p}")
         with np.load(p) as data:
             d = {k: data[k] for k in data.files}
-        d["_source"] = "synthv"
-        d["_technique"] = "synthv"
+        d["_source"] = "refsynth"
+        d["_technique"] = "refsynth"
         d["_uid"] = job.uid
         return job.is_val, d
 
@@ -171,25 +172,25 @@ def load_base_22_caches(workers: int = 8) -> Tuple[List[Dict], List[Dict]]:
 
     print(
         f"[load/base22] train={len(train_base)} val={len(val_base)} "
-        f"(SynthV={len(sv_jobs)}, Human={len(hu_jobs)}) in {time.time() - t0:.1f}s",
+        f"(Ref Synth={len(sv_jobs)}, Human={len(hu_jobs)}) in {time.time() - t0:.1f}s",
         flush=True,
     )
     return train_base, val_base
 
 
-def load_suno_7_caches() -> Tuple[List[Dict], List[Dict], Dict[str, Any]]:
+def load_custom_7_caches() -> Tuple[List[Dict], List[Dict], Dict[str, Any]]:
     """
-    Load all 149 aligned Suno .npz phrases from cache_suno/<slug>/ and hold out
-    1 representative phrase per Suno singer (7 val, 142 train).
+    Load all 149 aligned Custom .npz phrases from cache_custom/<slug>/ and hold out
+    1 representative phrase per Custom singer (7 val, 142 train).
     """
     t0 = time.time()
-    train_suno: List[Dict] = []
-    val_suno: List[Dict] = []
+    train_custom: List[Dict] = []
+    val_custom: List[Dict] = []
     summary: Dict[str, Any] = {}
 
-    for offset, slug in enumerate(SUNO_SINGERS_7):
+    for offset, slug in enumerate(CUSTOM_SINGERS_7):
         sid = 22 + offset
-        sdir = SUNO_CACHE_DIR / slug
+        sdir = CUSTOM_CACHE_DIR / on_disk(slug)
         files = sorted(sdir.glob("*.npz"))
         if not files:
             raise FileNotFoundError(f"No .npz files found for {slug} in {sdir}")
@@ -199,9 +200,9 @@ def load_suno_7_caches() -> Tuple[List[Dict], List[Dict], Dict[str, Any]]:
             with np.load(p) as data:
                 d = {k: data[k] for k in data.files}
             d["singer_id"] = np.int16(sid)
-            d["_source"] = "suno"
-            d["_technique"] = "suno"
-            d["_uid"] = p.stem
+            d["_source"] = "custom"
+            d["_technique"] = "custom"
+            d["_uid"] = from_disk(p.stem)
             d["_slug"] = slug
             items.append(d)
 
@@ -220,9 +221,9 @@ def load_suno_7_caches() -> Tuple[List[Dict], List[Dict], Dict[str, Any]]:
 
         for i, it in enumerate(items):
             if i == val_idx:
-                val_suno.append(it)
+                val_custom.append(it)
             else:
-                train_suno.append(it)
+                train_custom.append(it)
 
         tot_s = float(lengths.sum() * 240.0 / 48000.0)
         summary[slug] = {
@@ -233,12 +234,12 @@ def load_suno_7_caches() -> Tuple[List[Dict], List[Dict], Dict[str, Any]]:
             "val_uid": items[val_idx]["_uid"],
             "val_frames": int(items[val_idx]["mel"].shape[1]),
             "total_seconds": round(tot_s, 1),
-            "clean_profile": "clean_1.0" if sid in CLEAN_SUNO_IDS else "hybrid_0.5_1.0",
+            "clean_profile": "clean_1.0" if sid in CLEAN_CUSTOM_IDS else "hybrid_0.5_1.0",
         }
 
     print(
-        f"[load/suno7] total={len(train_suno) + len(val_suno)} "
-        f"(train={len(train_suno)}, val={len(val_suno)}) in {time.time() - t0:.1f}s",
+        f"[load/custom7] total={len(train_custom) + len(val_custom)} "
+        f"(train={len(train_custom)}, val={len(val_custom)}) in {time.time() - t0:.1f}s",
         flush=True,
     )
     for slug, info in summary.items():
@@ -247,22 +248,22 @@ def load_suno_7_caches() -> Tuple[List[Dict], List[Dict], Dict[str, Any]]:
             f"{info['val_frames']} fr) · {info['total_seconds']:5.1f}s · {info['clean_profile']}",
             flush=True,
         )
-    return train_suno, val_suno, summary
+    return train_custom, val_custom, summary
 
 
 # =============================================================================
-# 55% Suno-7 / 45% Base-22 Replay Stratified Batcher
+# 55% Custom-7 / 45% Base-22 Replay Stratified Batcher
 # =============================================================================
 class Ursula29Batcher:
     """
-    Samples 55% Suno 7-character voices (uniform across singers 22..28) +
-            45% 22-singer base replay (50% SynthV 2, 25% NUS-48E, 25% GTSinger).
+    Samples 55% Custom 7-character voices (uniform across singers 22..28) +
+            45% 22-singer base replay (50% Ref Synth, 25% NUS-48E, 25% GTSinger).
 
     Clean-studio scalar (scalars[:, 10]):
-      - SynthV 2 (0..7):           clean_studio = 1.0 (light sil floor gate)
-      - Clean Suno (23,25,27,28):  80% clean_studio = 1.0 (strictly eroded pure-sil gate)
+      - Ref Synth (0..7):           clean_studio = 1.0 (light sil floor gate)
+      - Clean Custom (23,25,27,28):  80% clean_studio = 1.0 (strictly eroded pure-sil gate)
                                    20% clean_studio = 0.0 (raw, teaches clean_studio contrast)
-      - Atmo Suno (22,24,26):      50% clean_studio = 0.5 (raw natural timbre)
+      - Atmo Custom (22,24,26):      50% clean_studio = 0.5 (raw natural timbre)
                                    50% clean_studio = 1.0 (strictly eroded pure-sil gate so
                                        studio inference at --clean-studio 1.0 has silent floor!)
       - NUS-48E / GTSinger (8..21): 75% clean_studio = 0.0 raw, 25% clean_studio = 1.0 sil-gated
@@ -271,14 +272,14 @@ class Ursula29Batcher:
     def __init__(
         self,
         train_base: List[Dict],
-        train_suno: List[Dict],
-        suno_prob: float = 0.55,
+        train_custom: List[Dict],
+        custom_prob: float = 0.55,
         crop_frames: int = 384,
         max_dur_len: int = 64,
         seed: int = 42,
     ) -> None:
-        self.items = list(train_base) + list(train_suno)
-        self.suno_prob = suno_prob
+        self.items = list(train_base) + list(train_custom)
+        self.custom_prob = custom_prob
         self.crop_frames = crop_frames
         self.max_dur_len = max_dur_len
         self.rng = np.random.default_rng(seed)
@@ -301,24 +302,24 @@ class Ursula29Batcher:
             w = np.sqrt(np.maximum(lens, 1.0))
             self.by_singer_probs[s] = w / w.sum()
 
-        self.synthv_singers = sorted([s for s in self.by_singer if s < 8])
+        self.refsynth_singers = sorted([s for s in self.by_singer if s < 8])
         self.nus_singers = sorted([s for s in self.by_singer if 8 <= s < 20])
         self.gt_singers = sorted([s for s in self.by_singer if s in (20, 21)])
-        self.suno_singers = sorted([s for s in self.by_singer if s >= 22])
+        self.custom_singers = sorted([s for s in self.by_singer if s >= 22])
         self.gt_techs = {s: sorted(self.gt_by_singer_tech[s].keys()) for s in self.gt_singers}
-        assert len(self.suno_singers) == 7, f"Expected 7 Suno singers, got {self.suno_singers}"
+        assert len(self.custom_singers) == 7, f"Expected 7 Custom singers, got {self.custom_singers}"
 
     def _pick_item(self) -> Tuple[int, int]:
-        if self.rng.random() < self.suno_prob:
-            # Uniform across the 7 Suno character voices
-            s = self.suno_singers[int(self.rng.integers(0, len(self.suno_singers)))]
+        if self.rng.random() < self.custom_prob:
+            # Uniform across the 7 Custom character voices
+            s = self.custom_singers[int(self.rng.integers(0, len(self.custom_singers)))]
             idx = int(self.rng.choice(self.by_singer[s], p=self.by_singer_probs[s]))
             return s, idx
 
-        # 45% Base 22-singer replay (50% SynthV 2 / 25% NUS-48E / 25% GTSinger)
+        # 45% Base 22-singer replay (50% Ref Synth / 25% NUS-48E / 25% GTSinger)
         u = self.rng.random()
         if u < 0.50:
-            s = self.synthv_singers[int(self.rng.integers(0, len(self.synthv_singers)))]
+            s = self.refsynth_singers[int(self.rng.integers(0, len(self.refsynth_singers)))]
             idx = int(self.rng.choice(self.by_singer[s], p=self.by_singer_probs[s]))
         elif u < 0.75:
             s = self.nus_singers[int(self.rng.integers(0, len(self.nus_singers)))]
@@ -376,14 +377,14 @@ class Ursula29Batcher:
             me_sl = it["mel"][:, st : st + ln].copy()
 
             if s < 8:
-                # SynthV 2
+                # Ref Synth
                 clean_val = 1.0
                 sil_gate = (c_sl == SIL_PH_IDX) & (pr_sl[1] <= -2.45)
                 if sil_gate.any():
                     me_sl[:, sil_gate] = SIL_MEL_FLOOR
                     pr_sl[1, sil_gate] = -2.5
-            elif s in CLEAN_SUNO_IDS:
-                # Clean Suno voices: predominantly clean_studio=1.0 with eroded silence gating
+            elif s in CLEAN_CUSTOM_IDS:
+                # Clean Custom voices: predominantly clean_studio=1.0 with eroded silence gating
                 if self.rng.random() < 0.80:
                     clean_val = 1.0
                     pure_sil = _erode_bool_1d(c_sl == SIL_PH_IDX, radius=6) & (pr_sl[2] < 0.0) & (pr_sl[1] < -0.9)
@@ -392,8 +393,8 @@ class Ursula29Batcher:
                         pr_sl[1, pure_sil] = -2.5
                 else:
                     clean_val = 0.0
-            elif s in ATMO_SUNO_IDS:
-                # Slightly atmospheric Suno voices: 50% raw at 0.5, 50% clean-gated at 1.0
+            elif s in ATMO_CUSTOM_IDS:
+                # Slightly atmospheric Custom voices: 50% raw at 0.5, 50% clean-gated at 1.0
                 if self.rng.random() < 0.50:
                     clean_val = 1.0
                     pure_sil = _erode_bool_1d(c_sl == SIL_PH_IDX, radius=6) & (pr_sl[2] < 0.0) & (pr_sl[1] < -0.9)
@@ -459,21 +460,21 @@ class Ursula29Batcher:
 
 
 # =============================================================================
-# 29-Singer Held-Out Evaluation (Suno-7 + SynthV-2 + Real Human + Per-Suno)
+# 29-Singer Held-Out Evaluation (Custom-7 + Ref Synth + Real Human + Per-Custom)
 # =============================================================================
 @torch.no_grad()
 def evaluate_ursula_29(
     model: VoxFlow2Conformer,
     val_base: List[Dict],
-    val_suno: List[Dict],
+    val_custom: List[Dict],
     device: torch.device,
     sigma_infer: float = 0.08,
     seed: int = 12345,
 ) -> Dict[str, Any]:
     """
     Evaluate held-out validation splits:
-      - suno7 (7 held-out Suno phrases, 1 per character) + per-singer breakdown
-      - synthv2 (24 held-out SynthV 2 phrases)
+      - custom7 (7 held-out Custom phrases, 1 per character) + per-singer breakdown
+      - refsynth (24 held-out Ref Synth phrases)
       - human_combined (12 held-out Real Human: 6 NUS-48E + 6 GTSinger)
       - nus48e (6), gtsinger (6)
       - base22_overall (all 36 base-22 held-out files)
@@ -501,19 +502,19 @@ def evaluate_ursula_29(
             "dur_cnt": 0,
         }
 
-    buckets_all = ("all29_overall", "base22_overall", "suno7", "synthv2", "human_combined", "nus48e", "gtsinger")
+    buckets_all = ("all29_overall", "base22_overall", "custom7", "refsynth", "human_combined", "nus48e", "gtsinger")
     accs = {k: _empty_acc() for k in buckets_all}
-    suno_per_singer: Dict[str, Dict[str, Any]] = {}
+    custom_per_singer: Dict[str, Dict[str, Any]] = {}
 
-    all_val = list(val_base) + list(val_suno)
+    all_val = list(val_base) + list(val_custom)
     for idx_it, it in enumerate(all_val):
         sid = int(it["singer_id"])
         T = it["mel"].shape[1]
         if sid < 8:
             clean_val = 1.0
-        elif sid in CLEAN_SUNO_IDS:
+        elif sid in CLEAN_CUSTOM_IDS:
             clean_val = 1.0
-        elif sid in ATMO_SUNO_IDS:
+        elif sid in ATMO_CUSTOM_IDS:
             clean_val = 0.5
         else:
             clean_val = 0.0
@@ -570,10 +571,10 @@ def evaluate_ursula_29(
 
         src = it["_source"]
         bks = ["all29_overall"]
-        if src == "suno":
-            bks.append("suno7")
+        if src == "custom":
+            bks.append("custom7")
             slug = it["_slug"]
-            suno_per_singer[slug] = {
+            custom_per_singer[slug] = {
                 "singer_id": sid,
                 "uid": it["_uid"],
                 "frames": T,
@@ -586,8 +587,8 @@ def evaluate_ursula_29(
                 "energy_db_mae": round(en_s / max(T, 1), 2),
                 "dur_log_mae": round(dur_s / max(n_seg, 1), 4),
             }
-        elif src == "synthv":
-            bks.extend(["base22_overall", "synthv2"])
+        elif src == "refsynth":
+            bks.extend(["base22_overall", "refsynth"])
         elif src == "nus48e":
             bks.extend(["base22_overall", "human_combined", "nus48e"])
         elif src == "gtsinger":
@@ -630,7 +631,7 @@ def evaluate_ursula_29(
             "energy_db_mae": a["energy_db_sum"] / tf,
             "dur_log_mae": a["dur_mae_sum"] / max(a["dur_cnt"], 1),
         }
-    out["suno_per_singer"] = suno_per_singer
+    out["custom_per_singer"] = custom_per_singer
     return out
 
 
@@ -644,7 +645,7 @@ def format_split_line(name: str, m: Dict[str, Any]) -> str:
     )
 
 
-def build_voices_json(suno_summary: Dict[str, Any], metrics: Dict[str, Any]) -> Dict[str, Any]:
+def build_voices_json(custom_summary: Dict[str, Any], metrics: Dict[str, Any]) -> Dict[str, Any]:
     voices = []
     for sid, slug in enumerate(SINGERS_29):
         meta = VOICE_CATALOG_META[slug]
@@ -658,11 +659,11 @@ def build_voices_json(suno_summary: Dict[str, Any], metrics: Dict[str, Any]) -> 
             "recommended_clean_studio": 1.0,
             "description": meta["desc"],
         }
-        if slug in suno_summary:
-            entry["corpus_phrases"] = suno_summary[slug]["n_total"]
-            entry["corpus_seconds"] = suno_summary[slug]["total_seconds"]
-        if slug in metrics.get("suno_per_singer", {}):
-            entry["val_metrics"] = metrics["suno_per_singer"][slug]
+        if slug in custom_summary:
+            entry["corpus_phrases"] = custom_summary[slug]["n_total"]
+            entry["corpus_seconds"] = custom_summary[slug]["total_seconds"]
+        if slug in metrics.get("custom_per_singer", {}):
+            entry["val_metrics"] = metrics["custom_per_singer"][slug]
         voices.append(entry)
     return {
         "schema": "ursula.voices/1.0",
@@ -686,7 +687,7 @@ def main() -> None:
     ap.add_argument("--min-lr", type=float, default=2.0e-5)
     ap.add_argument("--warmup-steps", type=int, default=120)
     ap.add_argument("--new-emb-lr-mult", type=float, default=3.0)
-    ap.add_argument("--suno-prob", type=float, default=0.55)
+    ap.add_argument("--custom-prob", type=float, default=0.55)
     ap.add_argument("--ema-decay", type=float, default=0.999)
     ap.add_argument("--sigma-ref-train", type=float, default=0.12)
     ap.add_argument("--sigma-infer", type=float, default=0.08)
@@ -707,7 +708,7 @@ def main() -> None:
 
     # 1. Load datasets (read-only)
     train_base, val_base = load_base_22_caches(workers=args.workers)
-    train_suno, val_suno, suno_summary = load_suno_7_caches()
+    train_custom, val_custom, custom_summary = load_custom_7_caches()
 
     # 2. Load 22-singer VOXFLOW2 checkpoint and expand singer_emb [22, 32] -> [29, 32]
     assert args.base_ckpt.exists(), f"Base checkpoint not found: {args.base_ckpt}"
@@ -741,8 +742,8 @@ def main() -> None:
 
     # 3. Step-0 baseline evaluation (before expansion fine-tuning)
     print("\n[eval @ step 0 (before expansion)]", flush=True)
-    baseline_metrics = evaluate_ursula_29(model, val_base, val_suno, device, sigma_infer=args.sigma_infer)
-    for k in ("suno7", "synthv2", "human_combined", "gtsinger", "nus48e", "base22_overall"):
+    baseline_metrics = evaluate_ursula_29(model, val_base, val_custom, device, sigma_infer=args.sigma_infer)
+    for k in ("custom7", "refsynth", "human_combined", "gtsinger", "nus48e", "base22_overall"):
         print(format_split_line(k, baseline_metrics[k]), flush=True)
 
     # 4. Optimizer with exact 3x higher LR on singer_emb[22:29] and 1x LR on singer_emb[0:22] & base params
@@ -775,8 +776,8 @@ def main() -> None:
 
     batcher = Ursula29Batcher(
         train_base=train_base,
-        train_suno=train_suno,
-        suno_prob=args.suno_prob,
+        train_custom=train_custom,
+        custom_prob=args.custom_prob,
         crop_frames=args.crop_frames,
         seed=args.seed,
     )
@@ -789,11 +790,11 @@ def main() -> None:
         return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * prog))
 
     def selection_score(m: Dict[str, Any]) -> float:
-        # Composite score balancing Suno-7 convergence (55%) + Base-22 preservation (45%)
+        # Composite score balancing Custom-7 convergence (55%) + Base-22 preservation (45%)
         # Focuses on base_mel_l1 + ref_mel_l1 + f0/uv quality
-        suno_term = 0.60 * m["suno7"]["base_mel_l1"] + 0.40 * m["suno7"]["mel_l1_e2e"] + 0.002 * m["suno7"]["f0_cents_mae"]
+        custom_term = 0.60 * m["custom7"]["base_mel_l1"] + 0.40 * m["custom7"]["mel_l1_e2e"] + 0.002 * m["custom7"]["f0_cents_mae"]
         base_term = 0.60 * m["base22_overall"]["base_mel_l1"] + 0.40 * m["base22_overall"]["mel_l1_e2e"] + 0.002 * m["base22_overall"]["f0_cents_mae"]
-        return 0.55 * suno_term + 0.45 * base_term
+        return 0.55 * custom_term + 0.45 * base_term
 
     best_score = float("inf")
     best_state: Optional[Dict[str, torch.Tensor]] = None
@@ -807,7 +808,7 @@ def main() -> None:
     inv_mult = 1.0 / float(args.new_emb_lr_mult)
 
     print(
-        f"\n[train] Starting {args.steps} steps (55% Suno-7 / 45% Base-22, lr={args.lr:.1e}->{args.min_lr:.1e}, "
+        f"\n[train] Starting {args.steps} steps (55% Custom-7 / 45% Base-22, lr={args.lr:.1e}->{args.min_lr:.1e}, "
         f"new_emb={args.new_emb_lr_mult:.1f}x, ema={args.ema_decay}, sigma_ref={args.sigma_ref_train})",
         flush=True,
     )
@@ -882,10 +883,10 @@ def main() -> None:
                 eval_candidates.append(("raw", model))
 
             for src_tag, m_eval in eval_candidates:
-                met = evaluate_ursula_29(m_eval, val_base, val_suno, device, sigma_infer=args.sigma_infer)
+                met = evaluate_ursula_29(m_eval, val_base, val_custom, device, sigma_infer=args.sigma_infer)
                 sc = selection_score(met)
                 print(f"\n[val @ step {step} ({src_tag}) | score={sc:.4f} | {time.time() - t_ev:.1f}s]", flush=True)
-                for k in ("suno7", "synthv2", "human_combined", "gtsinger", "nus48e", "base22_overall"):
+                for k in ("custom7", "refsynth", "human_combined", "gtsinger", "nus48e", "base22_overall"):
                     print(format_split_line(k, met[k]), flush=True)
                 if sc < best_score:
                     best_score = sc
@@ -938,11 +939,11 @@ def main() -> None:
     )
     print(f"[export] Wrote {ckpt_out_path}", flush=True)
 
-    # Print per-singer Suno table
-    print("\n[suno7 per-singer held-out results]", flush=True)
-    for slug in SUNO_SINGERS_7:
-        sm = best_metrics["suno_per_singer"][slug]
-        b0 = baseline_metrics["suno_per_singer"][slug]
+    # Print per-singer Custom table
+    print("\n[custom7 per-singer held-out results]", flush=True)
+    for slug in CUSTOM_SINGERS_7:
+        sm = best_metrics["custom_per_singer"][slug]
+        b0 = baseline_metrics["custom_per_singer"][slug]
         print(
             f"  [{sm['singer_id']}] {slug:14s} ({sm['uid']:20s}): "
             f"base_mel {b0['base_mel_l1']:.3f} -> {sm['base_mel_l1']:.3f} | "
@@ -969,7 +970,7 @@ def main() -> None:
             "min_lr": args.min_lr,
             "warmup_steps": args.warmup_steps,
             "new_emb_lr_mult": args.new_emb_lr_mult,
-            "suno_prob": args.suno_prob,
+            "custom_prob": args.custom_prob,
             "ema_decay": args.ema_decay,
             "sigma_ref_train": args.sigma_ref_train,
             "sigma_infer": args.sigma_infer,
@@ -981,14 +982,14 @@ def main() -> None:
             "voices_json": str(voices_path),
         },
         "roundtrip_verification": rt,
-        "suno_corpus_summary": suno_summary,
+        "custom_corpus_summary": custom_summary,
         "baseline_step0_metrics": baseline_metrics,
         "final_best_metrics": best_metrics,
     }
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"[export] Wrote {report_path}", flush=True)
 
-    voices_doc = build_voices_json(suno_summary, best_metrics)
+    voices_doc = build_voices_json(custom_summary, best_metrics)
     voices_path.write_text(json.dumps(voices_doc, indent=2) + "\n", encoding="utf-8")
     print(f"[export] Wrote {voices_path}", flush=True)
     print(f"\n[DONE] Ursula 29-singer expansion completed in {elapsed_min:.2f} min!", flush=True)

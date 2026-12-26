@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-22-Singer Real-Human + SynthV 2 VOXFLOW1 OT-CFM Flow-Matching Trainer.
+22-Singer Real-Human + Ref Synth VOXFLOW1 OT-CFM Flow-Matching Trainer.
 
 Trains a 22-singer VOXFLOW1 model (Elastic Duration Net + 4-Step Prosody OT-CFM
 + 6-Step 80-Bin Mel OT-CFM) on ~245 minutes of dry studio singing:
-  - Singers  0..7 : 8 SynthV Studio 2 vocalists (reusing aligned cache/*.npz)
+  - Singers  0..7 : 8 Ref Synth vocalists (reusing aligned cache/*.npz)
   - Singers  8..19: 12 real human NUS-48E English studio vocalists (48 sing/ utts)
   - Singer   20   : real human GTSinger EN-Alto-1 (80 English utts, 7 techniques)
   - Singer   21   : real human GTSinger EN-Tenor-1 (80 English utts, 7 techniques)
@@ -42,6 +42,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from local_names import on_disk  # noqa: E402
 from mel import (  # noqa: E402
     HOP_LENGTH,
     N_FFT,
@@ -78,14 +79,14 @@ from train_flow_acoustic import (  # noqa: E402
     T_EMB_DIM,
     VOWEL_SET,
     ResDilatedBlock,
-    discover_corpus as discover_synthv_corpus,
+    discover_corpus as discover_refsynth_corpus,
     extract_guided_yin_f0_uv,
     extract_rms_and_hf,
     normalize_phoneme,
     parse_contour_group_notes_and_params,
     parse_svp_notes_and_params,
     read_wav_48k_mono,
-    build_aligned_item as build_synthv_aligned_item,
+    build_aligned_item as build_refsynth_aligned_item,
     sample_ot_t,
     sinusoidal_time_emb,
 )
@@ -93,15 +94,15 @@ from train_flow_acoustic import (  # noqa: E402
 # =============================================================================
 # 22-Singer Canonical Roster & Exact VOXFLOW1 Binary Size
 # =============================================================================
-SYNTHV_SINGERS: List[str] = [
-    "natalie_2",  # 0
-    "hayden_2",   # 1
-    "ritchy_2",   # 2
-    "sheena_2",   # 3
-    "mo_xu",      # 4
-    "kevin",      # 5
-    "nyl_ii",     # 6
-    "solaria",    # 7
+REFSYNTH_SINGERS: List[str] = [
+    "chiffon",  # 0
+    "flannel",   # 1
+    "velour",   # 2
+    "sateen",   # 3
+    "damask",      # 4
+    "corduroy",      # 5
+    "voile",     # 6
+    "organdy",    # 7
 ]
 
 NUS48E_SINGERS: List[str] = [
@@ -124,7 +125,7 @@ GTSINGER_SINGERS: List[str] = [
     "gtsinger_EN-Tenor-1",  # 21
 ]
 
-SINGERS_22: List[str] = SYNTHV_SINGERS + NUS48E_SINGERS + GTSINGER_SINGERS
+SINGERS_22: List[str] = REFSYNTH_SINGERS + NUS48E_SINGERS + GTSINGER_SINGERS
 NUM_SINGERS = 22
 assert len(SINGERS_22) == NUM_SINGERS
 SINGER_TO_IDX: Dict[str, int] = {name: idx for idx, name in enumerate(SINGERS_22)}
@@ -134,11 +135,11 @@ EXPECTED_VOXFLOW1_BYTES = 1_309_792 + (NUM_SINGERS - 8) * SINGER_EMB_DIM * 2  # 
 VOX_ROOT = SCRIPT_DIR.parent.parent
 OPEN_MANIFEST_PATH = VOX_ROOT / "ref" / "open_singers" / "open_corpus_manifest.json"
 MODELS_DIR = SCRIPT_DIR / "models"
-SYNTHV_CACHE_DIR = SCRIPT_DIR / "cache"
+REFSYNTH_CACHE_DIR = SCRIPT_DIR / "cache"
 HUMAN_CACHE_DIR = SCRIPT_DIR / "cache_human"
 WARMSTART_CKPT_PATH = MODELS_DIR / "vox_flow_ckpt.pt"
 
-# Target studio active RMS (matched to SynthV 2 median active RMS so all 22 singers
+# Target studio active RMS (matched to Ref Synth median active RMS so all 22 singers
 # share a consistent log-mel dynamic range while preserving within-singer technique dynamics)
 TARGET_STUDIO_ACTIVE_RMS = 0.068
 
@@ -583,7 +584,7 @@ def build_human_aligned_item(
             scalars_f[f0:f1, 0] = 0.0
             scalars_f[f0:f1, 9] = 0.0
 
-    # 8. Extract guided YIN F0 & crisp UV target (exact same extractor as SynthV 2!)
+    # 8. Extract guided YIN F0 & crisp UV target (exact same extractor as Ref Synth!)
     df0_st, uv_target, _ = extract_guided_yin_f0_uv(wav, score_f0_hz, note_active_yin, rms, lf_ratio, zcr)
     log_energy_norm = ((log_rms_db + 30.0) / 20.0).astype(np.float32)
     prosody = np.stack([df0_st / 3.0, log_energy_norm, uv_target], axis=0).astype(np.float32)
@@ -638,8 +639,8 @@ def build_human_aligned_item(
 
 
 # =============================================================================
-# Corpus Discovery: SynthV 2 (8 singers) + NUS-48E sing/ (12) + GTSinger (2)
-# Strictly holds out 12 real-human utterances (6 NUS-48E + 6 GTSinger) + 24 SynthV val!
+# Corpus Discovery: Ref Synth (8 singers) + NUS-48E sing/ (12) + GTSinger (2)
+# Strictly holds out 12 real-human utterances (6 NUS-48E + 6 GTSinger) + 24 Ref Synth val!
 # =============================================================================
 @dataclass
 class HumanJob:
@@ -747,17 +748,17 @@ def discover_human_corpus(manifest_path: Path) -> List[HumanJob]:
 def prepare_all_caches(
     workers: int = 6,
 ) -> Tuple[List[Dict], List[Dict], np.ndarray, np.ndarray, Dict[str, Any]]:
-    SYNTHV_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    REFSYNTH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     HUMAN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     mel_fn = MelSpectrogram48k()
     mel_fn.eval()
 
-    # 1. Load existing aligned SynthV 2 corpus (321 files, already cached in cache/*.npz)
-    sv_jobs = discover_synthv_corpus()
+    # 1. Load existing aligned Ref Synth corpus (321 files, already cached in cache/*.npz)
+    sv_jobs = discover_refsynth_corpus()
     t0 = time.time()
 
     def load_sv_one(job) -> Tuple[bool, Dict]:
-        cache_p = SYNTHV_CACHE_DIR / f"{job.uid}.npz"
+        cache_p = REFSYNTH_CACHE_DIR / on_disk(f"{job.uid}.npz")
         if cache_p.exists():
             with np.load(cache_p) as data:
                 d = {k: data[k] for k in data.files}
@@ -768,12 +769,12 @@ def prepare_all_caches(
                 notes, pdc, br, tens = parse_svp_notes_and_params(job.svp_path, n_frames, max_time_s=job.max_seconds)
             else:
                 notes, pdc, br, tens = parse_contour_group_notes_and_params(job.contour_group, n_frames)
-            d = build_synthv_aligned_item(job.singer_id, wav, notes, pdc, br, tens, mel_fn)
+            d = build_refsynth_aligned_item(job.singer_id, wav, notes, pdc, br, tens, mel_fn)
             tmp_p = cache_p.with_suffix(".tmp.npz")
             np.savez(tmp_p, **d)
             tmp_p.replace(cache_p)
-        d["_source"] = "synthv"
-        d["_technique"] = "synthv"
+        d["_source"] = "refsynth"
+        d["_technique"] = "refsynth"
         d["_uid"] = job.uid
         return job.is_val, d
 
@@ -785,7 +786,7 @@ def prepare_all_caches(
                 val_items.append(item)
             else:
                 train_items.append(item)
-    print(f"[cache/synthv] loaded {len(sv_jobs)} files in {time.time() - t0:.1f}s", flush=True)
+    print(f"[cache/refsynth] loaded {len(sv_jobs)} files in {time.time() - t0:.1f}s", flush=True)
 
     # 2. Extract / load real-human corpus (48 NUS-48E sing/ + 160 GTSinger English)
     human_jobs = discover_human_corpus(OPEN_MANIFEST_PATH)
@@ -863,7 +864,7 @@ def prepare_all_caches(
             k: {"files": src_val_counts[k], "minutes": round(src_val_frames[k] * HOP / SR / 60.0, 2)}
             for k in sorted(src_val_counts.keys())
         },
-        "human_val_uids": [it["_uid"] for it in val_items if it["_source"] != "synthv"],
+        "human_val_uids": [it["_uid"] for it in val_items if it["_source"] != "refsynth"],
     }
     print(
         f"[corpus] TOTAL={corpus_stats['total_minutes']:.2f} min | "
@@ -945,7 +946,7 @@ class VoxFlowNet(nn.Module):
                     n_old = v.shape[0]
                     assert n_old <= self.num_singers
                     self.singer_emb.weight[:n_old].copy_(v)
-                    # Initialize new human singer embeddings around the learned SynthV singer manifold
+                    # Initialize new human singer embeddings around the learned Ref Synth singer manifold
                     mean_vec = v.mean(dim=0, keepdim=True)
                     g = torch.Generator().manual_seed(seed + 777)
                     jitter = torch.randn((self.num_singers - n_old, SINGER_EMB_DIM), generator=g) * 0.03
@@ -1068,7 +1069,7 @@ class VoxFlowNet(nn.Module):
 
 
 # =============================================================================
-# Stratified 22-Singer Multi-Corpus Batcher (35% SynthV, 43% NUS-48E, 22% GTSinger)
+# Stratified 22-Singer Multi-Corpus Batcher (35% Ref Synth, 43% NUS-48E, 22% GTSinger)
 # =============================================================================
 class StratifiedHumanFlowBatcher:
     def __init__(self, items: List[Dict], crop_frames: int = 384, max_dur_len: int = 64, seed: int = 42) -> None:
@@ -1104,7 +1105,7 @@ class StratifiedHumanFlowBatcher:
     def _pick_singer_and_item(self) -> Tuple[int, int]:
         u = self.rng.random()
         if u < 0.35:
-            # 8 SynthV 2 singers (0..7)
+            # 8 Ref Synth singers (0..7)
             s = int(self.rng.integers(0, 8))
             idx = int(self.rng.choice(self.by_singer[s], p=self.by_singer_probs[s]))
         elif u < 0.78:
@@ -1202,7 +1203,7 @@ class StratifiedHumanFlowBatcher:
 
 
 # =============================================================================
-# Validation Suite: SynthV 2, NUS-48E, GTSinger, Human Combined & Overall
+# Validation Suite: Ref Synth, NUS-48E, GTSinger, Human Combined & Overall
 # =============================================================================
 @torch.no_grad()
 def evaluate_all_splits(model: VoxFlowNet, val_items: List[Dict], device: torch.device, seed: int = 12345) -> Dict[str, Dict[str, float]]:
@@ -1228,7 +1229,7 @@ def evaluate_all_splits(model: VoxFlowNet, val_items: List[Dict], device: torch.
             "dur_cnt": 0,
         }
 
-    accs = {k: _empty_acc() for k in ("overall", "synthv2", "human_combined", "nus48e", "gtsinger")}
+    accs = {k: _empty_acc() for k in ("overall", "refsynth", "human_combined", "nus48e", "gtsinger")}
 
     for it in val_items:
         T = it["mel"].shape[1]
@@ -1282,8 +1283,8 @@ def evaluate_all_splits(model: VoxFlowNet, val_items: List[Dict], device: torch.
 
         src = it["_source"]
         buckets = ["overall"]
-        if src == "synthv":
-            buckets.append("synthv2")
+        if src == "refsynth":
+            buckets.append("refsynth")
         elif src == "nus48e":
             buckets.extend(["human_combined", "nus48e"])
         elif src == "gtsinger":
@@ -1406,7 +1407,7 @@ def verify_voxflow1_numpy_roundtrip(bin_path: Path, torch_model: VoxFlowNet) -> 
     """
     Pure-NumPy reader & forward pass of vox_flow_human.bin (ZERO PyTorch ops in NumPy path!),
     verifying exact byte count (1,310,240B), finite weights, and <1e-5 parity vs f16-PyTorch
-    across both SynthV (id=3) and real human singers (id=10 NUS-48E, id=20 GTSinger Alto, id=21 Tenor).
+    across both Ref Synth (id=3) and real human singers (id=10 NUS-48E, id=20 GTSinger Alto, id=21 Tenor).
     """
     raw = bin_path.read_bytes()
     assert len(raw) == EXPECTED_VOXFLOW1_BYTES, f"Expected {EXPECTED_VOXFLOW1_BYTES} bytes, got {len(raw)}"
@@ -1630,7 +1631,7 @@ def save_singer_names_json(out_path: Path) -> Dict[str, Any]:
         "id_to_name": {str(i): name for i, name in enumerate(SINGERS_22)},
         "name_to_id": {name: i for i, name in enumerate(SINGERS_22)},
         "groups": {
-            "synthv2": list(range(0, 8)),
+            "refsynth": list(range(0, 8)),
             "nus48e": list(range(8, 20)),
             "gtsinger": list(range(20, 22)),
         },
@@ -1658,7 +1659,7 @@ def train(args: argparse.Namespace) -> None:
     # Save canonical singer_names.json right away
     singer_map_path = MODELS_DIR / "singer_names.json"
     save_singer_names_json(singer_map_path)
-    print(f"[singers] Wrote {singer_map_path} (22 singers: 0..7 SynthV, 8..19 NUS-48E, 20..21 GTSinger)", flush=True)
+    print(f"[singers] Wrote {singer_map_path} (22 singers: 0..7 Ref Synth, 8..19 NUS-48E, 20..21 GTSinger)", flush=True)
 
     model = VoxFlowNet(num_singers=NUM_SINGERS).to(device)
     model.mel_mean.copy_(torch.from_numpy(mel_mean).to(device))
@@ -1837,14 +1838,14 @@ def train(args: argparse.Namespace) -> None:
 
         if step % args.val_every == 0 or step == max_steps or elapsed >= time_budget_s:
             splits = evaluate_all_splits(ema_model, val_items, device)
-            sv_m = splits["synthv2"]
+            sv_m = splits["refsynth"]
             hu_m = splits["human_combined"]
             nu_m = splits["nus48e"]
             gt_m = splits["gtsinger"]
             comb_score = 0.40 * sv_m["mel_l1_e2e"] + 0.35 * nu_m["mel_l1_e2e"] + 0.25 * gt_m["mel_l1_e2e"]
             print(
                 f"  [VAL step {step:5d}] score={comb_score:.4f}\n"
-                f"    SynthV2 (24): Mel-L1={sv_m['mel_l1_e2e']:.4f} (act={sv_m['mel_l1_e2e_active']:.4f}, ora={sv_m['mel_l1_oracle']:.4f}) | "
+                f"    Ref Synth (24): Mel-L1={sv_m['mel_l1_e2e']:.4f} (act={sv_m['mel_l1_e2e_active']:.4f}, ora={sv_m['mel_l1_oracle']:.4f}) | "
                 f"F0={sv_m['f0_cents_mae']:.1f}c | UV={sv_m['uv_acc_pct']:.2f}% | Dur={sv_m['dur_log_mae']:.4f}\n"
                 f"    Human   (12): Mel-L1={hu_m['mel_l1_e2e']:.4f} (act={hu_m['mel_l1_e2e_active']:.4f}, ora={hu_m['mel_l1_oracle']:.4f}) | "
                 f"F0={hu_m['f0_cents_mae']:.1f}c | UV={hu_m['uv_acc_pct']:.2f}% | Dur={hu_m['dur_log_mae']:.4f}\n"
@@ -1874,7 +1875,7 @@ def train(args: argparse.Namespace) -> None:
     rt = verify_voxflow1_numpy_roundtrip(out_path, ema_model)
 
     report = {
-        "model": "VOXFLOW1_22SINGER_HUMAN_SYNTHV",
+        "model": "VOXFLOW1_22SINGER_HUMAN_REFSYNTH",
         "num_singers": NUM_SINGERS,
         "best_step": int(best_ckpt["step"]),
         "total_steps": int(best_ckpt["step"]) if args.eval_only else last_step,
@@ -1894,7 +1895,7 @@ def train(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train 22-singer Real-Human + SynthV VOXFLOW1 on M5 MPS.")
+    parser = argparse.ArgumentParser(description="Train 22-singer Real-Human + Ref Synth VOXFLOW1 on M5 MPS.")
     parser.add_argument("--steps", type=int, default=3800, help="Max training steps.")
     parser.add_argument("--batch-size", type=int, default=32, help="Batch size.")
     parser.add_argument("--crop-frames", type=int, default=384, help="Frames per crop (384 = 1.92s).")

@@ -57,7 +57,7 @@ Launch the built-in local mastering console (`python3 studio/ursula_server.py --
 
 ## What Ursula Is (and Is Not)
 
-Traditional sample libraries (Kontakt, multisampled vocal/orchestral packs) stitch together gigabytes of recorded WAV slices. Pure waveform neural vocoders (HiFi-GAN / WaveNet) hallucinate metallic phase artifacts on sustained harmonics. **Ursula bridges analytical wave physics and neural spectral modeling:**
+Traditional sample libraries (multisampled vocal/orchestral packs) stitch together gigabytes of recorded WAV slices. Pure waveform neural vocoders (HiFi-GAN / WaveNet) hallucinate metallic phase artifacts on sustained harmonics. **Ursula bridges analytical wave physics and neural spectral modeling:**
 
 1. **Exact Continuous-Phase Wave Physics Carriers (`CarrierGen`):** Every frame (`hop = 240`, `200 Hz` / `5.0 ms` at `48 kHz`) is excited by an exact continuous-phase **256-harmonic band-limited additive carrier** (`VOXVOC02-OMNI-SUPER-v2`, `H = 256`, `f64` cycle accumulation below Nyquist; backward-compatible with legacy `VOXVOC01` `H = 16`) paired with a broadband **Gaussian noise carrier** (`s_noise[n]`). Pure-Rust physical carriers (`LfGlottalSource`, `BurgersBrassCarrier`, `BowedHelmholtzCarrier`, `ReedBeatingCarrier`) and `physics-sculpt` (`vocal_silk`, `operatic_ring`, `breathy_intimate`, `neutral`) are built directly into `crates/ursula-engine/src/physics.rs`.
 2. **Frame-Rate ConvNeXt Spectral & Phase Shaping (`VOXVOC02-OMNI-SUPER-v2`):** A 10-block ConvNeXt backbone (`dim = 384`, `hidden = 1152`, `k = 7`, `19.9 MB` FP16, `flags = 3`: `FLAG_CARRIER_COVERAGE_MASK | FLAG_NOISE_RESIDUAL_WEIGHT`) predicts three physically interpretable 513-bin STFT surfaces per frame — log-magnitude `M(f, t)`, per-bin harmonicity/aperiodicity mix `α(f, t)`, and a unit complex vocal-tract / acoustic-body phase response `P_vt(f, t)` — achieving **`93.71/100` ECHOGRAM (`8/8 CLEAN`)** through an exact 1024-point periodic-Hann **Overlap-Add iSTFT**.
@@ -116,7 +116,7 @@ Every number below was directly measured on held-out studio validation sets and 
 |---|---|---|---|---|
 | **Default Vocoder — `VOXVOC02-OMNI-SUPER-v2`**<br>48 kHz 256-Harmonic HNM-Vocos (`ursula_vocos_v2_48k.bin`) | `VOXVOC02` FP16<br>**19.9 MB** (`H=256`, `flags=3`) | ECHOGRAM Void Score = **`93.71/100`**<br>**`8/8 CLEAN`** (zero vacuum void / white-hiss artifacts) | Bit-verified `VOXVOC02` header + OLA iSTFT + `URSLORA1` zero-FLOP fold | **`0.096x–0.108x` RTF**<br>(isolated vocoder, 1 CPU core) |
 | **Legacy A/B Vocoder — `VOXVOC01`**<br>48 kHz 16-Harmonic HNM-Vocos (`ursula_vocos_48k.bin`) | `VOXVOC01` FP16<br>**19.9 MB** (`H=16`, `flags=0`) | Overall `Mel-L1` = **`0.163`** (`-63.6%`)<br>`HF-Mel (3.5–18 kHz)` = **`0.131`** (`-63.0%`)<br>`MR-STFT` = **`0.749`** (`-38.0%`) | Waveform `MAE` = **`0.000096`**<br>(**`-80.4 dB`** noise floor) | **`0.368x` RTF**<br>(legacy baseline, 1 CPU core) |
-| **Acoustic Model — `VOXFLOW2`**<br>6-Layer RoPE Conformer + Elastic Duration + Shallow RK2 Flow (`ursula_flow2_22.bin` + `ursula_flow2_29.bin`) | `VOXFLOW2` FP16<br>**12.5 MB** each (**29 voices shipped**) | SynthV `base_mel_l1` = **`0.502`** (`-42.6%`)<br>`F0` error = **`26.0 cents`**<br>`UV` accuracy = **`97.68%`**<br>`Energy` error = **`1.82 dB`** | Tensor `max_err` = **`1.43e-6`**<br>(**`-117 dB`** exact match) | **`0.200x` RTF** (`play_note_pcm`, `steps=0`) / **`0.307x` RTF** (`sing_pcm`, `steps=0`) |
+| **Acoustic Model — `VOXFLOW2`**<br>6-Layer RoPE Conformer + Elastic Duration + Shallow RK2 Flow (`ursula_flow2_22.bin` + `ursula_flow2_29.bin`) | `VOXFLOW2` FP16<br>**12.5 MB** each (**29 voices shipped**) | Ref Synth `base_mel_l1` = **`0.502`** (`-42.6%`)<br>`F0` error = **`26.0 cents`**<br>`UV` accuracy = **`97.68%`**<br>`Energy` error = **`1.82 dB`** | Tensor `max_err` = **`1.43e-6`**<br>(**`-117 dB`** exact match) | **`0.200x` RTF** (`play_note_pcm`, `steps=0`) / **`0.307x` RTF** (`sing_pcm`, `steps=0`) |
 | **Native C-ABI FFI + `UrsulaGlass.app`** | `libursula_engine.dylib` **890 KB** + SwiftUI `.app` | Resident zero-reload RAM engine (`ursula_engine_create`, `sing_pcm`, `play_note_pcm`, `physics_sculpt_pcm`) | Identical Rust engine core | **`30.5 ms`** one-time RAM load (`0 ms` per-note reload) |
 | **Retro Branch — `VOXFLOW1` + `VOXNSF01`** | `VOXFLOW1` + `VOXNSF01`<br>**2.2 MB** total | Lightweight vintage NSF-HiFiGAN vocalizer character | Exact pure-Rust parity | Ultra-fast CPU |
 
@@ -126,14 +126,14 @@ Every number below was directly measured on held-out studio validation sets and 
 
 Ursula ships a canonical **29-voice roster** spanning studio virtual vocalists, real human multi-singer corpora, and custom character voices (including **English & Swedish**). Voices can be addressed by numeric ID (`0..28`), canonical slug, or short CLI alias.
 
-> **Shipped weights (`29/29` ready out of the box):** Both `models/ursula_flow2_22.bin` (base studio & real-human IDs `0–21`) and `models/ursula_flow2_29.bin` (Suno custom character IDs `22–28`, flagged `preview` in Studio routing) are shipped in `models/` and routed automatically by `studio/ursula_server.py` and `UrsulaGlass.app`. Note: explicit ARPAbet `--phonemes-score` or `.oscore` `render` gives highest pronunciation fidelity for Swedish phrases.
+> **Shipped weights (`29/29` ready out of the box):** Both `models/ursula_flow2_22.bin` (base studio & real-human IDs `0–21`) and `models/ursula_flow2_29.bin` (custom character IDs `22–28`, flagged `preview` in Studio routing) are shipped in `models/` and routed automatically by `studio/ursula_server.py` and `UrsulaGlass.app`. Note: explicit ARPAbet `--phonemes-score` or `.oscore` `render` gives highest pronunciation fidelity for Swedish phrases.
 
 | Group | Count | IDs | Canonical Slugs & Short Aliases | Profile / Language |
 |---|---:|---|---|---|
-| **SynthV 2 Studio Voices** | **8** | `0 – 7` | `natalie_2` (`natalie`), `hayden_2` (`hayden`), `ritchy_2` (`ritchy`), `sheena_2` (`sheena`), `mo_xu` (`moxu`), `kevin`, `nyl_ii` (`nyl`), `solaria` | Studio-dry multi-timbre vocalists · English |
+| **Ref Synth Studio Voices** | **8** | `0 – 7` | `chiffon` (`chiffon`), `flannel` (`flannel`), `velour` (`velour`), `sateen` (`sateen`), `damask` (`damask`), `corduroy`, `voile` (`voile`), `organdy` | Studio-dry multi-timbre vocalists · English |
 | **NUS-48E Real Humans** | **12** | `8 – 19` | `nus48e_ADIZ` (`adiz`), `nus48e_JLEE` (`jlee`), `nus48e_JTAN` (`jtan`), `nus48e_KENN` (`kenn`), `nus48e_MCUR` (`mcur`), `nus48e_MPOL` (`mpol`), `nus48e_MPUR` (`mpur`), `nus48e_NJAT` (`njat`), `nus48e_PMAR` (`pmar`), `nus48e_SAMF` (`samf`), `nus48e_VKOW` (`vkow`), `nus48e_ZHIY` (`zhiy`) | 12 real human singers (diverse male/female timbres) · English |
 | **GTSinger Real Humans** | **2** | `20 – 21` | `gtsinger_EN-Alto-1` (`alto`), `gtsinger_EN-Tenor-1` (`tenor`) | Real expressive studio alto & tenor · English |
-| **Suno Custom Characters** | **7** | `22 – 28` | `suno_anyone` (`anyone`), `suno_silence` (`silence`), `suno_want` (`want`), `suno_hereboy` (`hereboy`), `suno_mystic` (`mystic`), `suno_weekend` (`weekend`), `suno_snalla` (`snalla` / `skynda`) | Custom character voices · **Bilingual English (`22–26`) & Swedish (`27–28`)** |
+| **Custom Characters** | **7** | `22 – 28` | `custom_anyone` (`anyone`), `custom_silence` (`silence`), `custom_want` (`want`), `custom_hereboy` (`hereboy`), `custom_mystic` (`mystic`), `custom_weekend` (`weekend`), `custom_snalla` (`snalla` / `skynda`) | Custom character voices · **Bilingual English (`22–26`) & Swedish (`27–28`)** |
 
 ---
 
@@ -155,14 +155,14 @@ Emits the standalone CLI at `crates/ursula-engine/target/release/ursula` (`1.4 M
 `ursula` auto-detects `VOXFLOW2` vs. `VOXFLOW1` and `VOXVOC02` / `VOXVOC01` vs. `VOXNSF01` from each binary header:
 
 ```bash
-# Dry 48 kHz studio lead vocal (Solaria via VOXVOC02-OMNI-SUPER-v2)
+# Dry 48 kHz studio lead vocal (Organdy via VOXVOC02-OMNI-SUPER-v2)
 ./crates/ursula-engine/target/release/ursula sing \
   models/ursula_flow2_22.bin \
   models/ursula_vocos_v2_48k.bin \
-  solaria \
+  organdy \
   "she sells sea shells by the shore" \
   "64,67,69,67,64,62,60" \
-  out_solaria.wav \
+  out_organdy.wav \
   --tempo 108 \
   --breath 0.20 \
   --tension 0.15 \
@@ -173,10 +173,10 @@ Emits the standalone CLI at `crates/ursula-engine/target/release/ursula` (`1.4 M
 ./crates/ursula-engine/target/release/ursula sing \
   models/ursula_flow2_22.bin \
   models/ursula_vocos_v2_48k.bin \
-  natalie \
+  chiffon \
   "hold the light through the night" \
   "67,69,71,69,67,64" \
-  out_natalie_stereo.wav \
+  out_chiffon_stereo.wav \
   --double-track \
   --breath 0.30 \
   --chest 0.20 \
@@ -271,7 +271,7 @@ ursula/
 ├── dist/UrsulaGlass.app/         # Packaged macOS application bundle
 ├── models/
 │   ├── ursula_flow2_22.bin       # VOXFLOW2 FP16 base checkpoint (IDs 0–21, 12.5 MB)
-│   ├── ursula_flow2_29.bin       # VOXFLOW2 FP16 29-voice checkpoint (Suno custom IDs 22–28, 12.5 MB)
+│   ├── ursula_flow2_29.bin       # VOXFLOW2 FP16 29-voice checkpoint (custom IDs 22–28, 12.5 MB)
 │   ├── ursula_vocos_v2_48k.bin   # Default VOXVOC02-OMNI-SUPER-v2 FP16 vocoder (H=256, 93.71/100 8/8 CLEAN, 19.9 MB)
 │   ├── ursula_vocos_48k.bin      # Legacy VOXVOC01 FP16 vocoder for A/B comparison (H=16, 19.9 MB)
 │   ├── presets/ursula_presets_v1.json

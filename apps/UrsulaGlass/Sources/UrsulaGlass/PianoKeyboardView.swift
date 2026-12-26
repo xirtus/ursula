@@ -247,7 +247,7 @@ final class CoreMIDIKeyboardState: ObservableObject {
     }
 }
 
-// MARK: - Interactive 2-Octave Dark Liquid Glass Piano Strip (C3 = 48 .. C5 = 72)
+// MARK: - Interactive 2-Octave Dark Glass Piano Strip (C3 = 48 .. C5 = 72)
 
 struct PianoKeyboardView: View {
     let onNoteOn: (Int, String, Int) -> Void

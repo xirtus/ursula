@@ -1605,7 +1605,7 @@ class OracleRunner:
         # 4b. Live Ursula play-note render + Phase 0 metrics + determinism
         if not self.caps["has_play_note"] or not (m22.is_file() and voc.is_file()):
             self.record("ursula_play_note_48k_quality", "SKIP_UNSUPPORTED", "ursula play-note or models unavailable")
-            self.record("ursula_suno_29_render_quality", "SKIP_UNSUPPORTED", "ursula play-note or models unavailable")
+            self.record("ursula_custom_29_render_quality", "SKIP_UNSUPPORTED", "ursula play-note or models unavailable")
             self.record("ursula_legacy_sing_double_and_formats", "SKIP_UNSUPPORTED", "ursula play-note or models unavailable")
             self.record("ursula_sing_take_npz_and_flag_dispatch", "SKIP_UNSUPPORTED", "ursula models unavailable")
             return
@@ -1617,7 +1617,7 @@ class OracleRunner:
         out_a = tmp / "ursula_nat_a.wav"
         out_b = tmp / "ursula_nat_b.wav"
         args_nat = [
-            "play-note", str(m22), str(voc), "natalie_2", "aa", "64", "1.5",
+            "play-note", str(m22), str(voc), "chiffon", "aa", "64", "1.5",
             str(out_a), "--refine-steps", "0", "--clean-studio", "1.0", "--seed", "42",
         ]
         rc_a, _oa, err_a, dt_a = self._run_cmd(args_nat, timeout=120.0)
@@ -1637,7 +1637,7 @@ class OracleRunner:
             q["render_ms"] = dt_a
             q["refine_steps"] = 0
             q["model"] = "ursula_flow2_22.bin"
-            q["singer"] = "natalie_2"
+            q["singer"] = "chiffon"
             problems = []
             if sr_a != 48000:
                 problems.append(f"sr={sr_a} != 48000")
@@ -1656,27 +1656,27 @@ class OracleRunner:
                 q,
             )
 
-        # 4c. 29-voice Suno routing render (singer ID 23 suno_silence)
-        out_suno = tmp / "ursula_suno23.wav"
+        # 4c. 29-voice Custom routing render (singer ID 23 custom_silence)
+        out_custom = tmp / "ursula_custom23.wav"
         rc_s, _os, err_s, dt_s = self._run_cmd(
             [
-                "play-note", str(m29), str(voc), "suno_silence", "aa", "64", "1.2",
-                str(out_suno), "--refine-steps", "0", "--clean-studio", "1.0", "--seed", "42",
+                "play-note", str(m29), str(voc), "custom_silence", "aa", "64", "1.2",
+                str(out_custom), "--refine-steps", "0", "--clean-studio", "1.0", "--seed", "42",
             ],
             timeout=120.0,
         )
-        if rc_s != 0 or not out_suno.is_file():
-            self.record("ursula_suno_29_render_quality", "FAIL", f"suno_silence render failed rc={rc_s}: {err_s}")
+        if rc_s != 0 or not out_custom.is_file():
+            self.record("ursula_custom_29_render_quality", "FAIL", f"custom_silence render failed rc={rc_s}: {err_s}")
         else:
-            sr_s, _ch_s, _bps_s, _fmt_s, samp_s = read_wav_info(out_suno)
+            sr_s, _ch_s, _bps_s, _fmt_s, samp_s = read_wav_info(out_custom)
             qs = compute_audio_quality(samp_s, sr_s)
             qs["render_ms"] = dt_s
             qs["refine_steps"] = 0
             qs["model"] = "ursula_flow2_29.bin"
-            qs["singer"] = "suno_silence"
+            qs["singer"] = "custom_silence"
             ok_s = sr_s == 48000 and qs["rms_dbfs"] > -45.0 and qs["peak_dbfs"] <= -0.05
             self.record(
-                "ursula_suno_29_render_quality",
+                "ursula_custom_29_render_quality",
                 "PASS" if ok_s else "FAIL",
                 f"sr={sr_s} rms={qs['rms_dbfs']} peak={qs['peak_dbfs']} zcr={qs['zcr_hz']} Hz",
                 qs,
@@ -1688,7 +1688,7 @@ class OracleRunner:
         leg_dbl = tmp / "legacy_sing_double.wav"
         leg_p24 = tmp / "legacy_sing_pcm24.wav"
         leg_f32 = tmp / "legacy_sing_f32.wav"
-        base_sing = ["sing", str(m22), str(voc), "natalie_2", "la oh", "64,67"]
+        base_sing = ["sing", str(m22), str(voc), "chiffon", "la oh", "64,67"]
 
         rc_lm, _olm, err_lm, dt_lm = self._run_cmd(base_sing + [str(leg_mono), "--refine-steps", "0", "--seed", "42"], timeout=120.0)
         if rc_lm != 0 or not leg_mono.is_file():
@@ -1757,7 +1757,7 @@ class OracleRunner:
                 {
                     "format": "opensing/v1",
                     "id": "ursula-nat",
-                    "name": "Ursula Natalie",
+                    "name": "Ursula Chiffon",
                     "languages": ["en"],
                     "range": ["E3", "E5"],
                     "modes": ["bright"],
@@ -1778,7 +1778,7 @@ class OracleRunner:
                     "numMels": 80,
                     "phonemeCount": 42,
                     "singerId": 0,
-                    "singerSlug": "natalie_2",
+                    "singerSlug": "chiffon",
                     "recommendedCleanStudio": 1.0,
                     "recommendedRefineSteps": 0,
                 },

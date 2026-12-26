@@ -20,14 +20,14 @@ Wave A produced strong, real Apple M5 measurements, a thorough OpenSing/Ursula p
 ### 2. `BASELINE.md` Measurements, Parity Floor, Stop-Loss & Contradictions — PASS w/ P1 Mismatches
 - **Verified exact numbers:**
   - Model byte sizes match `stat`: `12,501,424` (`flow2_22`), `12,501,872` (`flow2_29`), `19,904,720` (`vocos`), `1,310,240` (`vox_flow_human`), `1,023,978` (`vox_nsf_human`).
-  - `models/voices.json` counts match: `29` total (`nus48e: 12`, `synthv2: 8`, `suno: 7`, `gtsinger: 2`; `en: 27`, `sv: 2`).
+  - `models/voices.json` counts match: `29` total (`nus48e: 12`, `refsynth: 8`, `custom: 7`, `gtsinger: 2`; `en: 27`, `sv: 2`).
   - `models/ursula_flow2_29_report.json` numbers match: `passed_1e3_gate: true`, `mel_mae_vs_f16_torch = 5.44e-7`, `mel_mae_vs_f32_torch = 8.79e-4`, and base-22 regressions (`0.7498→0.7638`, `0.8437→0.8816`, `0.7432→0.7748`, `44.88→45.34`, `96.49%→96.27%`).
   - `studio/ursula_ab_metrics.json` count matches (`94` clips).
   - `README.md:83,117` claim (`0.368x` RTF, vocoder-only) vs measured end-to-end `VOXFLOW2+VOXVOC01` (`1.232x–1.283x` RTF) is explicitly and accurately reconciled.
   - Offline OpenSing `render`/`verify` are honestly marked **unmeasured** (missing cached `scipy==1.18.1` wheel); stdlib `pack+validate` subset is measured (`62.69 ms` subprocess / `0.897 ms` in-proc).
 - **Discrepancies flagged:**
   - **P1-1 (`STATE.md` vs `BASELINE.md` Stop-Loss Budget):** `STATE.md:6` says `6 failed wild bets max / 2 hours wall-clock cap`, while `BASELINE.md:124-125` says `3 killed bets per subsystem / 90 minutes per subsystem`. Align both to one unambiguous budget.
-  - **P1-2 (Opposing HNR direction note):** `TOP_NOTCH_QUALITY_PLAN.md:163-164` reports `refine_steps 0→8` **lowered** HNR (`19.5→17.8` dB Alto, `19.5→15.3` dB Natalie), whereas `BASELINE.md:69` (`play-note 2.5s alto AA A4`) measured `refine_steps 0→8` **raising** autocorrelation HNR proxy median (`10.01→11.45` dB, `+1.44` dB). Note this discrepancy explicitly before using HNR proxy as an auto-kill gate.
+  - **P1-2 (Opposing HNR direction note):** `TOP_NOTCH_QUALITY_PLAN.md:163-164` reports `refine_steps 0→8` **lowered** HNR (`19.5→17.8` dB Alto, `19.5→15.3` dB Chiffon), whereas `BASELINE.md:69` (`play-note 2.5s alto AA A4`) measured `refine_steps 0→8` **raising** autocorrelation HNR proxy median (`10.01→11.45` dB, `+1.44` dB). Note this discrepancy explicitly before using HNR proxy as an auto-kill gate.
 
 ### 3. `DEEPREACH_BRIEF.md` Citations & Code Line References — FAIL (2 P0 Citation Errors)
 - **P0-1 (Wrong arXiv ID for RFWave):** `DEEPREACH_BRIEF.md:18` cites `RFWave (arXiv:2403.00010, 2024)`. Actual arXiv ID for *RFWave: Multi-band Rectified Flow for Audio Waveform Reconstruction* (Liu, Dai, Wu) is **`arXiv:2403.05010`**.

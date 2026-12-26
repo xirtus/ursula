@@ -14,3 +14,6 @@ models/ursula_vocos_v2_48k.bin
 models/ursula_vocos_*.bin
 docs/showcase/audio/
 dist/
+
+# Private map from neutral names to local file names (python/local_names.py)
+local_names.json

@@ -54,7 +54,7 @@ from mel import HOP_LENGTH, N_MELS, SAMPLE_RATE, MelSpectrogram48k  # noqa: E402
 from train_flow_acoustic import (  # noqa: E402
     PHONEME_TO_IDX,
     PHONEMES_42,
-    discover_corpus as discover_synthv_corpus,
+    discover_corpus as discover_refsynth_corpus,
     read_wav_48k_mono,
 )
 from train_flow_human import (  # noqa: E402
@@ -62,7 +62,7 @@ from train_flow_human import (  # noqa: E402
     MODELS_DIR,
     OPEN_MANIFEST_PATH,
     SINGERS_22,
-    SYNTHV_CACHE_DIR,
+    REFSYNTH_CACHE_DIR,
     TECHNIQUE_TO_CONTROLS,
     discover_human_corpus,
     prepare_all_caches,
@@ -1074,7 +1074,7 @@ def verify_voxflow2_roundtrip(bin_path: Path, torch_model: VoxFlow2Conformer) ->
 
 
 # =============================================================================
-# Stratified 50% SynthV 2 / 50% Real-Human Batcher with Clean-Studio Conditioning
+# Stratified 50% Ref Synth / 50% Real-Human Batcher with Clean-Studio Conditioning
 # =============================================================================
 def _erode_bool_1d(mask: np.ndarray, radius: int = 6) -> np.ndarray:
     """Keep True only where all neighbors within [-radius, +radius] are True."""
@@ -1087,9 +1087,9 @@ def _erode_bool_1d(mask: np.ndarray, radius: int = 6) -> np.ndarray:
 
 class Flow2StratifiedBatcher:
     """
-    Samples 50% SynthV 2 (singers 0..7) / 50% Real Human (25% NUS-48E 8..19 + 25% GTSinger 20..21).
+    Samples 50% Ref Synth (singers 0..7) / 50% Real Human (25% NUS-48E 8..19 + 25% GTSinger 20..21).
     Populates 11th scalar `clean_studio`:
-      - SynthV 2: clean_studio=1.0, lightly clean-gating target sil frames with rms < 1e-4 (en <= -2.45)
+      - Ref Synth: clean_studio=1.0, lightly clean-gating target sil frames with rms < 1e-4 (en <= -2.45)
       - Real Human: 75% raw (clean_studio=0.0); 25% clean-studio silence augmentation (clean_studio=1.0,
         gating only strictly eroded pure-room-silence `sil` spans so clean_studio disentangles cleanly!)
     """
@@ -1126,7 +1126,7 @@ class Flow2StratifiedBatcher:
             w = np.sqrt(np.maximum(lens, 1.0))
             self.by_singer_probs[s] = w / w.sum()
 
-        self.synthv_singers = sorted([s for s in self.by_singer if s < 8])
+        self.refsynth_singers = sorted([s for s in self.by_singer if s < 8])
         self.nus_singers = sorted([s for s in self.by_singer if 8 <= s < 20])
         self.gt_singers = sorted([s for s in self.by_singer if s in (20, 21)])
         self.gt_techs = {s: sorted(self.gt_by_singer_tech[s].keys()) for s in self.gt_singers}
@@ -1134,8 +1134,8 @@ class Flow2StratifiedBatcher:
     def _pick_item(self) -> Tuple[int, int]:
         u = self.rng.random()
         if u < 0.50:
-            # 50% SynthV 2
-            s = self.synthv_singers[int(self.rng.integers(0, len(self.synthv_singers)))]
+            # 50% Ref Synth
+            s = self.refsynth_singers[int(self.rng.integers(0, len(self.refsynth_singers)))]
             idx = int(self.rng.choice(self.by_singer[s], p=self.by_singer_probs[s]))
         elif u < 0.75:
             # 25% Real Human NUS-48E
@@ -1195,10 +1195,10 @@ class Flow2StratifiedBatcher:
             pr_sl = it["prosody"][:, st : st + ln].copy()
             me_sl = it["mel"][:, st : st + ln].copy()
 
-            is_synthv = s < 8
-            if is_synthv:
+            is_refsynth = s < 8
+            if is_refsynth:
                 clean_val = 1.0
-                # Lightly clean-gate target silence frames on SynthV where cur_ph == sil and rms < 1e-4
+                # Lightly clean-gate target silence frames on Ref Synth where cur_ph == sil and rms < 1e-4
                 sil_gate = (c_sl == SIL_PH_IDX) & (pr_sl[1] <= -2.45)
                 if sil_gate.any():
                     me_sl[:, sil_gate] = SIL_MEL_FLOOR
@@ -1280,7 +1280,7 @@ def evaluate_flow2_splits(
     seed: int = 12345,
 ) -> Dict[str, Any]:
     """
-    Evaluate all 36 held-out validation files across SynthV 2, NUS-48E, GTSinger, Human Combined, Overall.
+    Evaluate all 36 held-out validation files across Ref Synth, NUS-48E, GTSinger, Human Combined, Overall.
     Always tracks both base_mel and refined_mel (at sigma_infer), plus HF-Mel (bins 55..80),
     F0 cents MAE, UV accuracy %, energy dB MAE, and duration log MAE.
     When compare_modes=True, also runs sigma=0.0 deterministic refiner for base vs sigma=0.0 vs sigma=0.20 table!
@@ -1309,7 +1309,7 @@ def evaluate_flow2_splits(
             "dur_cnt": 0,
         }
 
-    accs = {k: _empty_acc() for k in ("overall", "synthv2", "human_combined", "nus48e", "gtsinger")}
+    accs = {k: _empty_acc() for k in ("overall", "refsynth", "human_combined", "nus48e", "gtsinger")}
 
     for idx_it, it in enumerate(val_items):
         sid = int(it["singer_id"])
@@ -1389,8 +1389,8 @@ def evaluate_flow2_splits(
 
         src = it["_source"]
         buckets = ["overall"]
-        if src == "synthv":
-            buckets.append("synthv2")
+        if src == "refsynth":
+            buckets.append("refsynth")
         elif src == "nus48e":
             buckets.extend(["human_combined", "nus48e"])
         elif src == "gtsinger":
@@ -1613,8 +1613,8 @@ def dump_flow2_parity_fixture(
     out_dir.mkdir(parents=True, exist_ok=True)
     w = load_voxflow2_bin_numpy(bin_path)
 
-    # Pick held-out natalie_2_leg_1 (or first SynthV val item) with active singing + phrase onset
-    target_it = next((it for it in val_items if it["_uid"] == "natalie_2_leg_1"), val_items[0])
+    # Pick held-out chiffon_leg_1 (or first Ref Synth val item) with active singing + phrase onset
+    target_it = next((it for it in val_items if it["_uid"] == "chiffon_leg_1"), val_items[0])
     sid = int(target_it["singer_id"])
     clean_val = 1.0 if sid < 8 else 0.0
 
@@ -1754,8 +1754,8 @@ def render_e2e_vocos_sanity(
 ) -> Dict[str, Any]:
     """
     Render 4 held-out validation reconstructions end-to-end through vox_vocos_48k.bin:
-      - natalie_2 (SynthV 2)
-      - hayden_2 (SynthV 2)
+      - chiffon (Ref Synth)
+      - flannel (Ref Synth)
       - gtsinger_en_alto_1 (Real Human Alto)
       - gtsinger_en_tenor_1 (Real Human Tenor)
     Compares V2 VOXFLOW2 (both natural clean_studio and clean_studio=1.0) against V1 VOXFLOW1
@@ -1776,13 +1776,13 @@ def render_e2e_vocos_sanity(
         v1_model.load_state_dict(v1_ckpt["state_dict"])
 
     # Map UID -> raw wav path & gain for reference audio metrics
-    sv_wav_map = {j.uid: (j.wav_path, 1.0, j.max_seconds) for j in discover_synthv_corpus() if j.is_val}
+    sv_wav_map = {j.uid: (j.wav_path, 1.0, j.max_seconds) for j in discover_refsynth_corpus() if j.is_val}
     hu_wav_map = {j.uid: (j.wav_path, j.gain, None) for j in discover_human_corpus(OPEN_MANIFEST_PATH) if j.is_val}
 
     val_by_uid = {it["_uid"]: it for it in val_items}
     targets = [
-        ("natalie_2", "natalie_2_leg_1"),
-        ("hayden_2", "hayden_2_leg_1"),
+        ("chiffon", "chiffon_leg_1"),
+        ("flannel", "flannel_leg_1"),
         ("gtsinger_en_alto_1", "gtsinger_EN-Alto-1_Vibrato_Vibrato_my_heart_will_go_on_0001"),
         ("gtsinger_en_tenor_1", "gtsinger_EN-Tenor-1_Pharyngeal_Control_Group_Enchanted_0000"),
     ]
@@ -1816,7 +1816,7 @@ def render_e2e_vocos_sanity(
         sf.write(out_dir / f"{slug}_ref.wav", wav_ref, SR, subtype="PCM_16")
         ref_am = measure_audio_metrics(wav_ref)
 
-        # --- V2 VOXFLOW2 (natural clean_studio: 1.0 SynthV, 0.0 Human) ---
+        # --- V2 VOXFLOW2 (natural clean_studio: 1.0 Ref Synth, 0.0 Human) ---
         nat_clean = 1.0 if sid < 8 else 0.0
         sc11_nat = make_scalars_11(sc10, nat_clean)
         mel_v2, mel_v2_base, pros_v2 = flow2_model.infer_chunked(
@@ -1991,7 +1991,7 @@ def run_add_singer(args: argparse.Namespace) -> None:
 
     # Optional replay from existing corpus to preserve all existing singers
     replay_batcher = None
-    if not args.no_replay and SYNTHV_CACHE_DIR.exists() and HUMAN_CACHE_DIR.exists():
+    if not args.no_replay and REFSYNTH_CACHE_DIR.exists() and HUMAN_CACHE_DIR.exists():
         train_items, _, _, _, _ = prepare_all_caches(workers=args.workers)
         replay_batcher = Flow2StratifiedBatcher(train_items, crop_frames=args.crop_frames, seed=args.seed)
         print("[add-singer] Replay enabled (70% new singer / 30% existing 22-singer replay)", flush=True)
@@ -2340,11 +2340,11 @@ def train(args: argparse.Namespace) -> None:
                     splits = evaluate_flow2_splits(
                         eval_mod, val_items, device, sigma_infer=args.sigma_infer, compare_modes=False
                     )
-                    sv_m = splits["synthv2"]
+                    sv_m = splits["refsynth"]
                     hu_m = splits["human_combined"]
                     nu_m = splits["nus48e"]
                     gt_m = splits["gtsinger"]
-                    # Balanced selection score across SynthV 2 + Real Human + F0 precision
+                    # Balanced selection score across Ref Synth + Real Human + F0 precision
                     comb_score = (
                         0.40 * sv_m["mel_l1_e2e"]
                         + 0.30 * nu_m["mel_l1_e2e"]
@@ -2353,7 +2353,7 @@ def train(args: argparse.Namespace) -> None:
                     )
                     print(
                         f"  [VAL step {last_step:5d} ({src_tag})] score={comb_score:.4f}\n"
-                        f"    SynthV2 (24): Mel={sv_m['mel_l1_e2e']:.4f} (base={sv_m['base_mel_l1']:.4f}, hf={sv_m['hf_mel_l1']:.4f}/{sv_m['base_hf_mel_l1']:.4f}) | "
+                        f"    Ref Synth (24): Mel={sv_m['mel_l1_e2e']:.4f} (base={sv_m['base_mel_l1']:.4f}, hf={sv_m['hf_mel_l1']:.4f}/{sv_m['base_hf_mel_l1']:.4f}) | "
                         f"F0={sv_m['f0_cents_mae']:.1f}c | UV={sv_m['uv_acc_pct']:.2f}% | Dur={sv_m['dur_log_mae']:.4f}\n"
                         f"    Human   (12): Mel={hu_m['mel_l1_e2e']:.4f} (base={hu_m['base_mel_l1']:.4f}, hf={hu_m['hf_mel_l1']:.4f}/{hu_m['base_hf_mel_l1']:.4f}) | "
                         f"F0={hu_m['f0_cents_mae']:.1f}c | UV={hu_m['uv_acc_pct']:.2f}% | Dur={hu_m['dur_log_mae']:.4f}\n"
@@ -2472,7 +2472,7 @@ def train(args: argparse.Namespace) -> None:
     out_report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     print(f"\n=== FINAL VOXFLOW2 VALIDATION (Base vs Ref(0.0) vs Ref({args.sigma_infer:.2f}) vs Ref(0.20)) ===", flush=True)
-    for split_k in ("synthv2", "human_combined", "nus48e", "gtsinger", "overall"):
+    for split_k in ("refsynth", "human_combined", "nus48e", "gtsinger", "overall"):
         m = final_splits[split_k]
         m20 = splits_s20[split_k]
         print(

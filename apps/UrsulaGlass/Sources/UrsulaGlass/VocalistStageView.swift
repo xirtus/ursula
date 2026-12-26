@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Dark Liquid Glass vocal resonance stage featuring a bespoke vector female vocalist silhouette,
+/// Dark Glass vocal resonance stage featuring a bespoke vector female vocalist silhouette,
 /// glowing cyan/violet formant rings, and reactive mouth/throat harmonic ribbons driven by live `audioLevel`.
 struct VocalistStageView: View {
     let audioLevel: Double
@@ -13,7 +13,7 @@ struct VocalistStageView: View {
 
     var body: some View {
         ZStack {
-            // Frosted dark liquid-glass stage backdrop
+            // Frosted dark glass stage backdrop
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(
                     LinearGradient(
@@ -281,7 +281,7 @@ struct VocalistStageView: View {
         body.addCurve(to: p(0.68, 0.98), control1: p(0.59, 0.82), control2: p(0.66, 0.89))
         body.closeSubpath()
 
-        // Translucent liquid-glass silhouette fill
+        // Translucent glass silhouette fill
         context.fill(
             body,
             with: .linearGradient(
