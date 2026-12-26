@@ -130,7 +130,7 @@ Ursula ships a canonical **29-voice roster** spanning studio virtual vocalists, 
 
 | Group | Count | IDs | Canonical Slugs & Short Aliases | Profile / Language |
 |---|---:|---|---|---|
-| **Ref Synth Studio Voices** | **8** | `0 – 7` | `chiffon` (`chiffon`), `flannel` (`flannel`), `velour` (`velour`), `sateen` (`sateen`), `damask` (`damask`), `corduroy`, `voile` (`voile`), `organdy` | Studio-dry multi-timbre vocalists · English |
+| **Ref Synth Studio Voices** | **8** | `0 – 7` | `chiffon`, `flannel`, `velour`, `sateen`, `damask`, `corduroy`, `voile`, `organdy` | Studio-dry multi-timbre vocalists · English |
 | **NUS-48E Real Humans** | **12** | `8 – 19` | `nus48e_ADIZ` (`adiz`), `nus48e_JLEE` (`jlee`), `nus48e_JTAN` (`jtan`), `nus48e_KENN` (`kenn`), `nus48e_MCUR` (`mcur`), `nus48e_MPOL` (`mpol`), `nus48e_MPUR` (`mpur`), `nus48e_NJAT` (`njat`), `nus48e_PMAR` (`pmar`), `nus48e_SAMF` (`samf`), `nus48e_VKOW` (`vkow`), `nus48e_ZHIY` (`zhiy`) | 12 real human singers (diverse male/female timbres) · English |
 | **GTSinger Real Humans** | **2** | `20 – 21` | `gtsinger_EN-Alto-1` (`alto`), `gtsinger_EN-Tenor-1` (`tenor`) | Real expressive studio alto & tenor · English |
 | **Custom Characters** | **7** | `22 – 28` | `custom_anyone` (`anyone`), `custom_silence` (`silence`), `custom_want` (`want`), `custom_hereboy` (`hereboy`), `custom_mystic` (`mystic`), `custom_weekend` (`weekend`), `custom_snalla` (`snalla` / `skynda`) | Custom character voices · **Bilingual English (`22–26`) & Swedish (`27–28`)** |
@@ -297,3 +297,20 @@ Ursula's HNM physics carrier is not limited to human voices. Read the full imple
 3. **Shareable `< 500 KB` Voice Shells & Instrument Shells (`URSHELL1`)** — Rank-16 LoRA + timbre adapters trained in 3 minutes from 2–5 minutes of dry audio, distributing zero raw audio samples.
 4. **Live Singing Voice Conversion (SVC) & Mic-to-Instrument Mode** — sing, hum, or blow into a microphone and synthesize any Ursula voice or acoustic instrument in real time.
 5. **Cross-Platform Native Targets & SIMD (`RTF < 0.08x`)** — pure-Rust NEON/AVX2 register-tiled matmul, AUv3/VST3/CLAP plugins, WebAssembly `AudioWorklet`, and native **SexOS** zero-copy shared-memory audio service.
+
+---
+
+## References: The Free Datasets Ursula Learned From
+
+Ursula sings because researchers recorded, labelled and shared these collections for free. We are proud to have trained on them, and we recommend every one of them. None of their audio is in this repository.
+
+- **[GTSinger](https://huggingface.co/datasets/AaronZ345/GTSinger)** — professional singers, recorded in a studio, with the techniques they used marked by hand. Voices 20 (alto) and 21 (tenor), the acoustic model shared by all 29 voices, and the vocoders were trained on its English recordings. It gave Ursula its two most expressive human voices. License: [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
+  > Y. Zhang, C. Pan, W. Guo, R. Li, Z. Zhu, J. Wang, W. Xu, J. Lu, Z. Hong, C. Wang, L. Zhang, J. He, Z. Jiang, Y. Chen, C. Yang, J. Zhou, X. Cheng, Z. Zhao. [*GTSinger: A Global Multi-Technique Singing Corpus with Realistic Music Scores for All Singing Tasks*](https://arxiv.org/abs/2409.13832). NeurIPS 2024, Datasets and Benchmarks Track.
+- **[NUS-48E](https://ieeexplore.ieee.org/document/6694316/)** — twelve people singing and speaking the same songs, with every phoneme labelled. Voices 8 to 19, the shared acoustic model and the `VOXVOC01` vocoder were trained on its singing. It gave Ursula twelve different human voices and taught it how sung English differs from spoken English. Terms: research use only.
+  > Z. Duan, H. Fang, B. Li, K. C. Sim, Y. Wang. *The NUS Sung and Spoken Lyrics Corpus: A Quantitative Comparison of Singing and Speech*. APSIPA ASC 2013.
+- **[VCTK](https://doi.org/10.7488/ds/2645)** — English read by 110 speakers with many accents. The `VOXVOC02` vocoder was trained on 500 of its recordings. Its clean, dry speech sharpened Ursula's consonants. License: open, with attribution (see the dataset page).
+  > J. Yamagishi, C. Veaux, K. MacDonald. *CSTR VCTK Corpus: English Multi-speaker Corpus for CSTR Voice Cloning Toolkit (version 0.92)*. University of Edinburgh, 2019.
+- **[TinySOL](https://doi.org/10.5281/zenodo.3685367)** — single notes from orchestral instruments, recorded at Ircam. The `VOXVOC02` vocoder was trained on it, and its error on instrument notes fell by more than half. License: [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+  > C.-E. Cella, D. Ghisi, V. Lostanlen, F. Lévy, J. Fineberg, Y. Maresz. *TinySOL: an audio dataset of isolated musical notes*. Zenodo, 2020.
+- **[GuitarSet](https://doi.org/10.5281/zenodo.3371780)** — acoustic guitar playing with detailed transcriptions. The `VOXVOC02` vocoder was trained on it, which taught it plucked strings. License: [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+  > Q. Xi, R. Bittner, J. Pauwels, X. Ye, J. P. Bello. *GuitarSet: A Dataset for Guitar Transcription*. ISMIR 2018.
