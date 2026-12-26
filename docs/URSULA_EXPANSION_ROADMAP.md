@@ -248,7 +248,7 @@ Freeze the base `VOXVOC01` + `VOXFLOW2`/`VOXINST2` weights and store only Rank-1
 - **Zero Audio Samples Ever Distributed:** A `.shell` file contains strictly low-rank linear matrices and spectral bias vectors—zero PCM snippets, zero wavetables—making shells instant to download (`< 0.4 MB`), DAW-project-embeddable, and free of raw sample-redistribution bloat.
 - **Zero-Overhead Runtime Merge & Continuous Timbre Morphing:**
   - For static playback, `B @ A` merges once into the in-memory layer weights on shell load (`< 2 ms`), incurring **0% extra inference latency**!
-  - For live morphing between two shells (e.g., `60% Organdy + 40% Solo Cello`, or `70% Alto Sax + 30% Clarinet`), Ursula evaluates `x @ A_1^T @ B_1^T * (1 - μ) + x @ A_2^T @ B_2^T * μ` dynamically in `< 3%` extra FLOPs!
+  - For live morphing between two shells (e.g., `60% Grace + 40% Solo Cello`, or `70% Alto Sax + 30% Clarinet`), Ursula evaluates `x @ A_1^T @ B_1^T * (1 - μ) + x @ A_2^T @ B_2^T * μ` dynamically in `< 3%` extra FLOPs!
 
 ---
 

@@ -1617,7 +1617,7 @@ class OracleRunner:
         out_a = tmp / "ursula_nat_a.wav"
         out_b = tmp / "ursula_nat_b.wav"
         args_nat = [
-            "play-note", str(m22), str(voc), "chiffon", "aa", "64", "1.5",
+            "play-note", str(m22), str(voc), "laura", "aa", "64", "1.5",
             str(out_a), "--refine-steps", "0", "--clean-studio", "1.0", "--seed", "42",
         ]
         rc_a, _oa, err_a, dt_a = self._run_cmd(args_nat, timeout=120.0)
@@ -1637,7 +1637,7 @@ class OracleRunner:
             q["render_ms"] = dt_a
             q["refine_steps"] = 0
             q["model"] = "ursula_flow2_22.bin"
-            q["singer"] = "chiffon"
+            q["singer"] = "laura"
             problems = []
             if sr_a != 48000:
                 problems.append(f"sr={sr_a} != 48000")
@@ -1688,7 +1688,7 @@ class OracleRunner:
         leg_dbl = tmp / "legacy_sing_double.wav"
         leg_p24 = tmp / "legacy_sing_pcm24.wav"
         leg_f32 = tmp / "legacy_sing_f32.wav"
-        base_sing = ["sing", str(m22), str(voc), "chiffon", "la oh", "64,67"]
+        base_sing = ["sing", str(m22), str(voc), "laura", "la oh", "64,67"]
 
         rc_lm, _olm, err_lm, dt_lm = self._run_cmd(base_sing + [str(leg_mono), "--refine-steps", "0", "--seed", "42"], timeout=120.0)
         if rc_lm != 0 or not leg_mono.is_file():
@@ -1757,7 +1757,7 @@ class OracleRunner:
                 {
                     "format": "opensing/v1",
                     "id": "ursula-nat",
-                    "name": "Ursula Chiffon",
+                    "name": "Ursula Laura",
                     "languages": ["en"],
                     "range": ["E3", "E5"],
                     "modes": ["bright"],
@@ -1778,7 +1778,7 @@ class OracleRunner:
                     "numMels": 80,
                     "phonemeCount": 42,
                     "singerId": 0,
-                    "singerSlug": "chiffon",
+                    "singerSlug": "laura",
                     "recommendedCleanStudio": 1.0,
                     "recommendedRefineSteps": 0,
                 },

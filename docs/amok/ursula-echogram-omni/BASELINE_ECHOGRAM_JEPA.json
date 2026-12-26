@@ -3456,13 +3456,13 @@
     "tempo_bpm": 95,
     "renders": [
       {
-        "singer": "chiffon",
+        "singer": "laura",
         "vocoder": "VOXVOC01",
-        "file": "chiffon_voxvoc01.wav",
+        "file": "laura_voxvoc01.wav",
         "echogram": {
           "schema": "echogram.v1",
-          "file": "chiffon_voxvoc01.wav",
-          "path": "/private/tmp/ursula_echogram_audit/sing_renders/chiffon_voxvoc01.wav",
+          "file": "laura_voxvoc01.wav",
+          "path": "/private/tmp/ursula_echogram_audit/sing_renders/laura_voxvoc01.wav",
           "sr": 48000,
           "channels": 1,
           "dtype": "int16",
@@ -3551,13 +3551,13 @@
         }
       },
       {
-        "singer": "chiffon",
+        "singer": "laura",
         "vocoder": "VOXVOC02-Probe",
-        "file": "chiffon_voxvoc02_probe.wav",
+        "file": "laura_voxvoc02_probe.wav",
         "echogram": {
           "schema": "echogram.v1",
-          "file": "chiffon_voxvoc02_probe.wav",
-          "path": "/private/tmp/ursula_echogram_audit/sing_renders/chiffon_voxvoc02_probe.wav",
+          "file": "laura_voxvoc02_probe.wav",
+          "path": "/private/tmp/ursula_echogram_audit/sing_renders/laura_voxvoc02_probe.wav",
           "sr": 48000,
           "channels": 1,
           "dtype": "int16",
@@ -3646,13 +3646,13 @@
         }
       },
       {
-        "singer": "chiffon",
+        "singer": "laura",
         "vocoder": "VOXVOC02-P2",
-        "file": "chiffon_voxvoc02_p2.wav",
+        "file": "laura_voxvoc02_p2.wav",
         "echogram": {
           "schema": "echogram.v1",
-          "file": "chiffon_voxvoc02_p2.wav",
-          "path": "/private/tmp/ursula_echogram_audit/sing_renders/chiffon_voxvoc02_p2.wav",
+          "file": "laura_voxvoc02_p2.wav",
+          "path": "/private/tmp/ursula_echogram_audit/sing_renders/laura_voxvoc02_p2.wav",
           "sr": 48000,
           "channels": 1,
           "dtype": "int16",
@@ -3741,13 +3741,13 @@
         }
       },
       {
-        "singer": "flannel",
+        "singer": "owen",
         "vocoder": "VOXVOC01",
-        "file": "flannel_voxvoc01.wav",
+        "file": "owen_voxvoc01.wav",
         "echogram": {
           "schema": "echogram.v1",
-          "file": "flannel_voxvoc01.wav",
-          "path": "/private/tmp/ursula_echogram_audit/sing_renders/flannel_voxvoc01.wav",
+          "file": "owen_voxvoc01.wav",
+          "path": "/private/tmp/ursula_echogram_audit/sing_renders/owen_voxvoc01.wav",
           "sr": 48000,
           "channels": 1,
           "dtype": "int16",
@@ -3836,13 +3836,13 @@
         }
       },
       {
-        "singer": "flannel",
+        "singer": "owen",
         "vocoder": "VOXVOC02-Probe",
-        "file": "flannel_voxvoc02_probe.wav",
+        "file": "owen_voxvoc02_probe.wav",
         "echogram": {
           "schema": "echogram.v1",
-          "file": "flannel_voxvoc02_probe.wav",
-          "path": "/private/tmp/ursula_echogram_audit/sing_renders/flannel_voxvoc02_probe.wav",
+          "file": "owen_voxvoc02_probe.wav",
+          "path": "/private/tmp/ursula_echogram_audit/sing_renders/owen_voxvoc02_probe.wav",
           "sr": 48000,
           "channels": 1,
           "dtype": "int16",
@@ -3931,13 +3931,13 @@
         }
       },
       {
-        "singer": "flannel",
+        "singer": "owen",
         "vocoder": "VOXVOC02-P2",
-        "file": "flannel_voxvoc02_p2.wav",
+        "file": "owen_voxvoc02_p2.wav",
         "echogram": {
           "schema": "echogram.v1",
-          "file": "flannel_voxvoc02_p2.wav",
-          "path": "/private/tmp/ursula_echogram_audit/sing_renders/flannel_voxvoc02_p2.wav",
+          "file": "owen_voxvoc02_p2.wav",
+          "path": "/private/tmp/ursula_echogram_audit/sing_renders/owen_voxvoc02_p2.wav",
           "sr": 48000,
           "channels": 1,
           "dtype": "int16",
@@ -4027,7 +4027,7 @@
       }
     ],
     "cross_vocoder_jepa": {
-      "chiffon": {
+      "laura": {
         "voxvoc01_vs_voxvoc02_p2": {
           "composite_energy": 1.5316,
           "latent_l2": 2.5194,
@@ -4043,7 +4043,7 @@
           "mel_l1_db": 1.358
         }
       },
-      "flannel": {
+      "owen": {
         "voxvoc01_vs_voxvoc02_p2": {
           "composite_energy": 2.5157,
           "latent_l2": 3.7899,

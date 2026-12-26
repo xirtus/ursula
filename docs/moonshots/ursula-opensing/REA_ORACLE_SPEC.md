@@ -182,7 +182,7 @@ Maps Ursula's native zero-dependency `.bin` models directly into `.osing` withou
     "numMels": 80,
     "phonemeCount": 42,
     "singerId": 0,
-    "singerSlug": "chiffon",
+    "singerSlug": "laura",
     "recommendedCleanStudio": 1.0,
     "recommendedRefineSteps": 0,
     "recommendedRefineSigma": 0.08,
@@ -514,11 +514,11 @@ In addition to OpenSing's note-level checks, Ursula's extended quality gate (`--
 | --- | --- | --- |
 | Sample rate & bit depth | `48000` Hz, `pcm_s16le` (or `24`/`f32` opt-in) | Already satisfied in `wav.rs` |
 | Peak / RMS dBFS | No clipping (`peak_dbfs <= -0.3`), sane vocal level | Gate enforced |
-| Zero-Crossing Rate (ZCR Hz) | `0.5 * sr * count(sign changes) / (N - 1)` | Ref Synth copy-synth currently **2.6–3.1x** reference (`chiffon`: 1257→3854, `flannel`: 1564→3986, `organdy`: 2134→4323 Hz) |
+| Zero-Crossing Rate (ZCR Hz) | `0.5 * sr * count(sign changes) / (N - 1)` | Ref Synth copy-synth currently **2.6–3.1x** reference (`laura`: 1257→3854, `owen`: 1564→3986, `grace`: 2134→4323 Hz) |
 | ZCR Ratio vs Reference | `zcr_test / max(zcr_ref, 1.0)` (target `~0.85–1.15`) | Flags phase-vocoded/noisy HF timbre |
-| HNR by Band (dB) | Autocorrelation peak ratio `10*log10(r_max / (1 - r_max))` in voiced frames per band | Controlled probe: Alto refine 0→8 dropped HNR `19.5 → 17.8 dB`, Chiffon `19.5 → 15.3 dB` |
+| HNR by Band (dB) | Autocorrelation peak ratio `10*log10(r_max / (1 - r_max))` in voiced frames per band | Controlled probe: Alto refine 0→8 dropped HNR `19.5 → 17.8 dB`, Laura `19.5 → 15.3 dB` |
 | Spectral Tilt (dB/oct) | Linear regression slope of log-band energy vs `log2(center_hz)` | Captures thin/bright vs warm balance |
-| 7-Band Relative Energy (dB) | `<200`, `200-1k`, `1-3k`, `3-6k`, `6-10k`, `10-16k`, `>16k` Hz relative to total | Chiffon MIDI 64: `<200 Hz` `-51.2 dB`, `6-10 kHz` `-26.4 dB` (vs Alto `-31.3` / `-37.9 dB`) |
+| 7-Band Relative Energy (dB) | `<200`, `200-1k`, `1-3k`, `3-6k`, `6-10k`, `10-16k`, `>16k` Hz relative to total | Laura MIDI 64: `<200 Hz` `-51.2 dB`, `6-10 kHz` `-26.4 dB` (vs Alto `-31.3` / `-37.9 dB`) |
 | 22 vs 29 Model Routing | Singers `0..=21` → `ursula_flow2_22.bin`; `22..=28` → `ursula_flow2_29.bin` (unless explicit override) | Prevents measured base-22 regression (`base_mel_l1`: `0.7498→0.7638`, `mel_l1_e2e`: `0.8437→0.8816`, `hf_mel_l1`: `0.7432→0.7748`, `f0_cents_mae`: `44.88→45.34`, `uv_acc`: `96.49→96.27%`) |
 | `refine_steps` / `refine_sigma` Metadata | Report exact values used in JSON/oracle output; reconcile Studio default `0` vs CLI default `8` | Avoids silent mismatch across Studio & CLI |
 

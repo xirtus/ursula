@@ -79,17 +79,17 @@ SIGMA_INIT = 0.5
 BLICKS_PER_SECOND = 1_411_200_000.0
 
 SINGERS: List[str] = [
-    "chiffon",  # 0
-    "flannel",   # 1
-    "velour",   # 2
-    "sateen",   # 3
-    "damask",      # 4
-    "corduroy",      # 5
-    "voile",     # 6
-    "organdy",    # 7
+    "laura",  # 0
+    "owen",   # 1
+    "marcus",   # 2
+    "nina",   # 3
+    "theo",      # 4
+    "henry",      # 5
+    "ivy",     # 6
+    "grace",    # 7
 ]
 SINGER_TO_IDX: Dict[str, int] = {s: i for i, s in enumerate(SINGERS)}
-REALTIME_SINGERS = {"sateen", "damask", "corduroy", "voile", "organdy"}
+REALTIME_SINGERS = {"nina", "theo", "henry", "ivy", "grace"}
 
 PHONEMES_42: List[str] = [
     "sil", "br",

@@ -95,14 +95,14 @@ from train_flow_acoustic import (  # noqa: E402
 # 22-Singer Canonical Roster & Exact VOXFLOW1 Binary Size
 # =============================================================================
 REFSYNTH_SINGERS: List[str] = [
-    "chiffon",  # 0
-    "flannel",   # 1
-    "velour",   # 2
-    "sateen",   # 3
-    "damask",      # 4
-    "corduroy",      # 5
-    "voile",     # 6
-    "organdy",    # 7
+    "laura",  # 0
+    "owen",   # 1
+    "marcus",   # 2
+    "nina",   # 3
+    "theo",      # 4
+    "henry",      # 5
+    "ivy",     # 6
+    "grace",    # 7
 ]
 
 NUS48E_SINGERS: List[str] = [

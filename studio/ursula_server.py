@@ -310,6 +310,14 @@ EARLIER_NAME_TO_ID: Dict[int, int] = {
     0x149EF30005D95C4E: 26,
     0x7185712771A19F94: 27,
     0x387046C966856854: 28,
+    0x2FD9AF87502D27B8: 0,
+    0x1CCFBA922FF418AF: 1,
+    0xEC4983D1A5412716: 2,
+    0xCA8206C31C6915E5: 3,
+    0x7F8C0EBE8AD68F06: 4,
+    0xC16464A9815306E2: 5,
+    0x82BB368289E43B96: 6,
+    0xF9313FEE2F340B61: 7,
 }
 
 
@@ -483,7 +491,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "chiffon",
+        "recommended_singer": "laura",
         "notes": "Codex signature oceanic benchmark phrase.",
     },
     # --- Studio Benchmark & Expressive Drills ---
@@ -501,7 +509,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "chiffon",
+        "recommended_singer": "laura",
         "notes": "Canonical A/B sibilant + legato reference melody.",
     },
     {
@@ -535,7 +543,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "velour",
+        "recommended_singer": "marcus",
         "notes": "Affricate stop closures (/tʃ/) and high-density fricative clusters.",
     },
     {
@@ -552,7 +560,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "organdy",
+        "recommended_singer": "grace",
         "notes": "High-tension upper-mix belt (CC11 +0.85, low breath).",
     },
     {
@@ -569,7 +577,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "chiffon",
+        "recommended_singer": "laura",
         "notes": "Intimate close-mic whisper air (CC2 0.88, relaxed glottis).",
     },
 ]

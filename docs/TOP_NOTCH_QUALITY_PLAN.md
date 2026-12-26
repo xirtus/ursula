@@ -72,9 +72,9 @@ Measured on those pairs:
 | GTSinger EN-Alto-1 | 0.168 -> 0.159 | 3372 -> 3347 | -20.3 -> -21.3 dB |
 | GTSinger EN-Tenor-1 | 0.077 -> 0.077 | 1522 -> 1408 | -28.7 -> -29.0 dB |
 | NUS-48E MCUR sing | 0.133 -> 0.132 | 2731 -> 2794 | -29.5 -> -30.1 dB |
-| Ref Synth `chiffon` | 0.122 -> 0.122 | 1257 -> **3854** | -29.7 -> -30.2 dB |
-| Ref Synth `flannel` | 0.142 -> 0.142 | 1564 -> **3986** | -26.7 -> -27.5 dB |
-| Ref Synth `organdy` | 0.158 -> 0.158 | 2134 -> **4323** | -36.4 -> -37.5 dB |
+| Ref Synth `laura` | 0.122 -> 0.122 | 1257 -> **3854** | -29.7 -> -30.2 dB |
+| Ref Synth `owen` | 0.142 -> 0.142 | 1564 -> **3986** | -26.7 -> -27.5 dB |
+| Ref Synth `grace` | 0.158 -> 0.158 | 2134 -> **4323** | -36.4 -> -37.5 dB |
 
 The spectral envelope and high-frequency energy are essentially identical; the
 waveform's zero-crossing structure is not. For the bright/soprano material, the
@@ -161,7 +161,7 @@ waveform with 2-3x the reference ZCR.
 * In a controlled 2.5 s note render (same model, seed, and controls):
   * Alto MIDI 64: refine 0 -> 8 raised spectral centroid **695 -> 852 Hz** and
     lowered harmonic-to-noise proxy **19.5 -> 17.8 dB**.
-  * Chiffon MIDI 64: centroid **864 -> 949 Hz**, HNR **19.5 -> 15.3 dB**.
+  * Laura MIDI 64: centroid **864 -> 949 Hz**, HNR **19.5 -> 15.3 dB**.
   More refine steps currently mean *brighter and noisier*, not automatically more
   natural. The Studio is not using the CLI default and nobody has a listening gate
   for either.
@@ -177,7 +177,7 @@ MIDI 64 note with the same settings:
 | Voice | Energy < 200 Hz | 6-10 kHz band | HF/HNR proxy |
 |---|---:|---:|---:|
 | GTSinger EN-Alto-1 | -31.3 dB | -37.9 dB | 19.5 dB |
-| Ref Synth Chiffon | **-51.2 dB** | **-26.4 dB** | 19.5 dB |
+| Ref Synth Laura | **-51.2 dB** | **-26.4 dB** | 19.5 dB |
 
 The Ref Synth/Custom timbres are deliberately "crisp", but 20 dB less low chest and
 11 dB more 6-10 kHz is the thin, shiny side of tin-like. The flow model and its
