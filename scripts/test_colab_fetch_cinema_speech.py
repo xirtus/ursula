@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Stdlib unit tests for scripts/colab_fetch_cinema_speech.py."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import types
+import unittest
+from unittest import mock
+import zipfile
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+SCRIPT = SCRIPT_DIR / "colab_fetch_cinema_speech.py"
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import colab_fetch_cinema_speech as fetcher  # noqa: E402
+
+
+def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        cwd=str(SCRIPT_DIR.parent),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+class TestColabFetchCinemaSpeech(unittest.TestCase):
+    def test_stdlib_only_imports_at_module_load(self) -> None:
+        # Importing the module must not eagerly pull heavy HF/datasets/soundfile packages.
+        code = (
+            "import sys; sys.path.insert(0, %r); "
+            "import colab_fetch_cinema_speech; "
+            "bad = [m for m in ('datasets', 'huggingface_hub', 'soundfile', 'pyarrow', 'torch') if m in sys.modules]; "
+            "assert not bad, f'eager heavy imports: {bad}'"
+        ) % str(SCRIPT_DIR)
+        res = subprocess.run([sys.executable, "-c", code], text=True, capture_output=True, check=False)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+    def test_dry_run_firewall_and_profiles(self) -> None:
+        for profile in ("quick", "cinema", "full"):
+            with self.subTest(profile=profile):
+                res = run_cli("--dry-run", "--profile", profile)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                out = res.stdout
+                self.assertIn("raw_wavs_clean", out)
+                self.assertIn("raw_wavs_acting", out)
+                self.assertIn("speech_manifest.jsonl", out)
+                self.assertIn("sanchit-gandhi/vctk", out)
+                self.assertIn("ylacombe/expresso", out)
+                self.assertIn("parler-tts/libritts_r_filtered", out)
+                self.assertIn("xbgoose/ravdess", out)
+                self.assertIn("MikhailT/lj-speech", out)
+                self.assertIn("GTSinger/GTSinger", out)
+                self.assertIn("deepvk/NonverbalTTS", out)
+                self.assertIn("niobures/EmoV-DB", out)
+                self.assertIn("TTS-AGI/voice-acting-pipeline-output", out)
+                self.assertIn("Arsenal/StoryTTS", out)
+                self.assertIn("HKUSTAudio/ISCSLP2026-CoT-TTS", out)
+                self.assertIn("FreedomIntelligence/ExpressiveSpeech", out)
+                self.assertIn("archive.org/otr", out)
+
+    def test_skip_archive_excludes_archive_sources(self) -> None:
+        res = run_cli("--dry-run", "--skip-archive")
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertNotIn('"archive_otr"', res.stdout)
+        self.assertNotIn('"archive_noir"', res.stdout)
+        self.assertNotIn('"archive_librivox"', res.stdout)
+
+    def test_public_only_filters_and_refuses_explicit_research(self) -> None:
+        res = run_cli("--dry-run", "--public-only")
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        payload = json.loads(res.stdout[res.stdout.index("{") :])
+        tiers = {item["license_tier"] for item in payload["sources"]}
+        self.assertEqual(tiers, {"PUBLIC_OK"})
+
+        bad = run_cli("--dry-run", "--public-only", "--sources", "expresso")
+        self.assertEqual(bad.returncode, 2, msg=f"stdout={bad.stdout}\nstderr={bad.stderr}")
+        self.assertIn("REFUSED", bad.stderr)
+        self.assertIn("RESEARCH_LOCAL_ONLY", bad.stderr)
+
+    def test_self_test_passes(self) -> None:
+        res = run_cli("--self-test")
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("[SELF-TEST] PASS", res.stdout)
+
+    def test_vad_segmentation_and_65hz_hum_attenuation(self) -> None:
+        sr = fetcher.TARGET_SAMPLE_RATE
+        sig = fetcher._synth_speech_like_signal(
+            sr,
+            [(0.4, 3.6), (4.8, 8.2)],
+            total_s=9.0,
+            amp=0.4,
+            noise_amp=0.001,
+            hum_amp=0.12,
+            hf_amp=0.10,
+        )
+        # Verify 65 Hz high-pass measurably attenuates 60 Hz hum.
+        hum_only = [0.25 * math.sin(2.0 * math.pi * 60.0 * i / sr) for i in range(sr * 2)]
+        hum_filt = fetcher._apply_highpass_1st_order(hum_only, sr, 65.0)
+        rms_before = fetcher.compute_audio_metrics(hum_only, sr)["rms"]
+        rms_after = fetcher.compute_audio_metrics(hum_filt[sr // 2 :], sr)["rms"]
+        self.assertLess(rms_after, rms_before * 0.85, "65 Hz high-pass should attenuate 60 Hz hum")
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "radio_drama.wav"
+            out = Path(td) / "acting_out"
+            fetcher.write_wav_pcm16(src, sig, sr)
+            segs, _rej = fetcher.clean_and_segment_audio(
+                src,
+                out,
+                "drama_ep1",
+                acoustic_role="acting",
+                highpass_hz=65.0,
+                prefer_ffmpeg=False,
+            )
+            self.assertEqual(len(segs), 2)
+            for seg in segs:
+                self.assertGreaterEqual(seg["duration_s"], 2.0)
+                self.assertLessEqual(seg["duration_s"], 12.0)
+                self.assertGreaterEqual(seg["snr_db"], fetcher.MIN_SNR_ACTING_DB)
+                self.assertTrue(Path(seg["path"]).is_file())
+
+    def test_firewall_rejections_and_clean_vs_acting_snr_gate(self) -> None:
+        sr = fetcher.TARGET_SAMPLE_RATE
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = root / "out"
+
+            # Clipped signal (>0.005 clip ratio)
+            clipped = root / "clipped.wav"
+            fetcher.write_wav_pcm16(clipped, [1.0 if (i % 20) < 10 else -1.0 for i in range(sr * 3)], sr)
+            segs, rej = fetcher.clean_and_segment_audio(clipped, out, "c", acoustic_role="clean", prefer_ffmpeg=False)
+            self.assertEqual(segs, [])
+            self.assertIn("clipped", rej)
+
+            # Silent signal (rms < 0.01)
+            silent = root / "silent.wav"
+            fetcher.write_wav_pcm16(silent, [0.001 * math.sin(i * 0.05) for i in range(sr * 3)], sr)
+            segs, rej = fetcher.clean_and_segment_audio(silent, out, "s", acoustic_role="clean", prefer_ffmpeg=False)
+            self.assertEqual(segs, [])
+            self.assertIn("silent", rej)
+
+            # Constant music/noise bed (low dynamic SNR)
+            bed = root / "music_bed.wav"
+            bed_sig = [0.18 * math.sin(2.0 * math.pi * 240.0 * i / sr) + 0.12 * math.sin(2.0 * math.pi * 360.0 * i / sr) for i in range(sr * 4)]
+            fetcher.write_wav_pcm16(bed, bed_sig, sr)
+            segs, rej = fetcher.clean_and_segment_audio(bed, out, "b", acoustic_role="acting", prefer_ffmpeg=False)
+            self.assertEqual(segs, [])
+            self.assertIn("low_snr_or_bed", rej)
+
+            # Ultra-narrowband pure low-freq tone rejected on clean role HF check
+            narrow = root / "narrow.wav"
+            narrow_sig = fetcher._synth_speech_like_signal(
+                sr, [(0.3, 3.2)], total_s=3.8, amp=0.45, noise_amp=0.0005, hf_amp=0.0
+            )
+            fetcher.write_wav_pcm16(narrow, narrow_sig, sr)
+            segs, rej = fetcher.clean_and_segment_audio(
+                narrow, out, "n", acoustic_role="clean", min_hf_ratio=0.002, prefer_ffmpeg=False
+            )
+            self.assertEqual(segs, [])
+            self.assertIn("ultra_narrowband", rej)
+
+            # Moderate-SNR clip (~13 dB) must be REJECTED by clean (>=16 dB) but ACCEPTED by acting (>=10 dB).
+            mid_snr = fetcher._synth_speech_like_signal(
+                sr, [(0.3, 3.2)], total_s=4.0, amp=0.45, noise_amp=0.075, hf_amp=0.08
+            )
+            metrics = fetcher.compute_audio_metrics(mid_snr, sr)
+            self.assertGreaterEqual(metrics["snr_est_db"], 10.0)
+            self.assertLess(metrics["snr_est_db"], 16.0)
+            ok_clean, reason_clean, _ = fetcher.evaluate_segment_firewall(
+                mid_snr, sr, acoustic_role="clean"
+            )
+            ok_acting, reason_acting, _ = fetcher.evaluate_segment_firewall(
+                mid_snr, sr, acoustic_role="acting"
+            )
+            self.assertFalse(ok_clean, f"Expected clean firewall rejection, got {reason_clean} ({metrics})")
+            self.assertTrue(ok_acting, f"Expected acting acceptance, got {reason_acting} ({metrics})")
+
+            # Held-out exclusion substrings
+            for bad_name in ("spk-fresh-01.wav", "spk_fresh_02.wav", "._mac.wav"):
+                bad_p = root / bad_name
+                fetcher.write_wav_pcm16(bad_p, mid_snr, sr)
+                segs, rej = fetcher.clean_and_segment_audio(bad_p, out, "x", prefer_ffmpeg=False)
+                self.assertEqual(segs, [])
+                self.assertEqual(rej.get("excluded_path"), 1)
+
+    def test_manifest_schema_contract(self) -> None:
+        rec = fetcher.build_manifest_record(
+            path="/content/ursula_matrix/raw_wavs_acting/nonverbal_tts/clip_001.wav",
+            speaker_id="spk 01!",
+            source_dataset="nonverbal_tts",
+            channel_tag="nonverbal",
+            emotion="amused",
+            nonverbal_tags=["laugh", "breath"],
+            text="Ha! That was close.",
+            duration_s=3.45,
+            snr_db=18.2,
+            hf_ratio=0.042,
+            license_tier="PUBLIC_OK",
+            acoustic_role="acting",
+            split="train",
+        )
+        self.assertEqual(set(rec.keys()), set(fetcher.MANIFEST_REQUIRED_FIELDS))
+        self.assertEqual(fetcher.validate_manifest_record(rec), [])
+
+        bad = dict(rec)
+        bad["acoustic_role"] = "clean"
+        bad["snr_db"] = 12.0
+        self.assertTrue(fetcher.validate_manifest_record(bad))
+
+    def test_updated_source_specs_l1_l2_l3(self) -> None:
+        lj = fetcher.SOURCE_REGISTRY["lj_speech"]
+        self.assertEqual(lj.backend, "hf_datasets")
+        self.assertEqual(lj.repo_id, "MikhailT/lj-speech")
+        self.assertEqual(lj.split_hint, "full")
+        self.assertNotIn("keithito/lj_speech", lj.fallback_repos)
+        self.assertIn("LJSpeech-1.1.tar.bz2", lj.notes)
+
+        emov = fetcher.SOURCE_REGISTRY["emovdb"]
+        self.assertEqual(emov.backend, "hf_repo_files")
+        self.assertEqual(emov.repo_id, "niobures/EmoV-DB")
+        self.assertEqual(emov.subdir_filter, "emov_db/")
+        self.assertIn("Abhinay45/EmovDB", emov.notes)
+
+        story = fetcher.SOURCE_REGISTRY["story_tts"]
+        self.assertEqual(story.backend, "hf_zip")
+        self.assertEqual(story.repo_id, "Arsenal/StoryTTS")
+        self.assertIn("StoryTTS.zip", story.notes)
+
+        self.assertLessEqual(fetcher.ARCHIVE_ITEM_TIMEOUT_S, 25.0)
+
+    def test_zip_member_safety_and_zip_slip_guard(self) -> None:
+        def _info(name: str, *, mode: int = 0o100644) -> zipfile.ZipInfo:
+            zi = zipfile.ZipInfo("placeholder")
+            zi.filename = name  # bypass ZipInfo.__init__ NUL truncation to test our guard directly
+            zi.external_attr = mode << 16
+            return zi
+
+        self.assertEqual(fetcher.is_safe_zip_member(_info("StoryTTS/ep1/seg001.wav")), (True, "ok"))
+        self.assertEqual(fetcher.is_safe_zip_member(_info("StoryTTS/ep1/")), (False, "dir"))
+        self.assertEqual(fetcher.is_safe_zip_member(_info("StoryTTS/transcript.txt")), (False, "non_audio"))
+        for bad in (
+            "../evil.wav",
+            "StoryTTS/../../evil.wav",
+            "/etc/evil.wav",
+            "\\windows\\evil.wav",
+            "C:\\evil.wav",
+            "StoryTTS/a\x00b.wav",
+        ):
+            with self.subTest(bad=bad):
+                ok, reason = fetcher.is_safe_zip_member(_info(bad))
+                self.assertFalse(ok)
+                self.assertEqual(reason, "unsafe_path")
+        ok_sym, reason_sym = fetcher.is_safe_zip_member(_info("StoryTTS/link.wav", mode=0o120777))
+        self.assertFalse(ok_sym)
+        self.assertEqual(reason_sym, "unsafe_symlink")
+        for excl in ("StoryTTS/spk-fresh-01.wav", "StoryTTS/_fresh_02.wav", "StoryTTS/._mac.wav"):
+            ok_ex, reason_ex = fetcher.is_safe_zip_member(_info(excl))
+            self.assertFalse(ok_ex)
+            self.assertEqual(reason_ex, "excluded_path")
+
+    def test_fetch_hf_zip_source_extracts_valid_and_blocks_unsafe(self) -> None:
+        sr = fetcher.TARGET_SAMPLE_RATE
+        sig = fetcher._synth_speech_like_signal(
+            sr, [(0.3, 3.2)], total_s=3.8, amp=0.45, noise_amp=0.001, hf_amp=0.10
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            good_wav = root / "good.wav"
+            fetcher.write_wav_pcm16(good_wav, sig, sr)
+            wav_bytes = good_wav.read_bytes()
+
+            zip_path = root / "StoryTTS.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("StoryTTS/ep1/seg001.wav", wav_bytes)
+                zf.writestr("../escape.wav", wav_bytes)
+                zf.writestr("/abs_escape.wav", wav_bytes)
+                zf.writestr("StoryTTS/spk-fresh-holdout.wav", wav_bytes)
+                zf.writestr("StoryTTS/transcript.txt", b"hello world")
+                sym = zipfile.ZipInfo("StoryTTS/sym.wav")
+                sym.external_attr = 0o120777 << 16
+                zf.writestr(sym, b"/etc/passwd")
+
+            fake_hf = types.SimpleNamespace(
+                list_repo_files=lambda repo_id, repo_type="dataset": ["StoryTTS.zip", "transcript"],
+                hf_hub_download=lambda repo_id, filename, repo_type="dataset": str(zip_path),
+            )
+            out_dir = root / "raw_wavs_acting"
+            manifest = root / "speech_manifest.jsonl"
+            spec = fetcher.SOURCE_REGISTRY["story_tts"]
+            with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}):
+                added, rej = fetcher.fetch_hf_zip_source(
+                    spec,
+                    out_dir,
+                    manifest,
+                    max_clips=5,
+                    highpass_hz=65.0,
+                    seen_paths=set(),
+                    existing_count=0,
+                )
+            self.assertEqual(added, 1, msg=f"rejects={rej}")
+            self.assertEqual(rej.get("unsafe_path"), 2)
+            self.assertEqual(rej.get("excluded_path"), 1)
+            self.assertEqual(rej.get("unsafe_symlink"), 1)
+            self.assertFalse((root.parent / "escape.wav").exists())
+            lines = manifest.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            rec = json.loads(lines[0])
+            self.assertEqual(fetcher.validate_manifest_record(rec), [])
+            self.assertEqual(rec["source_dataset"], "story_tts")
+
+    def test_per_source_timeout_cli_and_deadline_guards(self) -> None:
+        # CLI dry-run reflects default (unlimited) and explicit --per-source-timeout.
+        res_def = run_cli("--dry-run", "--sources", "story_tts")
+        self.assertEqual(res_def.returncode, 0, msg=res_def.stderr)
+        self.assertIn("Per-source timeout: unlimited", res_def.stdout)
+
+        res_to = run_cli("--dry-run", "--sources", "story_tts", "--per-source-timeout", "42")
+        self.assertEqual(res_to.returncode, 0, msg=res_to.stderr)
+        self.assertIn("Per-source timeout: 42.0s", res_to.stdout)
+
+        sr = fetcher.TARGET_SAMPLE_RATE
+        sig = fetcher._synth_speech_like_signal(
+            sr, [(0.3, 3.2)], total_s=3.8, amp=0.45, noise_amp=0.001, hf_amp=0.10
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wav_path = root / "sample.wav"
+            fetcher.write_wav_pcm16(wav_path, sig, sr)
+            wav_bytes = wav_path.read_bytes()
+            out_dir = root / "out"
+            manifest = root / "manifest.jsonl"
+
+            # 1. fetch_archive_org_source enforces <=25s timeout and stops cleanly on deadline.
+            dl_timeouts: list[float] = []
+            meta_calls: list[str] = []
+            fake_clock = [100.0]
+
+            def fake_monotonic() -> float:
+                return fake_clock[0]
+
+            def fake_get_json(url: str, timeout_s: float = 30.0) -> dict:
+                if "advancedsearch.php" in url:
+                    return {"response": {"docs": [{"identifier": "item1", "title": "Drama 1"}, {"identifier": "item2", "title": "Drama 2"}]}}
+                meta_calls.append(url)
+                return {"files": [{"name": "ep1.wav", "size": len(wav_bytes)}]}
+
+            def fake_dl(url: str, dst: Path, max_bytes: int = 120 * 1024 * 1024, timeout_s: float = 25.0, *, deadline: float | None = None) -> bool:
+                dl_timeouts.append(timeout_s)
+                dst.write_bytes(wav_bytes)
+                fake_clock[0] += 60.0  # trip deadline right after first item downloads
+                return True
+
+            with (
+                mock.patch.object(fetcher.time, "monotonic", side_effect=fake_monotonic),
+                mock.patch.object(fetcher, "_http_get_json", side_effect=fake_get_json),
+                mock.patch.object(fetcher, "_http_download", side_effect=fake_dl),
+            ):
+                _added, rej = fetcher.fetch_archive_org_source(
+                    fetcher.SOURCE_REGISTRY["archive_otr"],
+                    out_dir,
+                    manifest,
+                    max_clips=10,
+                    highpass_hz=65.0,
+                    seen_paths=set(),
+                    existing_count=0,
+                    per_source_timeout=30.0,
+                )
+            self.assertEqual(rej.get("source_timeout"), 1)
+            self.assertEqual(len(meta_calls), 1, "should stop before fetching second item after deadline")
+            self.assertTrue(dl_timeouts and all(t <= 25.0 for t in dl_timeouts))
+
+            # 2. fetch_hf_tar_source stops cleanly after first shard trips deadline.
+            tar_path = root / "emotion.tar"
+            with tarfile.open(tar_path, "w") as tf:
+                ti = tarfile.TarInfo("a.wav")
+                ti.size = len(wav_bytes)
+                import io
+
+                tf.addfile(ti, io.BytesIO(wav_bytes))
+            tar_calls: list[str] = []
+            fake_clock[0] = 200.0
+
+            def fake_tar_dl(repo_id: str, filename: str, repo_type: str = "dataset") -> str:
+                tar_calls.append(filename)
+                fake_clock[0] += 50.0
+                return str(tar_path)
+
+            fake_hf_tar = types.SimpleNamespace(
+                list_repo_files=lambda repo_id, repo_type="dataset": ["emotion_1.tar", "emotion_2.tar"],
+                hf_hub_download=fake_tar_dl,
+            )
+            with (
+                mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf_tar}),
+                mock.patch.object(fetcher.time, "monotonic", side_effect=fake_monotonic),
+            ):
+                _added, rej = fetcher.fetch_hf_tar_source(
+                    fetcher.SOURCE_REGISTRY["voice_acting_pipeline"],
+                    out_dir,
+                    manifest,
+                    max_clips=10,
+                    highpass_hz=65.0,
+                    seen_paths=set(),
+                    existing_count=0,
+                    per_source_timeout=20.0,
+                )
+            self.assertEqual(rej.get("source_timeout"), 1)
+            self.assertEqual(tar_calls, ["emotion_1.tar"])
+
+            # 3. fetch_hf_zip_source stops cleanly before extracting next member.
+            zip_path = root / "multi.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("ep/a.wav", wav_bytes)
+                zf.writestr("ep/b.wav", wav_bytes)
+            fake_clock[0] = 300.0
+
+            def fake_zip_dl(repo_id: str, filename: str, repo_type: str = "dataset") -> str:
+                fake_clock[0] += 50.0
+                return str(zip_path)
+
+            fake_hf_zip = types.SimpleNamespace(
+                list_repo_files=lambda repo_id, repo_type="dataset": ["multi.zip"],
+                hf_hub_download=fake_zip_dl,
+            )
+            with (
+                mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf_zip}),
+                mock.patch.object(fetcher.time, "monotonic", side_effect=fake_monotonic),
+            ):
+                added, rej = fetcher.fetch_hf_zip_source(
+                    fetcher.SOURCE_REGISTRY["story_tts"],
+                    out_dir,
+                    manifest,
+                    max_clips=10,
+                    highpass_hz=65.0,
+                    seen_paths=set(),
+                    existing_count=0,
+                    per_source_timeout=20.0,
+                )
+            self.assertEqual(added, 0)
+            self.assertEqual(rej.get("source_timeout"), 1)
+
+            # 4. fetch_hf_repo_files_source stops cleanly before downloading second file.
+            file_calls: list[str] = []
+            fake_clock[0] = 400.0
+
+            def fake_file_dl(repo_id: str, filename: str, repo_type: str = "dataset") -> str:
+                file_calls.append(filename)
+                fake_clock[0] += 50.0
+                return str(wav_path)
+
+            fake_hf_files = types.SimpleNamespace(
+                list_repo_files=lambda repo_id, repo_type="dataset": ["emov_db/bea/a.wav", "emov_db/bea/b.wav"],
+                hf_hub_download=fake_file_dl,
+            )
+            with (
+                mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf_files}),
+                mock.patch.object(fetcher.time, "monotonic", side_effect=fake_monotonic),
+            ):
+                _added, rej = fetcher.fetch_hf_repo_files_source(
+                    fetcher.SOURCE_REGISTRY["emovdb"],
+                    out_dir,
+                    manifest,
+                    max_clips=10,
+                    highpass_hz=0.0,
+                    seen_paths=set(),
+                    existing_count=0,
+                    per_source_timeout=20.0,
+                )
+            self.assertEqual(rej.get("source_timeout"), 1)
+            self.assertEqual(file_calls, ["emov_db/bea/a.wav"])
+
+
+if __name__ == "__main__":
+    unittest.main()
