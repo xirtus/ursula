@@ -357,6 +357,14 @@ int32_t ursula_stream_flush(
 );
 
 /**
+ * Tells the stream which voice sings the frames it is about to receive, so it applies that
+ * voice's finishing settings. Call it right after ursula_stream_create().
+ *
+ * Returns URSULA_OK (0), or URSULA_ERR_INVALID_ARG when stream is NULL.
+ */
+int32_t ursula_stream_set_voice(UrsulaStreamHandle* stream, uint32_t singer_id);
+
+/**
  * Destroys an UrsulaStreamHandle created by ursula_stream_create().
  * Passing NULL is a safe no-op.
  */

@@ -17,10 +17,11 @@
 use std::fs;
 use std::path::Path;
 
+use crate::finish::VoiceFinish;
 use crate::f16::{read_f16_vec, read_f32_vec, read_u32, write_f16_slice, write_f32_slice};
 use crate::g2p::{
     default_phoneme_duration_s, is_pause_id, is_vowel_id, lyric_to_phonemes_lang, phoneme_to_id,
-    phonemes_to_ursula_ids, word_to_syllables, PH_BR, PH_SIL,
+    phonemes_to_ursula_ids, word_to_syllables, id_to_phoneme, PH_BR, PH_SIL,
 };
 use crate::nn::{silu_inplace, Conv1d, DilatedResBlock, Rng};
 
@@ -203,6 +204,82 @@ pub struct ScorePhoneme {
     pub note_index: usize,
 }
 
+/// Sung length of a consonant before its vowel, in seconds.
+///
+/// `s sh t d m n l w y dh g` are measured on eight reference singers (time from the start of the
+/// consonant to the beat); the rest follow the nearest measured sound.
+fn onset_duration_s(ph_id: usize) -> f32 {
+    match id_to_phoneme(ph_id) {
+        "s" | "sh" => 0.155,
+        "ch" | "f" | "th" => 0.13,
+        "t" | "k" | "p" => 0.11,
+        "z" | "zh" | "jh" => 0.10,
+        "m" | "n" | "ng" | "hh" => 0.08,
+        "l" | "r" | "v" | "b" | "g" => 0.07,
+        "w" | "y" | "dh" => 0.06,
+        "d" => 0.05,
+        _ => 0.08,
+    }
+}
+
+/// Put every vowel on its beat, the way singers do: the consonants that open a note are sung just
+/// before it, in time taken from the end of the previous note or rest.
+///
+/// The total length of the score never changes. A consonant that opens the score has nothing to
+/// borrow from and stays inside its note.
+pub fn sing_vowels_on_the_beat(score: &mut [ScorePhoneme]) {
+    let is_cons = |sp: &ScorePhoneme| !is_vowel_id(sp.ph_id) && !is_pause_id(sp.ph_id);
+    let mut i = 0usize;
+    while i < score.len() {
+        let mut vowel = i;
+        while vowel < score.len()
+            && is_cons(&score[vowel])
+            && score[vowel].note_index == score[i].note_index
+        {
+            vowel += 1;
+        }
+        let opens_note = i == 0 || score[i - 1].note_index != score[i].note_index
+            || is_pause_id(score[i - 1].ph_id);
+        let has_vowel = vowel < score.len()
+            && is_vowel_id(score[vowel].ph_id)
+            && score[vowel].note_index == score[i].note_index;
+        if vowel == i || !opens_note || !has_vowel {
+            i = vowel.max(i + 1);
+            continue;
+        }
+
+        let inside: f32 = score[i..vowel].iter().map(|sp| sp.base_dur_s).sum();
+        // Consonants in a cluster overlap, so each is shorter than on its own.
+        let cluster = if vowel - i > 1 { 0.75 } else { 1.0 };
+        let want: f32 =
+            cluster * score[i..vowel].iter().map(|sp| onset_duration_s(sp.ph_id)).sum::<f32>();
+
+        let donor = score[..i].iter().rposition(|sp| !is_cons(sp));
+        let spare = donor.map_or(0.0, |d| {
+            let have = score[d].base_dur_s;
+            if is_pause_id(score[d].ph_id) {
+                have - 0.03
+            } else {
+                (0.45 * have).min(have - 0.06)
+            }
+        });
+        let before = want.min(spare.max(0.0));
+        // Too little room before the beat: the rest comes out of the note itself, up to a point.
+        let from_note = (0.6 * want - before)
+            .max(0.0)
+            .min((0.45 * score[vowel].base_dur_s + inside).min(0.45 * score[vowel].note_dur_s));
+        if let Some(d) = donor {
+            score[d].base_dur_s -= before;
+        }
+        score[vowel].base_dur_s += inside - from_note;
+        let scale = (before + from_note) * cluster / want;
+        for sp in &mut score[i..vowel] {
+            sp.base_dur_s = scale * onset_duration_s(sp.ph_id);
+        }
+        i = vowel + 1;
+    }
+}
+
 /// Expression and synthesis controls for `VoxFlowModel::infer_score`.
 #[derive(Clone, Debug)]
 pub struct FlowParams {
@@ -244,6 +321,8 @@ pub struct FlowOutput {
     pub prosody: Vec<f32>,
     /// Predicted per-phoneme duration multipliers `[N_ph]`.
     pub dur_scales: Vec<f32>,
+    /// Finishing settings of the voice that sang this, for the vocoder.
+    pub finish: Option<VoiceFinish>,
 }
 
 /// Pure-Rust `VOXFLOW1` OT-CFM acoustic model.
@@ -820,6 +899,7 @@ impl VoxFlowModel {
             uv,
             prosody,
             dur_scales,
+            finish: None,
         })
     }
 }
@@ -1184,6 +1264,7 @@ pub fn align_lyrics_and_midi_lang(
         note_index: notes.len() + 1,
     });
 
+    sing_vowels_on_the_beat(&mut out);
     Ok(out)
 }
 

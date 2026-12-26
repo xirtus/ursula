@@ -949,7 +949,7 @@ pub fn summary_to_json(summary: &MidiFileSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::g2p::{id_to_phoneme, is_pause_id};
+    use crate::g2p::{id_to_phoneme, is_pause_id, is_vowel_id};
     use crate::json::parse as parse_json;
 
     fn build_smf(format: u16, tpq: u16, tracks: &[Vec<u8>]) -> Vec<u8> {
@@ -1387,18 +1387,24 @@ mod tests {
                 (64, "eh"),
             ]
         );
-        // Check that note 3's vowel preserves the longer 0.70s MIDI duration vs note 1's 0.35s.
-        let note1_dur: f32 = ja_score
+        // Vowels start on the MIDI beats (0.35 s and 0.70 s apart), so each note, measured from
+        // its own vowel to the next one, keeps its MIDI duration.
+        let vowel_at = |midi: i32| -> f32 {
+            let i = ja_score
+                .iter()
+                .position(|sp| is_vowel_id(sp.ph_id) && sp.midi.round() as i32 == midi)
+                .unwrap();
+            ja_score[..i].iter().map(|sp| sp.base_dur_s).sum()
+        };
+        let note1_dur = vowel_at(62) - vowel_at(60);
+        let note2_dur = vowel_at(64) - vowel_at(62);
+        let note3_dur = ja_score
             .iter()
-            .filter(|sp| !is_pause_id(sp.ph_id) && sp.midi.round() as i32 == 60)
+            .rfind(|sp| is_vowel_id(sp.ph_id))
             .map(|sp| sp.base_dur_s)
-            .sum();
-        let note3_dur: f32 = ja_score
-            .iter()
-            .filter(|sp| !is_pause_id(sp.ph_id) && sp.midi.round() as i32 == 64)
-            .map(|sp| sp.base_dur_s)
-            .sum();
+            .unwrap();
         assert!((note1_dur - 0.35).abs() < 0.01, "note1_dur={note1_dur}");
+        assert!((note2_dur - 0.35).abs() < 0.01, "note2_dur={note2_dur}");
         assert!((note3_dur - 0.70).abs() < 0.01, "note3_dur={note3_dur}");
     }
 }

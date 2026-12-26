@@ -30,7 +30,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::f16::{read_f16_vec, read_f32_vec, read_u32, write_f16_slice, write_f32_slice};
+use crate::finish::VoiceFinish;
 use crate::flow::{
+    sing_vowels_on_the_beat,
     midi_to_hz, prosody_to_f0, sinusoidal_time_embedding, FlowOutput, ScorePhoneme, PROS_DIM,
     TIME_EMB_DIM,
 };
@@ -1501,6 +1503,7 @@ impl VoxFlow2Model {
             uv,
             prosody,
             dur_scales: Vec::new(),
+            finish: None,
         })
     }
 
@@ -1939,6 +1942,11 @@ impl VoxFlow2Model {
             sway_coef,
         )?;
         out.dur_scales = dur_scales;
+        out.finish = VoiceFinish::for_voice(params.singer_id, &params.singer_blend);
+        if let Some(finish) = &out.finish {
+            let ph_ids = score.iter().map(|sp| sp.ph_id);
+            finish.sway(&mut out.f0_hz, ph_ids, &ph_frames, frame_s, params.seed);
+        }
         Ok(out)
     }
 }
@@ -1948,8 +1956,8 @@ impl VoxFlow2Model {
 /// Format: newline- or `;`-separated entries, each `"ph1 [ph2 ...] <midi> <dur_s>"`, e.g.:
 /// `"sh ow 63 0.46; m iy 59 0.32; dh ah 61 0.53; s iy 62 0.86"`.
 ///
-/// Consonants in a pitched syllable receive ~80 ms (capped at 45% of `dur_s` when a vowel is
-/// present), and the vowel(s) fill the remaining duration of `dur_s`.
+/// The vowel of each pitched syllable starts on the beat; the consonants before it are sung at the
+/// end of the previous entry (see [`sing_vowels_on_the_beat`]). Closing consonants receive ~80 ms.
 pub fn parse_phonemes_score(spec: &str) -> Result<Vec<ScorePhoneme>, String> {
     struct Entry {
         ph_ids: Vec<usize>,
@@ -2035,6 +2043,7 @@ pub fn parse_phonemes_score(spec: &str) -> Result<Vec<ScorePhoneme>, String> {
             note_slot,
         );
     }
+    sing_vowels_on_the_beat(&mut out);
 
     Ok(out)
 }
@@ -5427,4 +5436,34 @@ mod tests {
             "80-mel infer_frame_feats(sigma=0.08) must stay bit-exact at sway=0.0"
         );
     }
+
+    #[test]
+    fn vowels_land_on_the_beat_with_consonants_before() {
+        let score = parse_phonemes_score(
+            "sil 0 0.20; sh ow 63 0.46; m iy 59 0.32; dh ah 61 0.53; s iy 62 0.86; sil 0 0.25",
+        )
+        .unwrap();
+        let mut t = 0.0f32;
+        let mut vowels = Vec::new();
+        for sp in &score {
+            if is_vowel_id(sp.ph_id) {
+                vowels.push(t);
+            }
+            t += sp.base_dur_s;
+        }
+        for (got, beat) in vowels.iter().zip([0.20, 0.66, 0.98, 1.51]) {
+            assert!((got - beat).abs() < 1e-4, "vowel at {got}, beat at {beat}");
+        }
+        assert_eq!(vowels.len(), 4);
+        assert!((t - 2.62).abs() < 1e-4, "total length is unchanged, got {t}");
+        assert!((score[1].base_dur_s - 0.155).abs() < 1e-4, "full-length opening sh");
+        assert!(score.iter().all(|sp| sp.base_dur_s > 0.02));
+
+        // Nothing to borrow from: the consonant stays inside the note and the note keeps its length.
+        let score = parse_phonemes_score("s iy 62 0.40").unwrap();
+        let total: f32 = score.iter().map(|sp| sp.base_dur_s).sum();
+        assert!((total - 0.40).abs() < 1e-4);
+        assert!(score[0].base_dur_s > 0.08 && score[0].base_dur_s < 0.18);
+    }
+
 }

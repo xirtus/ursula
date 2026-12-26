@@ -259,17 +259,13 @@ impl Vocoder {
         }
     }
 
-    fn vocode(&self, mel: &[f32], f0_hz: &[f32], seed: u64) -> Result<Vec<f32>, String> {
-        match self {
-            Self::Nsf(m) => m.vocode(mel, f0_hz, seed),
-            Self::Vocos(m) => m.vocode(mel, f0_hz, seed),
-        }
+    fn vocode(&self, flow: &FlowOutput, seed: u64) -> Result<Vec<f32>, String> {
+        self.vocode_with_physics_options(flow, seed, VocoderCarrierMode::ModelDefault, 0)
     }
 
     fn vocode_with_physics_options(
         &self,
-        mel: &[f32],
-        f0_hz: &[f32],
+        flow: &FlowOutput,
         seed: u64,
         carrier_mode: VocoderCarrierMode,
         flag_or_mask: u32,
@@ -282,15 +278,17 @@ impl Vocoder {
                             .to_string(),
                     );
                 }
-                m.vocode(mel, f0_hz, seed)
+                m.vocode(&flow.mel, &flow.f0_hz, seed)
             }
-            Self::Vocos(m) => {
-                if carrier_mode == VocoderCarrierMode::ModelDefault && flag_or_mask == 0 {
-                    m.vocode(mel, f0_hz, seed)
-                } else {
-                    m.vocode_with_physics_options(mel, f0_hz, None, seed, carrier_mode, flag_or_mask)
-                }
-            }
+            Self::Vocos(m) => m.vocode_finished(
+                &flow.mel,
+                &flow.f0_hz,
+                None,
+                seed,
+                carrier_mode,
+                flag_or_mask,
+                flow.finish,
+            ),
         }
     }
 
@@ -377,8 +375,7 @@ fn render_and_write_wav(
                     );
                 }
                 let w = vocoder.vocode_with_physics_options(
-                    &flow_l.mel,
-                    &flow_l.f0_hz,
+                    &flow_l,
                     opts.seed,
                     carrier_mode,
                     vocoder_flag_mask,
@@ -397,8 +394,7 @@ fn render_and_write_wav(
                     );
                 }
                 vocoder.vocode_with_physics_options(
-                    &flow_r.mel,
-                    &flow_r.f0_hz,
+                    &flow_r,
                     seed_r,
                     carrier_mode,
                     vocoder_flag_mask,
@@ -459,8 +455,7 @@ fn render_and_write_wav(
         );
     }
     let wav_l = vocoder.vocode_with_physics_options(
-        &flow_l.mel,
-        &flow_l.f0_hz,
+        &flow_l,
         opts.seed,
         carrier_mode,
         vocoder_flag_mask,
@@ -1214,7 +1209,7 @@ fn render_track_ursula_hnm(
         }
     }
 
-    let mut wav = vocoder.vocode(&flow.mel, &flow.f0_hz, opts.seed)?;
+    let mut wav = vocoder.vocode(&flow, opts.seed)?;
     for (frame_idx, &g) in gain_per_frame.iter().enumerate() {
         if (g - 1.0).abs() > 1e-4 {
             let s0 = frame_idx * hop;
@@ -2358,7 +2353,7 @@ fn cmd_sing_take(args: &[String]) -> Result<i32, String> {
         }
     };
 
-    let mut wav = vocoder.vocode(&flow.mel, &flow.f0_hz, seed)?;
+    let mut wav = vocoder.vocode(&flow, seed)?;
     if let Some(loud) = &take.loud {
         for (frame_idx, &lv) in loud.iter().enumerate() {
             let g = if lv.is_finite() { lv.clamp(0.0, 2.0) } else { 1.0 };

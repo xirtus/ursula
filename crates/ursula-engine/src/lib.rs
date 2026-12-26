@@ -5,6 +5,7 @@ pub mod bench;
 pub mod expression;
 pub mod f16;
 pub mod ffi;
+pub mod finish;
 pub mod flow;
 pub mod flow2;
 pub mod g2p;
@@ -906,7 +907,9 @@ mod tests {
 
         let expected_phs = ["sh", "ow", "m", "iy", "dh", "ah", "s", "iy"];
         let expected_midis = [63.0f32, 63.0, 59.0, 59.0, 61.0, 61.0, 62.0, 62.0];
-        let expected_durs = [0.08f32, 0.38, 0.08, 0.24, 0.08, 0.45, 0.08, 0.78];
+        // Vowels start on the beat: later consonants borrow from the vowel before them. The first
+        // one has nothing before it and stays inside its note.
+        let expected_durs = [0.093f32, 0.287, 0.08, 0.26, 0.06, 0.375, 0.155, 0.86];
 
         for i in 0..8 {
             assert_eq!(

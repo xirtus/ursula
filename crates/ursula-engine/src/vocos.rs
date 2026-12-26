@@ -49,6 +49,7 @@ use crate::nn::{
 };
 #[cfg(any(not(target_os = "macos"), test))]
 use crate::nn::{pack_weight_oc8_f32, packed_weight_oc8_len};
+use crate::finish::{FinishBins, VoiceFinish, FULL_BAND_HARMONICS};
 use crate::osing::sha256;
 use crate::physics::{BowedHelmholtzCarrier, BurgersBrassCarrier, ReedBeatingCarrier};
 
@@ -115,6 +116,8 @@ pub const URSLORA1_LAYER_PWCONV1: u32 = 0;
 pub const URSLORA1_LAYER_PWCONV2: u32 = 1;
 
 const HARMONIC_LEAKAGE_FLOOR_RATIO: f32 = 1e-3;
+/// Overtone count in the header of the vocoder the voice finishes were measured on.
+const LOW_HARMONICS: usize = 16;
 const DEFAULT_COVERAGE_FADE_HZ: f32 = 500.0;
 /// Analytic Fant LF glottal spectral tilt return-phase knee harmonic (`-6 dB/oct` -> `-12 dB/oct`).
 const LF_CARRIER_H_KNEE: f32 = 4.0;
@@ -3014,6 +3017,7 @@ impl VoxVocosModel {
     fn generate_harmonic_carrier_from_eff_f0(
         &self,
         f0_eff: &[f32],
+        n_harmonics: usize,
         carrier_mode: VocoderCarrierMode,
         effective_flags: u32,
         seed: u64,
@@ -3030,7 +3034,7 @@ impl VoxVocosModel {
             VocoderCarrierMode::ModelDefault
             | VocoderCarrierMode::Flat
             | VocoderCarrierMode::Lf => {
-                if self.header.n_harmonics == 0 {
+                if n_harmonics == 0 {
                     return s_harm;
                 }
                 let use_lf = match carrier_mode {
@@ -3039,7 +3043,7 @@ impl VoxVocosModel {
                     VocoderCarrierMode::ModelDefault => (effective_flags & FLAG_LF_CARRIER) != 0,
                     _ => false,
                 };
-                let weights = build_harmonic_weights(self.header.n_harmonics, use_lf);
+                let weights = build_harmonic_weights(n_harmonics, use_lf);
                 #[cfg(target_arch = "aarch64")]
                 {
                     generate_harmonic_carrier_neon_with_weights(
@@ -3130,7 +3134,13 @@ impl VoxVocosModel {
             self.header.sample_rate,
             (effective_flags & FLAG_MICRO_JITTER) != 0,
         );
-        self.generate_harmonic_carrier_from_eff_f0(&f0_eff, carrier_mode, effective_flags, seed)
+        self.generate_harmonic_carrier_from_eff_f0(
+            &f0_eff,
+            self.header.n_harmonics,
+            carrier_mode,
+            effective_flags,
+            seed,
+        )
     }
 
     /// Exact `CarrierGen` harmonic excitation waveform `s_harm` of length `T * hop_length`.
@@ -3246,6 +3256,34 @@ impl VoxVocosModel {
         carrier_mode: VocoderCarrierMode,
         flag_or_mask: u32,
     ) -> Result<Vec<f32>, String> {
+        self.vocode_finished(mel, f0_hz, noise_override, seed, carrier_mode, flag_or_mask, None)
+    }
+
+    /// The finish to use with this vocoder: it was measured on the file whose header asks for a
+    /// low overtone count, so others keep their own sound.
+    fn applicable_finish(&self, finish: Option<VoiceFinish>) -> Option<VoiceFinish> {
+        finish.filter(|_| self.header.is_v2() && self.header.n_harmonics == LOW_HARMONICS)
+    }
+
+    /// [`Self::vocode_with_physics_options`] plus the singer's [`VoiceFinish`]
+    /// (`FlowOutput::finish`). `None` is bit-exact with the plain call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vocode_finished(
+        &self,
+        mel: &[f32],
+        f0_hz: &[f32],
+        noise_override: Option<&[f32]>,
+        seed: u64,
+        carrier_mode: VocoderCarrierMode,
+        flag_or_mask: u32,
+        finish: Option<VoiceFinish>,
+    ) -> Result<Vec<f32>, String> {
+        let finish = self.applicable_finish(finish);
+        let n_harmonics = if finish.is_some() {
+            FULL_BAND_HARMONICS
+        } else {
+            self.header.n_harmonics
+        };
         let t_frames = f0_hz.len();
         let n_mels = self.header.n_mels;
         let expected_mel = n_mels * t_frames;
@@ -3269,6 +3307,12 @@ impl VoxVocosModel {
             | VocoderCarrierMode::Brass
             | VocoderCarrierMode::Bowed
             | VocoderCarrierMode::Reed => self.header.flags | flag_or_mask,
+        };
+        // The pitch already carries the singer's own drift; the extra flutter only blurs overtones.
+        let effective_flags = if finish.is_some() {
+            effective_flags & !FLAG_MICRO_JITTER
+        } else {
+            effective_flags
         };
 
         let hop = self.header.hop_length;
@@ -3433,6 +3477,7 @@ impl VoxVocosModel {
             let run_harm = || -> (Vec<f32>, Vec<f32>) {
                 let s_harm = self.generate_harmonic_carrier_from_eff_f0(
                     carrier_f0,
+                    n_harmonics,
                     carrier_mode,
                     effective_flags,
                     seed,
@@ -3485,6 +3530,15 @@ impl VoxVocosModel {
                 (n_res, harm_res, noise_res)
             };
             neural_res?;
+            if let Some(finish) = &finish {
+                let bins = FinishBins::new(finish, n_bins, self.header.sample_rate as f32 / n_fft as f32);
+                for (frame, &f0) in head_out[..thead].chunks_exact_mut(head_out_dim).zip(f0_hz) {
+                    if f0 > 40.0 {
+                        let (log_mag, rest) = frame.split_at_mut(n_bins);
+                        bins.apply(log_mag, &mut rest[..n_bins]);
+                    }
+                }
+            }
             let head_out_ro = &head_out[..thead];
 
             // 6. HNM-iSTFT Head & Overlap-Add (vectorized NEON spectral blend; parallel across up
@@ -3504,7 +3558,7 @@ impl VoxVocosModel {
             } else {
                 DEFAULT_COVERAGE_FADE_HZ
             };
-            let n_harm_f = self.header.n_harmonics as f32;
+            let n_harm_f = n_harmonics as f32;
 
             let synth_frame_range = |t_start: usize,
                                      frames_dst: &mut [f32],
@@ -3837,7 +3891,7 @@ impl VoxVocosModel {
 // ============================================================================
 
 /// Configuration for phase-continuous chunked overlap-add streaming [`VoxVocosModel`] synthesis.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StreamingVocosConfig {
     /// Past mel/F0 context frames retained for the ConvNeXt receptive field.
     /// Default `16` achieves sub-2 ms chunk compute; `36` spans the full 33-frame
@@ -3853,6 +3907,8 @@ pub struct StreamingVocosConfig {
     pub flag_or_mask: u32,
     /// Deterministic PRNG seed for the continuous Gaussian white noise stream (default `42`).
     pub seed: u64,
+    /// Finishing settings of the singing voice (default `None` = plain vocoder).
+    pub finish: Option<VoiceFinish>,
 }
 
 impl Default for StreamingVocosConfig {
@@ -3863,6 +3919,7 @@ impl Default for StreamingVocosConfig {
             carrier_mode: VocoderCarrierMode::ModelDefault,
             flag_or_mask: 0,
             seed: 42,
+            finish: None,
         }
     }
 }
@@ -4043,6 +4100,7 @@ fn generate_carrier_frame(
 pub struct StreamingVocosGen<M: Borrow<VoxVocosModel>> {
     model: M,
     cfg: StreamingVocosConfig,
+    finish_bins: Option<FinishBins>,
     harmonic_weights: Vec<f32>,
     use_coverage_mask: bool,
     use_noise_residual: bool,
@@ -4178,21 +4236,50 @@ impl StreamingVocosOwned {
     pub fn flush(&mut self) -> Result<Vec<f32>, String> {
         self.inner.flush()
     }
+
+    pub fn set_finish(&mut self, finish: Option<VoiceFinish>) {
+        self.inner.set_finish(finish);
+    }
 }
 
 impl<M: Borrow<VoxVocosModel>> StreamingVocosGen<M> {
+    /// Use the finishing settings of a voice from the next pushed frame on.
+    pub fn set_finish(&mut self, finish: Option<VoiceFinish>) {
+        let header = &self.model.borrow().header;
+        let finish = self.model.borrow().applicable_finish(finish);
+        let flags =
+            resolve_effective_flags(header.flags, self.cfg.carrier_mode, self.cfg.flag_or_mask);
+        let use_lf = match self.cfg.carrier_mode {
+            VocoderCarrierMode::Lf => true,
+            VocoderCarrierMode::ModelDefault => (flags & FLAG_LF_CARRIER) != 0,
+            _ => false,
+        };
+        let bin_hz = header.sample_rate as f32 / header.n_fft as f32;
+        let n_harmonics = if finish.is_some() { FULL_BAND_HARMONICS } else { header.n_harmonics };
+        self.finish_bins = finish.map(|f| FinishBins::new(&f, header.n_bins(), bin_hz));
+        self.use_micro_jitter = finish.is_none() && (flags & FLAG_MICRO_JITTER) != 0;
+        self.harmonic_weights = build_harmonic_weights(n_harmonics, use_lf);
+        self.cfg.finish = finish;
+    }
+
     /// Create a new streaming vocoder session backed by `model`.
     pub fn new(model: M, cfg: StreamingVocosConfig) -> Self {
         let m_ref = model.borrow();
         let effective_flags =
             resolve_effective_flags(m_ref.header.flags, cfg.carrier_mode, cfg.flag_or_mask);
+        let finish = m_ref.applicable_finish(cfg.finish);
+        let (n_harmonics, effective_flags) = if finish.is_some() {
+            (FULL_BAND_HARMONICS, effective_flags & !FLAG_MICRO_JITTER)
+        } else {
+            (m_ref.header.n_harmonics, effective_flags)
+        };
         let use_lf = match cfg.carrier_mode {
             VocoderCarrierMode::Flat => false,
             VocoderCarrierMode::Lf => true,
             VocoderCarrierMode::ModelDefault => (effective_flags & FLAG_LF_CARRIER) != 0,
             _ => false,
         };
-        let harmonic_weights = build_harmonic_weights(m_ref.header.n_harmonics, use_lf);
+        let harmonic_weights = build_harmonic_weights(n_harmonics, use_lf);
         let use_coverage_mask = (effective_flags & FLAG_CARRIER_COVERAGE_MASK) != 0;
         let use_noise_residual = (effective_flags & FLAG_NOISE_RESIDUAL_WEIGHT) != 0;
         let use_phase_mod_noise = (effective_flags & FLAG_PHASE_MOD_NOISE) != 0;
@@ -4207,6 +4294,8 @@ impl<M: Borrow<VoxVocosModel>> StreamingVocosGen<M> {
         let hidden_dim = m_ref.header.hidden_dim;
         let head_out_dim = m_ref.header.head_out_dim;
         let emb_k = m_ref.embed_conv.kernel_size;
+        let finish_bins = finish
+            .map(|f| FinishBins::new(&f, n_bins, m_ref.header.sample_rate as f32 / n_fft as f32));
 
         let stft_cache = get_or_build_stft_plan(n_fft);
         let dw_cache = get_or_build_dw_wkc(dim, m_ref.header.dw_kernel, &m_ref.blocks);
@@ -4232,6 +4321,7 @@ impl<M: Borrow<VoxVocosModel>> StreamingVocosGen<M> {
         Self {
             model,
             cfg,
+            finish_bins,
             harmonic_weights,
             use_coverage_mask,
             use_noise_residual,
@@ -4435,7 +4525,7 @@ impl<M: Borrow<VoxVocosModel>> StreamingVocosGen<M> {
         let sample_rate = model.header.sample_rate;
         let dw_kernel = model.header.dw_kernel;
         let reserved = model.header.reserved;
-        let n_harm_f = model.header.n_harmonics as f32;
+        let n_harm_f = self.harmonic_weights.len() as f32;
 
         // 1. Permanently commit carrier frames whose right neighbor `f0[t + 1]` is finalized
         //    (or all frames during `flush()`).
@@ -4705,12 +4795,16 @@ impl<M: Borrow<VoxVocosModel>> StreamingVocosGen<M> {
 
             // Vectorized HNM complex spectrum synthesis
             let h_base = local * head_out_dim;
+            let f0_t = self.f0_buf[t - self.buf_start_frame];
+            if let Some(bins) = self.finish_bins.as_ref().filter(|_| f0_t > 40.0) {
+                let (log_mag, rest) = self.head_out[h_base..].split_at_mut(n_bins);
+                bins.apply(log_mag, &mut rest[..n_bins]);
+            }
             let log_mag = &self.head_out[h_base..h_base + n_bins];
             let mix_logit = &self.head_out[h_base + n_bins..h_base + 2 * n_bins];
             let p_re = &self.head_out[h_base + 2 * n_bins..h_base + 3 * n_bins];
             let p_im = &self.head_out[h_base + 3 * n_bins..h_base + 4 * n_bins];
 
-            let f0_t = self.f0_buf[t - self.buf_start_frame];
             let uv_f = if f0_t > 40.0 { 1.0f32 } else { 0.0f32 };
             let f_cov = if uv_f > 0.0 {
                 (22000.0f32).min(n_harm_f * f0_t)

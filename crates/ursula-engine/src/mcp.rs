@@ -1626,8 +1626,7 @@ impl McpVocoder {
 
     fn vocode_with_options(
         &self,
-        mel: &[f32],
-        f0_hz: &[f32],
+        flow: &FlowOutput,
         seed: u64,
         carrier_mode: VocoderCarrierMode,
         flag_or_mask: u32,
@@ -1640,22 +1639,17 @@ impl McpVocoder {
                             .to_string(),
                     );
                 }
-                m.vocode(mel, f0_hz, seed)
+                m.vocode(&flow.mel, &flow.f0_hz, seed)
             }
-            Self::Vocos(m) => {
-                if carrier_mode == VocoderCarrierMode::ModelDefault && flag_or_mask == 0 {
-                    m.vocode(mel, f0_hz, seed)
-                } else {
-                    m.vocode_with_physics_options(
-                        mel,
-                        f0_hz,
-                        None,
-                        seed,
-                        carrier_mode,
-                        flag_or_mask,
-                    )
-                }
-            }
+            Self::Vocos(m) => m.vocode_finished(
+                &flow.mel,
+                &flow.f0_hz,
+                None,
+                seed,
+                carrier_mode,
+                flag_or_mask,
+                flow.finish,
+            ),
         }
     }
 
@@ -1893,8 +1887,7 @@ fn synthesize_score_with_receipt(
                     );
                 }
                 let w = vocoder.vocode_with_options(
-                    &flow_l.mel,
-                    &flow_l.f0_hz,
+                    &flow_l,
                     opts.seed,
                     carrier_mode,
                     vocoder_flag_mask,
@@ -1913,8 +1906,7 @@ fn synthesize_score_with_receipt(
                     );
                 }
                 vocoder.vocode_with_options(
-                    &flow_r.mel,
-                    &flow_r.f0_hz,
+                    &flow_r,
                     seed_r,
                     carrier_mode,
                     vocoder_flag_mask,
@@ -1965,8 +1957,7 @@ fn synthesize_score_with_receipt(
         }
         let wav_l = vocoder
             .vocode_with_options(
-                &flow_l.mel,
-                &flow_l.f0_hz,
+                &flow_l,
                 opts.seed,
                 carrier_mode,
                 vocoder_flag_mask,

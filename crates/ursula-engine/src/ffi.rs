@@ -22,6 +22,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use crate::expression::double_track_right_seed;
+use crate::finish::VoiceFinish;
 use crate::flow::align_lyrics_and_midi_lang;
 use crate::flow2::{
     build_play_note_score, parse_phonemes_score, Flow2Params, MorphControl, VoxFlow2Model,
@@ -879,13 +880,14 @@ fn synthesize_core(
                     sliders.formant_shift_st,
                 );
                 active_vocoder
-                    .vocode_with_physics_options(
+                    .vocode_finished(
                         &flow_l.mel,
                         &flow_l.f0_hz,
                         None,
                         params.seed,
                         carrier_mode,
                         vocoder_flag_mask,
+                        flow_l.finish,
                     )
                     .map_err(|e| (URSULA_ERR_SYNTH, e))
             });
@@ -902,13 +904,14 @@ fn synthesize_core(
                     sliders.formant_shift_st,
                 );
                 active_vocoder
-                    .vocode_with_physics_options(
+                    .vocode_finished(
                         &flow_r.mel,
                         &flow_r.f0_hz,
                         None,
                         seed_r,
                         carrier_mode,
                         vocoder_flag_mask,
+                        flow_r.finish,
                     )
                     .map_err(|e| (URSULA_ERR_SYNTH, e))
             })();
@@ -938,13 +941,14 @@ fn synthesize_core(
             sliders.formant_shift_st,
         );
         let wav_l = active_vocoder
-            .vocode_with_physics_options(
+            .vocode_finished(
                 &flow_l.mel,
                 &flow_l.f0_hz,
                 None,
                 params.seed,
                 carrier_mode,
                 vocoder_flag_mask,
+                flow_l.finish,
             )
             .map_err(|e| (URSULA_ERR_SYNTH, e))?;
         presets::apply_slider_dsp(&wav_l, sr, &sliders)
@@ -1766,6 +1770,7 @@ pub extern "C" fn ursula_stream_create(
                 0
             },
             seed,
+            finish: None,
         };
 
         let stream = StreamingVocosOwned::new(Arc::clone(&engine.vocoder), cfg);
@@ -1959,6 +1964,23 @@ pub extern "C" fn ursula_stream_flush(
             URSULA_ERR_PANIC
         }
     }
+}
+
+/// Tells `stream` which voice sings the frames it is about to receive, so it applies that voice's
+/// finishing settings (see [`crate::finish`]). A voice without settings gets the plain vocoder.
+#[no_mangle]
+pub extern "C" fn ursula_stream_set_voice(stream: *mut UrsulaStreamHandle, singer_id: u32) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if stream.is_null() {
+            return URSULA_ERR_INVALID_ARG;
+        }
+        // SAFETY: Checked non-null; caller guarantees `stream` is live for the duration of this call.
+        let handle = unsafe { &*stream };
+        let mut inner = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.set_finish(VoiceFinish::for_voice(singer_id as usize, &[]));
+        URSULA_OK
+    }))
+    .unwrap_or(URSULA_ERR_PANIC)
 }
 
 /// Destroys an [`UrsulaStreamHandle`] created by [`ursula_stream_create`]. Safe to call with `NULL`.
@@ -4121,6 +4143,7 @@ mod tests {
                 carrier_mode: VocoderCarrierMode::Brass,
                 flag_or_mask: FLAG_PHASE_MOD_NOISE,
                 seed: 777,
+                finish: None,
             },
         );
         let mut ffi_pcm_all = Vec::new();
@@ -4579,6 +4602,12 @@ mod tests {
         for (i, w) in engine.flow.base_mel_head.weight.iter_mut().enumerate() {
             *w = if i % 3 == 0 { 0.3 } else { -0.15 };
         }
+        // With uniform weights the fixture is unvoiced and its vocoder phase is all zeros
+        // (silence, up to rounding): voice every frame and give it a constant phase.
+        engine.flow.pros_head.bias[2] = 1.0;
+        let vocoder = Arc::get_mut(&mut engine.vocoder).expect("fresh engine owns its vocoder");
+        let n_bins = vocoder.header.n_bins();
+        vocoder.head.bias[2 * n_bins..3 * n_bins].fill(1.0);
 
         let mut err = vec![0 as c_char; 256];
         let mut pcm = UrsulaPcmBuffer::empty();
