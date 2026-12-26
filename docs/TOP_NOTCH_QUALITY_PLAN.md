@@ -72,9 +72,9 @@ Measured on those pairs:
 | GTSinger EN-Alto-1 | 0.168 -> 0.159 | 3372 -> 3347 | -20.3 -> -21.3 dB |
 | GTSinger EN-Tenor-1 | 0.077 -> 0.077 | 1522 -> 1408 | -28.7 -> -29.0 dB |
 | NUS-48E MCUR sing | 0.133 -> 0.132 | 2731 -> 2794 | -29.5 -> -30.1 dB |
-| SynthV `natalie_2` | 0.122 -> 0.122 | 1257 -> **3854** | -29.7 -> -30.2 dB |
-| SynthV `hayden_2` | 0.142 -> 0.142 | 1564 -> **3986** | -26.7 -> -27.5 dB |
-| SynthV `solaria` | 0.158 -> 0.158 | 2134 -> **4323** | -36.4 -> -37.5 dB |
+| Ref Synth `chiffon` | 0.122 -> 0.122 | 1257 -> **3854** | -29.7 -> -30.2 dB |
+| Ref Synth `flannel` | 0.142 -> 0.142 | 1564 -> **3986** | -26.7 -> -27.5 dB |
+| Ref Synth `organdy` | 0.158 -> 0.158 | 2134 -> **4323** | -36.4 -> -37.5 dB |
 
 The spectral envelope and high-frequency energy are essentially identical; the
 waveform's zero-crossing structure is not. For the bright/soprano material, the
@@ -128,19 +128,19 @@ waveform with 2-3x the reference ZCR.
 
 ### 2.5 Corpus and validation are thin for a "studio-grade" claim
 
-* Vocoder corpus: **65% human / 35% SynthV 2**; human is GTSinger + NUS-48E singing.
+* Vocoder corpus: **65% human / 35% Ref Synth**; human is GTSinger + NUS-48E singing.
   NUS-48E is mostly **44.1 kHz** in the manifest and is upsampled to 48 kHz; only
   GTSinger is natively 48 kHz. The 48 kHz target is therefore not fully supported
   by 48 kHz human truth.
-* Suno ingest applies side-cancellation de-reverb and RMS normalization; the
+* Custom ingest applies side-cancellation de-reverb and RMS normalization; the
   recording prompt sheet itself warns that aggressive denoising causes metallic
   artifacts in 2-8 kHz. Synthetic-voice and de-reverberation residue must be
   audited, not assumed clean.
-* Validation is **6 clips** (3 human + 3 SynthV in the vocoder summary), with
+* Validation is **6 clips** (3 human + 3 Ref Synth in the vocoder summary), with
   checkpoint selection by weighted Mel-L1/MR-STFT. There is no blind listening
   gate and no phase/harmonicity metric.
 * The 29-voice expansion ran **2,200 steps in 9.2 minutes** from the 22-voice
-  checkpoint, with 55% Suno-7 data. Each Suno voice has only ~77-303 s total.
+  checkpoint, with 55% Custom-7 data. Each Custom voice has only ~77-303 s total.
   `models/ursula_flow2_29_report.json` reports, on its own held-out metrics:
 
   | Base-22 metric (step 0 -> best) | Delta |
@@ -161,7 +161,7 @@ waveform with 2-3x the reference ZCR.
 * In a controlled 2.5 s note render (same model, seed, and controls):
   * Alto MIDI 64: refine 0 -> 8 raised spectral centroid **695 -> 852 Hz** and
     lowered harmonic-to-noise proxy **19.5 -> 17.8 dB**.
-  * Natalie MIDI 64: centroid **864 -> 949 Hz**, HNR **19.5 -> 15.3 dB**.
+  * Chiffon MIDI 64: centroid **864 -> 949 Hz**, HNR **19.5 -> 15.3 dB**.
   More refine steps currently mean *brighter and noisier*, not automatically more
   natural. The Studio is not using the CLI default and nobody has a listening gate
   for either.
@@ -177,9 +177,9 @@ MIDI 64 note with the same settings:
 | Voice | Energy < 200 Hz | 6-10 kHz band | HF/HNR proxy |
 |---|---:|---:|---:|
 | GTSinger EN-Alto-1 | -31.3 dB | -37.9 dB | 19.5 dB |
-| SynthV Natalie 2 | **-51.2 dB** | **-26.4 dB** | 19.5 dB |
+| Ref Synth Chiffon | **-51.2 dB** | **-26.4 dB** | 19.5 dB |
 
-The SynthV/Suno timbres are deliberately "crisp", but 20 dB less low chest and
+The Ref Synth/Custom timbres are deliberately "crisp", but 20 dB less low chest and
 11 dB more 6-10 kHz is the thin, shiny side of tin-like. The flow model and its
 training balance decide which spectral envelope gets sent to the vocoder; the
 vocoder then renders that envelope with noise-like high-band phase. Both stages
@@ -193,7 +193,7 @@ need work.
 |---:|---|---|---|
 | 1 | Phase/fine structure not learned; HNM uses fixed carrier + magnitude-only loss | high | ZCR 2.6-3.1x at identical spectrum; loss code |
 | 2 | Fixed 16-harmonic carrier; unit-phasor leakage in high bands | high | carrier code + F0 coverage table |
-| 3 | Corpus quality/balance (35% synth, 44.1k NUS upsampled, Suno de-reverb) and tiny validation | medium-high | training config, manifest, ingest code |
+| 3 | Corpus quality/balance (35% synth, 44.1k NUS upsampled, Custom de-reverb) and tiny validation | medium-high | training config, manifest, ingest code |
 | 4 | Acoustic-model regression / bad model routing and Studio defaults | high (for 29 model) | 29-voice report; server defaults |
 | 5 | Refiner steps used without listening gate | medium | controlled note probe |
 | - | Sample-rate truncation, RVQ/quantization, WebRTC filters, decoding temperature | ruled out for ursula | code and file inspection |
@@ -255,7 +255,7 @@ numbers above) and includes at least 6 held-out voices with ground-truth audio.
    * singer id 22-28 -> `models/ursula_flow2_29.bin`
    The binary supports both; only the server's single "active flow" selection and
    the CLI's caller choice need to change. Alternatively keep 22 as the global
-   default and mark Suno voices preview until retrained.
+   default and mark Custom voices preview until retrained.
 2. **Make Studio defaults explicit and tested**: choose `refine_steps` (0 vs 4 vs 8)
    from the Phase 0 listening bench, per voice group if necessary; stop silently
    hard-coding 0 for every preset. Expose the value in the exported render
@@ -308,11 +308,11 @@ for 12,000 steps on this M5 MPS, so multiple experiments are cheap.
 * For the vocoder, raise the real-human share (target >= 80%); keep GTSinger as
   48 kHz truth; audit NUS-48E 44.1 kHz upsampling and consider a clean 48 kHz
   subset/re-capture.
-* Audit Suno side-cancellation/de-reverb output by comparing dry reference vs
+* Audit Custom side-cancellation/de-reverb output by comparing dry reference vs
   processed; exclude phrases with metallic/denoise residue. The prompt sheet's
   warning about de-noising in 2-8 kHz applies to the vocoder's own corpus.
 * Split by song/singer, not by random crop; include per-voice held-out metrics.
-* Increase token budget if needed: new Suno voices at 77-303 s are too short to
+* Increase token budget if needed: new Custom voices at 77-303 s are too short to
   support a "studio-grade" claim for each.
 
 #### 2D. Retrain and gate
@@ -330,8 +330,8 @@ for 12,000 steps on this M5 MPS, so multiple experiments are cheap.
 The vocoder cannot fix a thin/unnatural mel. Work on VOXFLOW2 after Phase 2 (or in
 parallel on a copy that does not block it):
 
-1. **Repair the 29-voice regression**: train the Suno voices with stronger
-   regularization/replay, validate on base-22 and Suno-7 separately, and do not
+1. **Repair the 29-voice regression**: train the Custom voices with stronger
+   regularization/replay, validate on base-22 and Custom-7 separately, and do not
    promote a checkpoint that worsens base-22 e2e Mel/HF/F0. Consider separate
    adapters/shells for the 7 new voices instead of overwriting the base model.
 2. **Per-voice quality floor**: grade every voice on the Phase 0 bench; hide or
@@ -382,7 +382,7 @@ blind tests, make an explicit product decision instead of endless parameter work
 | G1 | Model routing/defaults | Base 22 outputs come from base model; no metric or blind regression; docs match |
 | G2 | Harmonics | Copy-synth ZCR ratio closer to 1; phase metric improves; no Mel/MR-STFT regression |
 | G3 | Phase supervision | Same as G2 plus blind preference > 60% vs G2 baseline on pre-registered set |
-| G4 | Corpus/flow retrain | Per-voice no regression; Suno-7 gain does not cost base-22; pronunciation tests pass |
+| G4 | Corpus/flow retrain | Per-voice no regression; Custom-7 gain does not cost base-22; pronunciation tests pass |
 | G5 | Final | Listeners, not metrics alone, prefer new model; runtime/parity/format checks pass |
 
 Numbers are starting targets, not promises; the listening panel is the final gate.

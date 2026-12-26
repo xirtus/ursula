@@ -127,7 +127,7 @@ _LOCAL_CORS_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 # Per-voice model routing allowlist (TOP_NOTCH_QUALITY_PLAN.md Phase 1 §1).
 # Base voices (0..=21) route to ursula_flow2_22.bin to avoid the measured
-# regression in ursula_flow2_29.bin; Suno Custom voices (22..=28) route to
+# regression in ursula_flow2_29.bin; Custom voices (22..=28) route to
 # ursula_flow2_29.bin and are marked preview=True.
 BASE_22_MAX_SINGER_ID = 21
 ALLOWED_FLOW_MODELS: Dict[str, Path] = {
@@ -145,7 +145,7 @@ FLOW_MODEL_ALIASES: Dict[str, str] = {
     "ursula_flow2_29.bin": "flow2_29",
     "29": "flow2_29",
     "expansion": "flow2_29",
-    "suno": "flow2_29",
+    "custom": "flow2_29",
 }
 
 _CLI_FLAGS_CACHE: Optional[Tuple[int, int, Dict[str, bool]]] = None
@@ -213,10 +213,10 @@ _VOICE_DEFAULT_MIDI_HINTS: Dict[int, int] = {
 }
 
 _CATEGORY_TO_GROUP: Dict[str, Tuple[str, str]] = {
-    "synthv2": ("SynthV 2", "synthv2"),
+    "refsynth": ("Studio Voices", "refsynth"),
     "nus48e": ("Real Human Studio", "human"),
     "gtsinger": ("Real Human Studio", "human"),
-    "suno": ("Suno Custom Characters", "suno"),
+    "custom": ("Custom Characters", "custom"),
 }
 
 
@@ -237,7 +237,7 @@ def load_synced_voice_roster(voices_json_path: Path = VOICES_JSON_PATH) -> List[
     roster: List[Dict[str, Any]] = []
     for entry in sorted(raw_voices, key=lambda v: int(v["id"])):
         vid = int(entry["id"])
-        category = str(entry.get("category", "synthv2"))
+        category = str(entry.get("category", "refsynth"))
         group_label, group_id = _CATEGORY_TO_GROUP.get(category, ("Voices", category))
         midi_range = entry.get("midi_range")
         if not isinstance(midi_range, list) or len(midi_range) != 2:
@@ -280,13 +280,45 @@ VOICE_ROSTER: List[Dict[str, Any]] = load_synced_voice_roster()
 
 SLUG_TO_ID: Dict[str, int] = {v["slug"].lower(): v["id"] for v in VOICE_ROSTER}
 ALIAS_TO_ID: Dict[str, int] = {
-    "natalie": 0, "hayden": 1, "ritchy": 2, "sheena": 3, "moxu": 4, "nyl": 6,
     "adiz": 8, "jlee": 9, "jtan": 10, "kenn": 11, "mcur": 12, "mpol": 13,
     "mpur": 14, "njat": 15, "pmar": 16, "samf": 17, "vkow": 18, "zhiy": 19,
     "en_alto_1": 20, "alto": 20, "en_tenor_1": 21, "tenor": 21,
     "anyone": 22, "silence": 23, "want": 24, "hereboy": 25, "mystic": 26,
     "weekend": 27, "snalla": 28, "skynda": 28,
 }
+
+# Voices saved under earlier names, as FNV-1a hashes (same table as `flow.rs`).
+EARLIER_NAME_TO_ID: Dict[int, int] = {
+    0x4930C809D9DACAEE: 0,
+    0x00CC22CBD8FD9BA7: 0,
+    0x4D69238A3881854D: 1,
+    0x59F7C83A4AE56720: 1,
+    0x3F4BA79813810103: 2,
+    0x8C76C4013BB8786E: 2,
+    0x2C2BF8ECF22981D4: 3,
+    0x5BB79C4FBA142405: 3,
+    0x76F02D93B9816985: 4,
+    0x0D30FBA2C4133E86: 4,
+    0xADF332F2B87EF472: 5,
+    0x31D9531BD0201C1B: 6,
+    0x2110DA1925506D9C: 6,
+    0xA4E7C96208917C44: 7,
+    0x9FEE7E982041F75D: 22,
+    0xC67087458B3D8CFE: 23,
+    0x94822DE27BAAE751: 24,
+    0x5B09165D5C5ADC59: 25,
+    0x149EF30005D95C4E: 26,
+    0x7185712771A19F94: 27,
+    0x387046C966856854: 28,
+}
+
+
+def earlier_name_id(norm: str) -> Optional[int]:
+    h = 0xCBF29CE484222325
+    for b in norm.encode("utf-8"):
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return EARLIER_NAME_TO_ID.get(h)
+
 
 # =============================================================================
 # Curated Musical Phrase Presets (Featuring 8 Song-Swap Presets + Studio Drills)
@@ -309,7 +341,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "suno_silence",
+        "recommended_singer": "custom_silence",
         "notes": "High-density /ʃ/, /s/, and /tʃ/ phonetic drill from Singing in Silence.",
     },
     {
@@ -332,7 +364,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "suno_snalla",
+        "recommended_singer": "custom_snalla",
         "notes": "Swedish dream-pop chorus with exact verified ARPAbet phoneme score.",
     },
     {
@@ -356,7 +388,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "suno_weekend",
+        "recommended_singer": "custom_weekend",
         "notes": "Upbeat Swedish pop chorus with exact verified ARPAbet phoneme score.",
     },
     {
@@ -375,7 +407,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "suno_want",
+        "recommended_singer": "custom_want",
         "notes": "Nocturnal velvet pop chorus from Want.",
     },
     {
@@ -394,7 +426,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "suno_anyone",
+        "recommended_singer": "custom_anyone",
         "notes": "Confessional indie chorus from Anyone I Become.",
     },
     {
@@ -413,7 +445,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "suno_mystic",
+        "recommended_singer": "custom_mystic",
         "notes": "Cinematic narrative baritone chorus from Mystic Mormon.",
     },
     {
@@ -432,7 +464,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "suno_hereboy",
+        "recommended_singer": "custom_hereboy",
         "notes": "Punchy alt-rock hook from Here Boy.",
     },
     {
@@ -451,7 +483,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "natalie_2",
+        "recommended_singer": "chiffon",
         "notes": "Codex signature oceanic benchmark phrase.",
     },
     # --- Studio Benchmark & Expressive Drills ---
@@ -469,7 +501,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "natalie_2",
+        "recommended_singer": "chiffon",
         "notes": "Canonical A/B sibilant + legato reference melody.",
     },
     {
@@ -503,7 +535,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "ritchy_2",
+        "recommended_singer": "velour",
         "notes": "Affricate stop closures (/tʃ/) and high-density fricative clusters.",
     },
     {
@@ -520,7 +552,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "solaria",
+        "recommended_singer": "organdy",
         "notes": "High-tension upper-mix belt (CC11 +0.85, low breath).",
     },
     {
@@ -537,7 +569,7 @@ PRESETS: List[Dict[str, Any]] = [
         "clean_studio": 1.0,
         "refine_steps": DEFAULT_REFINE_STEPS,
         "refine_sigma": DEFAULT_REFINE_SIGMA,
-        "recommended_singer": "natalie_2",
+        "recommended_singer": "chiffon",
         "notes": "Intimate close-mic whisper air (CC2 0.88, relaxed glottis).",
     },
 ]
@@ -2314,7 +2346,7 @@ def resolve_flow_model(
         else:
             if m29 is not None:
                 key, info = "flow2_29", m29
-                note = "preview: Suno Custom expansion checkpoint (ursula_flow2_29.bin)"
+                note = "preview: Custom expansion checkpoint (ursula_flow2_29.bin)"
             else:
                 raise ValueError(
                     f"Voice id={sid} requires ursula_flow2_29.bin, which is not available."
@@ -2343,7 +2375,7 @@ def resolve_flow_model(
                 "(measured regression vs ursula_flow2_22.bin)"
             )
         elif key == "flow2_29":
-            note = "preview: Suno Custom expansion checkpoint (ursula_flow2_29.bin)"
+            note = "preview: Custom expansion checkpoint (ursula_flow2_29.bin)"
         else:
             note = "override: ursula_flow2_22.bin"
 
@@ -2388,6 +2420,8 @@ def resolve_singer(singer_raw: Any) -> Tuple[int, Dict[str, Any]]:
                 sid = SLUG_TO_ID[norm]
             elif norm in ALIAS_TO_ID:
                 sid = ALIAS_TO_ID[norm]
+            elif earlier_name_id(norm) is not None:
+                sid = earlier_name_id(norm)
             else:
                 raise ValueError(f"Unknown singer '{singer_raw}'")
     if not (0 <= sid < len(VOICE_ROSTER)):
@@ -3847,10 +3881,10 @@ def build_voices_response() -> Dict[str, Any]:
 
     groups = [
         {
-            "id": "synthv2",
-            "label": "SynthV 2",
+            "id": "refsynth",
+            "label": "Ref Synth",
             "range": "0..7",
-            "voices": [v for v in voices if v["group_id"] == "synthv2"],
+            "voices": [v for v in voices if v["group_id"] == "refsynth"],
         },
         {
             "id": "human",
@@ -3859,10 +3893,10 @@ def build_voices_response() -> Dict[str, Any]:
             "voices": [v for v in voices if v["group_id"] == "human"],
         },
         {
-            "id": "suno",
-            "label": "Suno Custom Characters",
+            "id": "custom",
+            "label": "Custom Characters",
             "range": "22..28",
-            "voices": [v for v in voices if v["group_id"] == "suno"],
+            "voices": [v for v in voices if v["group_id"] == "custom"],
         },
     ]
 
@@ -3875,7 +3909,7 @@ def build_voices_response() -> Dict[str, Any]:
             "base_0_21": models["flow_models"]["flow2_22"]["filename"]
             if models["flow_models"]["flow2_22"] is not None
             else active_flow["filename"],
-            "suno_22_28": models["flow_models"]["flow2_29"]["filename"]
+            "custom_22_28": models["flow_models"]["flow2_29"]["filename"]
             if models["flow_models"]["flow2_29"] is not None
             else None,
             "default_refine_steps": DEFAULT_REFINE_STEPS,
@@ -3897,7 +3931,7 @@ def build_voices_response() -> Dict[str, Any]:
         },
         "n_singers": n_singers,
         "total_roster": len(VOICE_ROSTER),
-        "suno_unlocked": models["has_flow2_29"],
+        "custom_unlocked": models["has_flow2_29"],
         "vocoders": models["vocoders"],
         "default_vocoder": models["default_vocoder"],
         "binary_available": models["binary_available"],

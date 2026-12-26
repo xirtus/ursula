@@ -107,7 +107,7 @@
     "binary_size_delta_kb": 4,
     "no_std": true,
     "security_critical": false,
-    "rationale": "Harvests Ursula's existing Swedish word map directly into `g2p.rs` alongside lightweight Swedish grapheme rules for `suno_weekend` (ID 27) and `suno_snalla` (ID 28). Also supports optional `g2p/sv.json` overrides."
+    "rationale": "Harvests Ursula's existing Swedish word map directly into `g2p.rs` alongside lightweight Swedish grapheme rules for `custom_weekend` (ID 27) and `custom_snalla` (ID 28). Also supports optional `g2p/sv.json` overrides."
   },
   {
     "component": "articulation timeline (vowel-on-beat, breath-in-rests, geminate hold)",

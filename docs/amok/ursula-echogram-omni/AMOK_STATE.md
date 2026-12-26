@@ -29,13 +29,13 @@
 | **Colab Forge Bridge** | `99dc4af` / [`ursula_colab_forge.py`](../../../scripts/ursula_colab_forge.py) | **DONE** | Pure-stdlib Colab orchestration + batched `pms-education/tools/jepa_opt` ECHOGRAM + `SomaAudioJepa` gate. |
 | **Fresh `GAP_AUDITOR` Gate** | `b314ef2` / [`GAP_LEDGER.md`](./GAP_LEDGER.md) | **CLOSED** | Caught & closed `P1-1` (`parse_omni_source`), `P1-2` (fail-fast `--init-pt`/`--init-bin`), and `P2` (`DEFAULT_OMNI_SOURCES`). |
 | **GPU Wave 3 Training** | `VOXVOC02-OMNI-ECHO` | **LIVE** | Running unified 4-domain + `E_ih` + frozen `WavLM` on Colab A100; targets P2's `trans_surp` (+55%), VCTK HF bias (+2.68 dB), and piriform shadow (66% of penalty). |
-| **Phase 4 Visual Proof** | [`review.html`](./review.html) | **DONE** | Self-contained dark-liquid-glass HTML review with inline SVG charts, VST v2 mockups, ecosystem map, and zero-gap ledger. |
+| **Phase 4 Visual Proof** | [`review.html`](./review.html) | **DONE** | Self-contained dark-glass HTML review with inline SVG charts, VST v2 mockups, ecosystem map, and zero-gap ledger. |
 
 ---
 
 ## Artifacts in This Directory
 
-- [`review.html`](./review.html) — Standalone dark-liquid-glass project review (zero external CDNs)
+- [`review.html`](./review.html) — Standalone dark-glass project review (zero external CDNs)
 - [`BASELINE_ECHOGRAM_JEPA.md`](./BASELINE_ECHOGRAM_JEPA.md) — Human-readable ECHOGRAM + SomaAudioJepa baseline report
 - [`BASELINE_ECHOGRAM_JEPA.json`](./BASELINE_ECHOGRAM_JEPA.json) — Full machine-readable per-pair and per-render audit JSON
 - [`ECOSYSTEM_MAP.md`](./ECOSYSTEM_MAP.md) — `Ursula ↔ PMS ↔ VOX ↔ Soma` integration contract and asset inventory

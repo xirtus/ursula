@@ -60,8 +60,8 @@ def _make_synthetic_urshell() -> dict:
             },
         },
         "singer_blend": [
-            {"singer_id": 0, "singer_slug": "natalie_2", "weight": 0.5},
-            {"singer_id": 4, "singer_slug": "mo_xu", "weight": 0.5},
+            {"singer_id": 0, "singer_slug": "chiffon", "weight": 0.5},
+            {"singer_id": 4, "singer_slug": "damask", "weight": 0.5},
         ],
         "sliders": {
             "air": 0.35,

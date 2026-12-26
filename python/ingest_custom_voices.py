@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-CPU-Only Suno Vocal Character Stem Ingestor & Phoneme Aligner for VOXFLOW2 (22 -> 29 Singers).
+CPU-Only Custom Vocal Character Stem Ingestor & Phoneme Aligner for VOXFLOW2 (22 -> 29 Singers).
 
 Preprocesses, cleans (with STFT spectral side-cancellation dereverb for wide stereo stems),
 slices (VAD 3.0s-14.0s), transcribes/force-aligns (MMS_FA for lyric-guided tracks including
-Swedish `suno_snalla`, WAV2VEC2_ASR_BASE_960H for lyric-free tracks), converts to exact
+Swedish `custom_snalla`, WAV2VEC2_ASR_BASE_960H for lyric-free tracks), converts to exact
 42-phoneme ARPAbet timestamps, and extracts byte-for-byte `cache_human/*.npz`-compatible
-VOXFLOW2 training archives into `neural/nsf_flow/cache_suno/<slug>/`.
+VOXFLOW2 training archives into `neural/nsf_flow/cache_custom/<slug>/`.
 
 STRICT CPU-ONLY EXECUTION: Never touches MPS/CUDA so active GPU training runs undisturbed.
 """
@@ -41,6 +41,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from local_names import on_disk  # noqa: E402
 from mel import (  # noqa: E402
     HOP_LENGTH,
     N_FFT,
@@ -73,9 +74,9 @@ from train_vocos_48k import load_vox_vocos_bin  # noqa: E402
 # =============================================================================
 DEVICE = torch.device("cpu")
 VOX_ROOT = SCRIPT_DIR.parent.parent
-SUNO_SRC_DIR = Path("/Users/xmacbookm5/Downloads/moanvox_training")
-REF_SUNO_DIR = VOX_ROOT / "ref" / "suno_voices"
-CACHE_SUNO_DIR = SCRIPT_DIR / "cache_suno"
+CUSTOM_SRC_DIR = Path("/Users/xmacbookm5/Downloads/moanvox_training")
+REF_CUSTOM_DIR = VOX_ROOT / "ref" / on_disk("custom_voices")
+CACHE_CUSTOM_DIR = SCRIPT_DIR / on_disk("cache_custom")
 CACHE_HUMAN_DIR = SCRIPT_DIR / "cache_human"
 G2P_RS_PATH = VOX_ROOT / "crates" / "vox-neural" / "src" / "g2p.rs"
 VOCOS_BIN_PATH = SCRIPT_DIR / "models" / "vox_vocos_48k.bin"
@@ -92,21 +93,21 @@ PHRASE_PAD_S = 0.15
 
 
 @dataclass(frozen=True)
-class SunoTrackSpec:
+class CustomTrackSpec:
     singer_id: int
     slug: str
     glob_pattern: str
     lang: str  # "en" or "sv"
 
 
-SUNO_TRACKS: List[SunoTrackSpec] = [
-    SunoTrackSpec(22, "suno_anyone", "*Anyone I become*.wav", "en"),
-    SunoTrackSpec(23, "suno_silence", "*Singing in Silence*.wav", "en"),
-    SunoTrackSpec(24, "suno_want", "*Want.m4a*.wav", "en"),
-    SunoTrackSpec(25, "suno_hereboy", "*here boy*.wav", "en"),
-    SunoTrackSpec(26, "suno_mystic", "*mystic mormon*.wav", "en"),
-    SunoTrackSpec(27, "suno_weekend", "*weekend*.wav", "sv"),
-    SunoTrackSpec(28, "suno_snalla", "*Skynda*.wav", "sv"),
+CUSTOM_TRACKS: List[CustomTrackSpec] = [
+    CustomTrackSpec(22, "custom_anyone", "*Anyone I become*.wav", "en"),
+    CustomTrackSpec(23, "custom_silence", "*Singing in Silence*.wav", "en"),
+    CustomTrackSpec(24, "custom_want", "*Want.m4a*.wav", "en"),
+    CustomTrackSpec(25, "custom_hereboy", "*here boy*.wav", "en"),
+    CustomTrackSpec(26, "custom_mystic", "*mystic mormon*.wav", "en"),
+    CustomTrackSpec(27, "custom_weekend", "*weekend*.wav", "sv"),
+    CustomTrackSpec(28, "custom_snalla", "*Skynda*.wav", "sv"),
 ]
 
 
@@ -147,7 +148,7 @@ def spectral_side_cancel_dereverb(mid: np.ndarray, side: np.ndarray) -> np.ndarr
     return wav_clean.numpy().astype(np.float32)
 
 
-def load_and_clean_suno_stem(wav_path: Path) -> Tuple[np.ndarray, Dict[str, Any]]:
+def load_and_clean_custom_stem(wav_path: Path) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Load stereo 48 kHz WAV, apply spectral side-cancellation if side/mid > 0.25, and normalize active RMS."""
     y, sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
     orig_ch = int(y.shape[1])
@@ -235,7 +236,7 @@ def _load_g2p_rs_lexicon() -> Dict[str, List[str]]:
 
 
 # Rich additional English lexicon covering singing contractions, pop lyrics,
-# phonetic drill words (suno_silence), suno_anyone, suno_want, and suno_mystic.
+# phonetic drill words (custom_silence), custom_anyone, custom_want, and custom_mystic.
 EXTRA_EN_LEXICON: Dict[str, List[str]] = {
     # Contractions & pop colloquialisms
     "didn't": ["d", "ih", "d", "ax", "n", "t"],
@@ -278,7 +279,7 @@ EXTRA_EN_LEXICON: Dict[str, List[str]] = {
     "gotta": ["g", "aa", "t", "ax"],
     "kinda": ["k", "ay", "n", "d", "ax"],
     "outta": ["aw", "t", "ax"],
-    # suno_silence phonetic drill (100% hand-verified!)
+    # custom_silence phonetic drill (100% hand-verified!)
     "shifts": ["sh", "ih", "f", "t", "s"],
     "sheets": ["sh", "iy", "t", "s"],
     "catching": ["k", "ae", "ch", "ih", "ng"],
@@ -312,7 +313,7 @@ EXTRA_EN_LEXICON: Dict[str, List[str]] = {
     "ringing": ["r", "ih", "ng", "ih", "ng"],
     "heavy": ["hh", "eh", "v", "iy"],
     "note": ["n", "ow", "t"],
-    # suno_anyone
+    # custom_anyone
     "get": ["g", "eh", "t"],
     "then": ["dh", "eh", "n"],
     "ba": ["b", "aa"],
@@ -334,7 +335,7 @@ EXTRA_EN_LEXICON: Dict[str, List[str]] = {
     "kissed": ["k", "ih", "s", "t"],
     "sure": ["sh", "uh", "r"],
     "missed": ["m", "ih", "s", "t"],
-    # suno_want
+    # custom_want
     "want": ["w", "aa", "n", "t"],
     "stimulants": ["s", "t", "ih", "m", "y", "ax", "l", "ax", "n", "t", "s"],
     "too": ["t", "uw"],
@@ -384,7 +385,7 @@ EXTRA_EN_LEXICON: Dict[str, List[str]] = {
     "hue": ["hh", "y", "uw"],
     "turning": ["t", "er", "n", "ih", "ng"],
     "longer": ["l", "ao", "ng", "g", "er"],
-    # suno_mystic
+    # custom_mystic
     "mystic": ["m", "ih", "s", "t", "ih", "k"],
     "mormon": ["m", "ao", "r", "m", "ax", "n"],
     "got": ["g", "aa", "t"],
@@ -452,7 +453,7 @@ EXTRA_EN_LEXICON: Dict[str, List[str]] = {
     "morphine": ["m", "ao", "r", "f", "iy", "n"],
     "dangerous": ["d", "ey", "n", "jh", "er", "ax", "s"],
     "heroin": ["hh", "eh", "r", "ow", "ih", "n"],
-    # suno_hereboy & common pop words
+    # custom_hereboy & common pop words
     "boy": ["b", "oy"],
     "you'd": ["y", "uw", "d"],
     "blind": ["b", "l", "ay", "n", "d"],
@@ -800,7 +801,7 @@ def english_word_to_phonemes(raw_word: str) -> List[str]:
     return [normalize_phoneme(p) for p in phs]
 
 
-# Curated Swedish lexicon for exact pronunciation of suno_snalla_lyrics.txt
+# Curated Swedish lexicon for exact pronunciation of custom_snalla_lyrics.txt
 SV_LEXICON: Dict[str, List[str]] = {
     "jag": ["y", "aa", "g"],
     "står": ["s", "t", "ao", "r"],
@@ -893,7 +894,7 @@ SV_LEXICON: Dict[str, List[str]] = {
     "till": ["t", "iy", "l"],
     "väg": ["v", "eh", "g"],
     "stil": ["s", "t", "iy", "l"],
-    # suno_weekend Swedish vocabulary (100% hand-verified)
+    # custom_weekend Swedish vocabulary (100% hand-verified)
     "weekend": ["w", "iy", "k", "eh", "n", "d"],
     "fredag": ["f", "r", "eh", "d", "aa", "g"],
     "kväll": ["k", "v", "eh", "l"],
@@ -1825,7 +1826,7 @@ def build_phrase_phoneme_timeline(
 # 6. Schema Verification & Vocos CPU Copy-Synthesis Sanity Check
 # =============================================================================
 def verify_npz_schema(npz_paths: List[Path], ref_human_npz: Path) -> Dict[str, Any]:
-    """Verify every generated Suno .npz matches cache_human/*.npz schema byte-for-byte."""
+    """Verify every generated Custom .npz matches cache_human/*.npz schema byte-for-byte."""
     ref = np.load(ref_human_npz, allow_pickle=True)
     ref_keys = sorted(ref.files)
     ref_dtypes = {k: str(ref[k].dtype) for k in ref_keys}
@@ -1874,7 +1875,7 @@ def run_vocos_cpu_copysyn_check(
     mel_fn: MelSpectrogram48k,
     out_dir: Path,
 ) -> Dict[str, Any]:
-    """Run 6-second phrases from suno_mystic & suno_hereboy through vox_vocos_48k.bin on CPU."""
+    """Run 6-second phrases from custom_mystic & custom_hereboy through vox_vocos_48k.bin on CPU."""
     if not VOCOS_BIN_PATH.is_file():
         return {"skipped": True, "reason": f"Missing {VOCOS_BIN_PATH}"}
 
@@ -1932,29 +1933,29 @@ def run_vocos_cpu_copysyn_check(
 # =============================================================================
 # 7. Main End-to-End Ingestion Driver
 # =============================================================================
-def resolve_suno_wav(spec: SunoTrackSpec) -> Path:
-    matches = sorted(SUNO_SRC_DIR.glob(spec.glob_pattern))
+def resolve_custom_wav(spec: CustomTrackSpec) -> Path:
+    matches = sorted(CUSTOM_SRC_DIR.glob(spec.glob_pattern))
     if not matches:
-        raise FileNotFoundError(f"Could not find Suno WAV for {spec.slug} matching {spec.glob_pattern} in {SUNO_SRC_DIR}")
+        raise FileNotFoundError(f"Could not find Custom WAV for {spec.slug} matching {spec.glob_pattern} in {CUSTOM_SRC_DIR}")
     return matches[0]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="CPU-only Suno 7-singer VOXFLOW2 preprocessing & alignment")
+    parser = argparse.ArgumentParser(description="CPU-only Custom 7-singer VOXFLOW2 preprocessing & alignment")
     parser.add_argument("--threads", type=int, default=6, help="Max CPU threads for PyTorch (default 6)")
     parser.add_argument("--only", type=str, default="", help="Optional comma-separated slugs to process")
     args = parser.parse_args()
 
     torch.set_num_threads(max(1, min(args.threads, os.cpu_count() or 4)))
     t_start = time.time()
-    print(f"[SunoIngest] Starting CPU-only pipeline (threads={torch.get_num_threads()}, device={DEVICE})", flush=True)
+    print(f"[CustomIngest] Starting CPU-only pipeline (threads={torch.get_num_threads()}, device={DEVICE})", flush=True)
 
-    REF_SUNO_DIR.mkdir(parents=True, exist_ok=True)
-    CACHE_SUNO_DIR.mkdir(parents=True, exist_ok=True)
+    REF_CUSTOM_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_CUSTOM_DIR.mkdir(parents=True, exist_ok=True)
 
     # Filter tracks if --only specified
     only_set = {s.strip() for s in args.only.split(",") if s.strip()}
-    tracks = [t for t in SUNO_TRACKS if (not only_set or t.slug in only_set)]
+    tracks = [t for t in CUSTOM_TRACKS if (not only_set or t.slug in only_set)]
 
     # Load CPU models lazily depending on what tracks need
     mel_fn = MelSpectrogram48k().to(DEVICE).eval()
@@ -1972,9 +1973,9 @@ def main() -> None:
 
     for spec in tracks:
         t0 = time.time()
-        src_wav = resolve_suno_wav(spec)
-        slug_ref_dir = REF_SUNO_DIR / spec.slug
-        slug_cache_dir = CACHE_SUNO_DIR / spec.slug
+        src_wav = resolve_custom_wav(spec)
+        slug_ref_dir = REF_CUSTOM_DIR / on_disk(spec.slug)
+        slug_cache_dir = CACHE_CUSTOM_DIR / on_disk(spec.slug)
         slug_ref_dir.mkdir(parents=True, exist_ok=True)
         slug_cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1985,8 +1986,8 @@ def main() -> None:
         print(f"\n[{spec.slug}] (singer_id={spec.singer_id}, lang={spec.lang}) <- {src_wav.name}", flush=True)
 
         # Step 1: Clean 48 kHz mono + spectral side-cancellation dereverb + active RMS norm
-        wav_clean, audio_meta = load_and_clean_suno_stem(src_wav)
-        clean_wav_path = slug_ref_dir / f"{spec.slug}_clean.wav"
+        wav_clean, audio_meta = load_and_clean_custom_stem(src_wav)
+        clean_wav_path = slug_ref_dir / on_disk(f"{spec.slug}_clean.wav")
         sf.write(str(clean_wav_path), wav_clean, SR, subtype="PCM_24")
         print(
             f"  [Clean] dur={audio_meta['duration_s']:.1f}s side/mid={audio_meta['side_mid_ratio']:.3f} "
@@ -1999,7 +2000,7 @@ def main() -> None:
         rms_full, log_rms_db_full, _, lf_ratio_full, zcr_full = extract_rms_and_hf(wav_clean)
 
         # Step 2/3a: Check for exact lyrics file -> full-track MMS_FA forced alignment
-        lyrics_path = REF_SUNO_DIR / f"{spec.slug}_lyrics.txt"
+        lyrics_path = REF_CUSTOM_DIR / on_disk(f"{spec.slug}_lyrics.txt")
         full_aligned_words: Optional[List[Dict[str, Any]]] = None
         align_mode = "wav2vec2_asr"
         align_stats: Dict[str, Any] = {}
@@ -2107,7 +2108,7 @@ def main() -> None:
                 voiced_midis.append(m_vals)
 
             phrase_id = f"{spec.slug}_{saved_idx:03d}"
-            npz_path = slug_cache_dir / f"{phrase_id}.npz"
+            npz_path = slug_cache_dir / on_disk(f"{phrase_id}.npz")
             tmp_path = npz_path.with_suffix(".tmp.npz")
             np.savez(tmp_path, **item)
             tmp_path.replace(npz_path)
@@ -2117,8 +2118,8 @@ def main() -> None:
             if lyric_str and len(sample_lyrics_parts) < 3:
                 sample_lyrics_parts.append(lyric_str)
 
-            # Pick a crisp ~6-10s phrase for Vocos copy-synthesis sanity check (suno_mystic & suno_hereboy)
-            if spec.slug in ("suno_mystic", "suno_hereboy"):
+            # Pick a crisp ~6-10s phrase for Vocos copy-synthesis sanity check (custom_mystic & custom_hereboy)
+            if spec.slug in ("custom_mystic", "custom_hereboy"):
                 if p_dur_s >= 6.0 and voiced_frac >= 0.45:
                     if spec.slug not in copysyn_candidates:
                         copysyn_candidates[spec.slug] = (phrase_id, p_wav)
@@ -2145,7 +2146,7 @@ def main() -> None:
             saved_idx += 1
 
         # Fallback candidate if none had voiced_frac >= 0.45
-        if spec.slug in ("suno_mystic", "suno_hereboy") and spec.slug not in copysyn_candidates and phrase_records:
+        if spec.slug in ("custom_mystic", "custom_hereboy") and spec.slug not in copysyn_candidates and phrase_records:
             best_pr = max(phrase_records, key=lambda r: (r["duration_s"] >= 6.0, r["voiced_pct"]))
             s0 = int(round(best_pr["start_s"] * SR))
             s1 = int(round(best_pr["end_s"] * SR))
@@ -2191,34 +2192,34 @@ def main() -> None:
         )
 
     # Merge with existing manifest when --only is used so all 7 singers remain present
-    manifest_path = REF_SUNO_DIR / "suno_manifest.json"
+    manifest_path = REF_CUSTOM_DIR / on_disk("custom_manifest.json")
     if only_set and manifest_path.is_file():
         prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         by_slug = {s["slug"]: s for s in prev_manifest.get("singers", [])}
         for s in manifest_singers:
             by_slug[s["slug"]] = s
-        manifest_singers = [by_slug[t.slug] for t in SUNO_TRACKS if t.slug in by_slug]
+        manifest_singers = [by_slug[t.slug] for t in CUSTOM_TRACKS if t.slug in by_slug]
         prev_cs = prev_manifest.get("vocos_cpu_copysyn_check", {})
     else:
         prev_cs = {}
 
-    # Step 5: Byte-for-byte schema verification across ALL Suno .npz files on disk
-    all_npz_on_disk = sorted(CACHE_SUNO_DIR.glob("*/*.npz"))
+    # Step 5: Byte-for-byte schema verification across ALL Custom .npz files on disk
+    all_npz_on_disk = sorted(CACHE_CUSTOM_DIR.glob("*/*.npz"))
     human_npzs = sorted(CACHE_HUMAN_DIR.glob("*.npz"))
     assert human_npzs, f"No reference .npz found in {CACHE_HUMAN_DIR}"
     schema_report = verify_npz_schema(all_npz_on_disk, human_npzs[0])
     print(
-        f"\n[Schema] Verified {schema_report['verified_files']} Suno .npz files against {schema_report['reference_human_npz']} "
+        f"\n[Schema] Verified {schema_report['verified_files']} Custom .npz files against {schema_report['reference_human_npz']} "
         f"| phoneme IDs in {schema_report['phoneme_id_range']} | MATCH={schema_report['schema_match']}",
         flush=True,
     )
 
-    # Step 6: Vocos CPU copy-synthesis sanity check on suno_mystic & suno_hereboy
+    # Step 6: Vocos CPU copy-synthesis sanity check on custom_mystic & custom_hereboy
     copysyn_report: Dict[str, Any] = dict(prev_cs) if isinstance(prev_cs, dict) else {}
     if copysyn_candidates:
-        print("\n[Vocos CPU Check] Running copy-synthesis on suno_mystic & suno_hereboy...", flush=True)
+        print("\n[Vocos CPU Check] Running copy-synthesis on custom_mystic & custom_hereboy...", flush=True)
         new_cs = run_vocos_cpu_copysyn_check(
-            copysyn_candidates, mel_fn, REF_SUNO_DIR / "copysyn_check"
+            copysyn_candidates, mel_fn, REF_CUSTOM_DIR / "copysyn_check"
         )
         copysyn_report.update(new_cs)
         for slug, info in copysyn_report.items():
@@ -2232,7 +2233,7 @@ def main() -> None:
 
     # Step 7: Save unified manifest
     manifest = {
-        "schema_version": "suno_voxflow2_v1",
+        "schema_version": "custom_voxflow2_v1",
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "target_active_rms": TARGET_STUDIO_ACTIVE_RMS,
         "singer_id_offset": 22,

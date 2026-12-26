@@ -61,23 +61,23 @@ struct VoiceAnchor {
     weight: f64,
 }
 
-/// Ursula's 22-singer core acoustic anchor manifold (`0..7` SynthV 2, `8..19` NUS-48E, `20..21` GTSinger).
+/// Ursula's 22-singer core acoustic anchor manifold (`0..7` Ref Synth, `8..19` NUS-48E, `20..21` GTSinger).
 const VOICE_ANCHORS_22: [VoiceAnchor; NUM_SHELL_ANCHORS] = [
-    // 0: natalie_2 (pop mezzo/soprano)
+    // 0: chiffon (pop mezzo/soprano)
     VoiceAnchor { singer_id: 0, register_midi: 64.0, brightness: 0.18, breathiness: 0.22, weight: -0.05 },
-    // 1: hayden_2 (warm soul baritone/tenor)
+    // 1: flannel (warm soul baritone/tenor)
     VoiceAnchor { singer_id: 1, register_midi: 57.0, brightness: -0.16, breathiness: 0.30, weight: 0.44 },
-    // 2: ritchy_2 (rap/chant baritone)
+    // 2: velour (rap/chant baritone)
     VoiceAnchor { singer_id: 2, register_midi: 55.0, brightness: 0.15, breathiness: 0.12, weight: 0.28 },
-    // 3: sheena_2 (bright anime/jpop soprano)
+    // 3: sateen (bright anime/jpop soprano)
     VoiceAnchor { singer_id: 3, register_midi: 67.0, brightness: 0.58, breathiness: 0.14, weight: -0.40 },
-    // 4: mo_xu (delicate light mezzo/soprano)
+    // 4: damask (delicate light mezzo/soprano)
     VoiceAnchor { singer_id: 4, register_midi: 66.0, brightness: 0.25, breathiness: 0.36, weight: -0.25 },
-    // 5: kevin (rock tenor)
+    // 5: corduroy (rock tenor)
     VoiceAnchor { singer_id: 5, register_midi: 59.0, brightness: 0.42, breathiness: 0.06, weight: 0.38 },
-    // 6: nyl_ii (vintage warm mezzo)
+    // 6: voile (vintage warm mezzo)
     VoiceAnchor { singer_id: 6, register_midi: 64.0, brightness: -0.25, breathiness: 0.16, weight: 0.15 },
-    // 7: solaria (glass soprano)
+    // 7: organdy (glass soprano)
     VoiceAnchor { singer_id: 7, register_midi: 69.0, brightness: 0.45, breathiness: 0.28, weight: -0.35 },
     // 8: nus48e_ADIZ (lyric soprano/mezzo)
     VoiceAnchor { singer_id: 8, register_midi: 65.0, brightness: 0.10, breathiness: 0.28, weight: -0.15 },

@@ -37,17 +37,17 @@ pub const PROS_DIM: usize = 3;
 pub const PROS_DILATIONS: [usize; 4] = [1, 2, 4, 8];
 pub const MEL_DILATIONS: [usize; 6] = [1, 2, 4, 8, 2, 4];
 
-/// Canonical 29-singer roster (`0..7` SynthV 2, `8..19` NUS-48E real human singers,
-/// `20..21` GTSinger real human singers, `22..28` Suno custom character voices).
+/// Canonical 29-singer roster (`0..7` Ref Synth, `8..19` NUS-48E real human singers,
+/// `20..21` GTSinger real human singers, `22..28` custom character voices).
 pub const SINGERS: [&str; 29] = [
-    "natalie_2",
-    "hayden_2",
-    "ritchy_2",
-    "sheena_2",
-    "mo_xu",
-    "kevin",
-    "nyl_ii",
-    "solaria",
+    "chiffon",
+    "flannel",
+    "velour",
+    "sateen",
+    "damask",
+    "corduroy",
+    "voile",
+    "organdy",
     "nus48e_ADIZ",
     "nus48e_JLEE",
     "nus48e_JTAN",
@@ -62,14 +62,50 @@ pub const SINGERS: [&str; 29] = [
     "nus48e_ZHIY",
     "gtsinger_EN-Alto-1",
     "gtsinger_EN-Tenor-1",
-    "suno_anyone",
-    "suno_silence",
-    "suno_want",
-    "suno_hereboy",
-    "suno_mystic",
-    "suno_weekend",
-    "suno_snalla",
+    "custom_anyone",
+    "custom_silence",
+    "custom_want",
+    "custom_hereboy",
+    "custom_mystic",
+    "custom_weekend",
+    "custom_snalla",
 ];
+
+/// Voices saved in shells, scores and scripts under earlier names, as FNV-1a hashes of
+/// the lower-case name with `-` written as `_`.
+const EARLIER_NAMES: [(u64, usize); 21] = [
+    (0x4930_c809_d9da_caee, 0),
+    (0x00cc_22cb_d8fd_9ba7, 0),
+    (0x4d69_238a_3881_854d, 1),
+    (0x59f7_c83a_4ae5_6720, 1),
+    (0x3f4b_a798_1381_0103, 2),
+    (0x8c76_c401_3bb8_786e, 2),
+    (0x2c2b_f8ec_f229_81d4, 3),
+    (0x5bb7_9c4f_ba14_2405, 3),
+    (0x76f0_2d93_b981_6985, 4),
+    (0x0d30_fba2_c413_3e86, 4),
+    (0xadf3_32f2_b87e_f472, 5),
+    (0x31d9_531b_d020_1c1b, 6),
+    (0x2110_da19_2550_6d9c, 6),
+    (0xa4e7_c962_0891_7c44, 7),
+    (0x9fee_7e98_2041_f75d, 22),
+    (0xc670_8745_8b3d_8cfe, 23),
+    (0x9482_2de2_7baa_e751, 24),
+    (0x5b09_165d_5c5a_dc59, 25),
+    (0x149e_f300_05d9_5c4e, 26),
+    (0x7185_7127_71a1_9f94, 27),
+    (0x3870_46c9_6685_6854, 28),
+];
+
+fn earlier_name_id(norm: &str) -> Option<usize> {
+    let hash = norm.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    EARLIER_NAMES
+        .iter()
+        .find(|&&(known, _)| known == hash)
+        .map(|&(_, id)| id)
+}
 
 /// Resolve singer name (full slug, short alias, or numeric index `0..28`) to a singer ID.
 pub fn resolve_singer_id(name_or_id: &str) -> Result<usize, String> {
@@ -84,12 +120,6 @@ pub fn resolve_singer_id(name_or_id: &str) -> Result<usize, String> {
     }
     let norm = s.replace('-', "_");
     match norm.as_str() {
-        "natalie" => Ok(0),
-        "hayden" => Ok(1),
-        "ritchy" => Ok(2),
-        "sheena" => Ok(3),
-        "moxu" => Ok(4),
-        "nyl" => Ok(6),
         "adiz" => Ok(8),
         "jlee" => Ok(9),
         "jtan" => Ok(10),
@@ -111,11 +141,13 @@ pub fn resolve_singer_id(name_or_id: &str) -> Result<usize, String> {
         "mystic" | "mystic_mormon" => Ok(26),
         "weekend" => Ok(27),
         "snalla" | "skynda" => Ok(28),
-        _ => Err(format!(
-            "unknown singer '{}'; expected a singer name/alias or numeric index 0..{}",
-            name_or_id,
-            SINGERS.len() - 1
-        )),
+        _ => earlier_name_id(&norm).ok_or_else(|| {
+            format!(
+                "unknown singer '{}'; expected a singer name/alias or numeric index 0..{}",
+                name_or_id,
+                SINGERS.len() - 1
+            )
+        }),
     }
 }
 
@@ -1151,6 +1183,17 @@ pub fn align_lyrics_and_midi_lang(
 mod tests {
     use super::*;
     use crate::g2p::id_to_phoneme;
+
+    #[test]
+    fn earlier_voice_names_still_resolve() {
+        for &(hash, id) in &EARLIER_NAMES {
+            assert!(id < SINGERS.len());
+            assert_eq!(EARLIER_NAMES.iter().filter(|e| e.0 == hash).count(), 1);
+        }
+        assert_eq!(resolve_singer_id("Chiffon"), Ok(0));
+        assert_eq!(resolve_singer_id("custom_silence"), Ok(23));
+        assert!(resolve_singer_id("nobody").is_err());
+    }
 
     fn non_pause_phonemes(score: &[ScorePhoneme]) -> Vec<&'static str> {
         score

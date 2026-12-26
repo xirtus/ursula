@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Ursula AMOK Review — Native SwiftUI Liquid Glass App, C-ABI FFI &amp; M5 MPS Rank-16 LoRA</title>
+<title>Ursula AMOK Review — Native SwiftUI Glass App, C-ABI FFI &amp; M5 MPS Rank-16 LoRA</title>
 <style>
   :root {
     --bg: #060a12; --panel: #0c121e; --border: rgba(148,175,210,0.18);
@@ -46,7 +46,7 @@
       <span class="badge violet">SWIFT 6.4 ARM64 + M5 MPS LORA</span>
     </div>
     <h1>Ursula Native Glass Stack — C-ABI FFI, SwiftUI App &amp; M5 MPS Rank-16 LoRA</h1>
-    <p class="sub">Zero-dependency 814 KB C-ABI dynamic library for DAW/AU/VST3/Moan hosting, compiling native macOS SwiftUI Dark Liquid Glass workstation with reactive vector vocalist, and local Apple Silicon MPS Rank-16 URSHELL1 LoRA trainer.</p>
+    <p class="sub">Zero-dependency 814 KB C-ABI dynamic library for DAW/AU/VST3/Moan hosting, compiling native macOS SwiftUI Dark Glass workstation with reactive vector vocalist, and local Apple Silicon MPS Rank-16 URSHELL1 LoRA trainer.</p>
     <div class="kpis">
       <div class="kpi"><div class="kpi-val emerald">69 / 69 PASS</div><div class="kpi-lbl">Release Rust tests (<code>1.71 s</code>, <code>0</code> crates)</div></div>
       <div class="kpi"><div class="kpi-val">814 KB</div><div class="kpi-lbl"><code>libursula_engine.dylib</code> (<code>0 ms</code> reload)</div></div>
@@ -62,7 +62,7 @@
       <thead><tr><th>Slice</th><th>Deliverables</th><th>Verification</th><th>Status</th></tr></thead>
       <tbody>
         <tr><td><code>S1</code></td><td><code>crates/ursula-engine/src/ffi.rs</code> + <code>include/ursula_ffi.h</code> + <code>cdylib</code>/<code>staticlib</code></td><td><code>69/69</code> release tests, <code>cc -Wall -Wextra -Werror</code>, <code>ctypes</code> 55.3 ms load / 0 ms reload, <code>0</code> crates</td><td class="ok">PASS</td></tr>
-        <tr><td><code>S2</code></td><td><code>apps/UrsulaGlass</code> (Swift 6.4 Dark Liquid Glass macOS app, reactive vector vocalist, 18 presets, Prompt→Sliders, drag-drop cloner, <code>AVAudioPlayer</code>)</td><td><code>swift build -c release</code> (8.21 s, 0 errors, 0 warnings)</td><td class="ok">PASS</td></tr>
+        <tr><td><code>S2</code></td><td><code>apps/UrsulaGlass</code> (Swift 6.4 Dark Glass macOS app, reactive vector vocalist, 18 presets, Prompt→Sliders, drag-drop cloner, <code>AVAudioPlayer</code>)</td><td><code>swift build -c release</code> (8.21 s, 0 errors, 0 warnings)</td><td class="ok">PASS</td></tr>
         <tr><td><code>S3</code></td><td><code>python/train_urshell_lora.py</code> + <code>test_urshell_lora.py</code> (Apple Silicon MPS/CUDA Rank-16 LoRA packing into <code>URSHELL1</code>)</td><td><code>6/6</code> tests PASS on live M5 <code>MPS</code> + <code>ursula inspect-shell --json</code> <code>valid:true</code></td><td class="ok">PASS</td></tr>
       </tbody>
     </table>

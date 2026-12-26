@@ -2220,7 +2220,7 @@ mod tests {
         fs::create_dir_all(dir.join("model")).expect("mkdir");
         fs::write(
             dir.join("opensing.json"),
-            r#"{"id":"nat","name":"Natalie","languages":["en","sv"],"modes":["bright"]}"#,
+            r#"{"id":"nat","name":"Chiffon","languages":["en","sv"],"modes":["bright"]}"#,
         )
         .expect("write manifest");
         fs::write(

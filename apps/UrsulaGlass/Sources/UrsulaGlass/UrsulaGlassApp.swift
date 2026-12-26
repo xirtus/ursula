@@ -17,7 +17,7 @@ struct UrsulaGlassApp: App {
     @NSApplicationDelegateAdaptor(UrsulaGlassAppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup("URSULA · Liquid Glass Workstation") {
+        WindowGroup("URSULA · Glass Workstation") {
             ContentView()
                 .frame(minWidth: 1180, minHeight: 760)
                 .preferredColorScheme(.dark)

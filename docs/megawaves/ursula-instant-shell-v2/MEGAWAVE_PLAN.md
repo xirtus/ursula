@@ -40,7 +40,7 @@
 | **`NOW`** | `S2`: Live `VOXVOC02-P2` Default in Studio + Drag-and-Drop Voice Cloner UI | **HIGH** | `models/ursula_vocos_v2_48k.bin` default (`studio_v2` / `studio_v1` / `retro` A/B) + `POST /api/clone-shell` + `GET /api/shells` + Studio UI bar |
 | **`NOW`** | `S3` *(Flywheel)*: Zero-Loss Colab Auto-Mirror (`--mirror-dir` + `--gh-release-tag`) | **HIGH** | `train_vocos_v2_omni_echogram.py` auto-mirrors every `[BEST]` zip atomically + unit tests |
 | **`NEXT_WAVE`** | `VOXFLOW3-Instant` neural 3 MB Timbre Encoder + `URSHELL1` Rank-16 LoRA fine-tune on Colab A100 | **HIGH** | Plugs directly into `URSHELL1` `lora_blocks` reserved today |
-| **`TRUE_LONG_POLE`** | Custom 2-hour native 48 kHz dry user voice recordings + AU/VST3 SwiftUI Dark Liquid Glass wrapper | **MED** | Today probe: `clone-shell` already clones any 5–15 s dry mic take immediately on M5 CPU |
+| **`TRUE_LONG_POLE`** | Custom 2-hour native 48 kHz dry user voice recordings + AU/VST3 SwiftUI Dark Glass wrapper | **MED** | Today probe: `clone-shell` already clones any 5–15 s dry mic take immediately on M5 CPU |
 
 ---
 

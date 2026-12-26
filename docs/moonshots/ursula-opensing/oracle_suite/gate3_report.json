@@ -241,11 +241,11 @@
         "render_ms": 825.97,
         "refine_steps": 0,
         "model": "ursula_flow2_22.bin",
-        "singer": "natalie_2"
+        "singer": "chiffon"
       }
     },
     {
-      "test": "ursula_suno_29_render_quality",
+      "test": "ursula_custom_29_render_quality",
       "status": "PASS",
       "detail": "sr=48000 rms=-27.8 peak=-12.78 zcr=1422.5 Hz",
       "metrics": {
@@ -276,7 +276,7 @@
         "render_ms": 605.39,
         "refine_steps": 0,
         "model": "ursula_flow2_29.bin",
-        "singer": "suno_silence"
+        "singer": "custom_silence"
       }
     },
     {

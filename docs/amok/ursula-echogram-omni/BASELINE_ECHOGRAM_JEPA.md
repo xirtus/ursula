@@ -5,7 +5,7 @@
 - **Targets audited:**
   1. `VOXVOC02-Probe` (`voxvoc02_bundle.zip`, step 2000, GTSinger only, 6 ground-truth A/B pairs)
   2. `VOXVOC02-P2` (`voxvoc02_best_bundle.zip`, step 8000, GTSinger + VCTK, 8 ground-truth A/B pairs: 6 GTSinger + 2 VCTK)
-  3. Real Rust `ursula sing` renders (`ursula_flow2_29.bin`, `--seed 42 --tempo 95`) comparing legacy `VOXVOC01` (`models/ursula_vocos_48k.bin`) vs `VOXVOC02-Probe` vs `VOXVOC02-P2` on `natalie_2` (soprano) and `hayden_2` (tenor)
+  3. Real Rust `ursula sing` renders (`ursula_flow2_29.bin`, `--seed 42 --tempo 95`) comparing legacy `VOXVOC01` (`models/ursula_vocos_48k.bin`) vs `VOXVOC02-Probe` vs `VOXVOC02-P2` on `chiffon` (soprano) and `flannel` (tenor)
 
 ---
 
@@ -64,28 +64,28 @@
 ## 3. Standalone Rust `ursula sing` Comparison (`VOXVOC01` vs `VOXVOC02-Probe` vs `VOXVOC02-P2`)
 
 Rendered with `/Users/xmacbookm5/Projects/ursula/crates/ursula-engine/target/release/ursula` using `models/ursula_flow2_29.bin`, `--seed 42 --tempo 95`:
-- `natalie_2` (soprano): `"shine bright through the silver night"` (`64,67,69,67,64,62,64`, 3.90s @ 48 kHz)
-- `hayden_2` (tenor): `"hold the light until the dawn"` (`52,55,57,55,52,50,52`, 4.09s @ 48 kHz)
+- `chiffon` (soprano): `"shine bright through the silver night"` (`64,67,69,67,64,62,64`, 3.90s @ 48 kHz)
+- `flannel` (tenor): `"hold the light until the dawn"` (`52,55,57,55,52,50,52`, 4.09s @ 48 kHz)
 
 | Singer | Vocoder | Verdict / Flags | `E_ih` share (dB) | `E_ih` tilt (dB/oct) | `E_ih` flat (1–12k) | `E_cp` piriform (dB) | `E_gap` pops / `dx_kurt` / `dead_black` | `E_res` `cv_mae` (dB) | JEPA standalone `surp` mean (p95) |
 |---|---|---|---:|---:|---:|---:|---|---:|---:|
-| `natalie_2` | **VOXVOC01** (legacy) | CLEAN `[]` | -27.23 | -2.86 | 0.1460 | -0.43 | 0 / 37.9 / 0.013 | 6.79 | 2.7157 (4.8171) |
-| `natalie_2` | **VOXVOC02-Probe** | CLEAN `[]` | -25.95 | -2.95 | 0.1272 | -0.48 | 0 / 32.2 / 0.000 | 6.20 | 2.6106 (5.3035) |
-| `natalie_2` | **VOXVOC02-P2** | CLEAN `[]` | -26.12 | **-3.66** | 0.1651 | **-0.82** | 0 / **33.6** / 0.007 | **6.26** | 2.8032 (5.0102) |
-| `hayden_2` | **VOXVOC01** (legacy) | CLEAN `[]` | -21.12 | -2.08 | 0.2004 | -4.10 | 0 / **99.4** / 0.000 | 6.12 | 2.6624 (4.9520) |
-| `hayden_2` | **VOXVOC02-Probe** | CLEAN `[]` | -20.27 | -4.21 | 0.1887 | -4.44 | 0 / 54.7 / 0.000 | 6.05 | 2.6397 (4.9596) |
-| `hayden_2` | **VOXVOC02-P2** | CLEAN `[]` | -19.14 | **-3.80** | 0.2407 | -3.67 | 0 / **68.8** / 0.000 | **5.56** | 2.6777 (**4.7712**) |
+| `chiffon` | **VOXVOC01** (legacy) | CLEAN `[]` | -27.23 | -2.86 | 0.1460 | -0.43 | 0 / 37.9 / 0.013 | 6.79 | 2.7157 (4.8171) |
+| `chiffon` | **VOXVOC02-Probe** | CLEAN `[]` | -25.95 | -2.95 | 0.1272 | -0.48 | 0 / 32.2 / 0.000 | 6.20 | 2.6106 (5.3035) |
+| `chiffon` | **VOXVOC02-P2** | CLEAN `[]` | -26.12 | **-3.66** | 0.1651 | **-0.82** | 0 / **33.6** / 0.007 | **6.26** | 2.8032 (5.0102) |
+| `flannel` | **VOXVOC01** (legacy) | CLEAN `[]` | -21.12 | -2.08 | 0.2004 | -4.10 | 0 / **99.4** / 0.000 | 6.12 | 2.6624 (4.9520) |
+| `flannel` | **VOXVOC02-Probe** | CLEAN `[]` | -20.27 | -4.21 | 0.1887 | -4.44 | 0 / 54.7 / 0.000 | 6.05 | 2.6397 (4.9596) |
+| `flannel` | **VOXVOC02-P2** | CLEAN `[]` | -19.14 | **-3.80** | 0.2407 | -3.67 | 0 / **68.8** / 0.000 | **5.56** | 2.6777 (**4.7712**) |
 
 ### Cross-Vocoder JEPA Shift on `ursula sing` (anchored to `VOXVOC02-P2`)
-- `natalie_2`: `VOXVOC01 vs P2` JEPA CE = `1.5316` (`latent_l2=2.5194`, `phase_coh_err=0.2168`, `wf_skew_err=0.4468`, `mel_l1_db=1.0283`)
-- `hayden_2`: `VOXVOC01 vs P2` JEPA CE = `2.5157` (`latent_l2=3.7899`, `phase_coh_err=0.4120`, `wf_skew_err=0.8471`, `mel_l1_db=0.7487`) — large waveform-skew & phase-coherence shift despite small `mel_l1_db` (0.75 dB), confirming `VOXVOC01`'s high `dx_kurt=99.4` and flat `-2.08 dB/oct` tilt.
+- `chiffon`: `VOXVOC01 vs P2` JEPA CE = `1.5316` (`latent_l2=2.5194`, `phase_coh_err=0.2168`, `wf_skew_err=0.4468`, `mel_l1_db=1.0283`)
+- `flannel`: `VOXVOC01 vs P2` JEPA CE = `2.5157` (`latent_l2=3.7899`, `phase_coh_err=0.4120`, `wf_skew_err=0.8471`, `mel_l1_db=0.7487`) — large waveform-skew & phase-coherence shift despite small `mel_l1_db` (0.75 dB), confirming `VOXVOC01`'s high `dx_kurt=99.4` and flat `-2.08 dB/oct` tilt.
 
 ---
 
 ## 4. Wave 3 Actionable Findings
 
 1. **Zero quarantine defects across all models:** Every A/B pair (14/14) and every `ursula sing` render (6/6) is `CLEAN` with zero `VACUUM_VOID`, `WHITE_HISS_OVERSHOOT`, `SPLICE_POPS`, or `CLIPPED` flags.
-2. **VOXVOC02-P2 is a clear overall step up:** Compared to Probe, P2 cuts JEPA `composite_energy` by **-9.2%** overall (**-10.7%** on GTSinger), `mel_l1_db` by **-35.7%**, `waveform_skew_err` by **-23.4%**, and `tilt_drift` by **3x** (`1.17 -> 0.39`), while raising the `void_score` floor from `88.73 -> 93.41`. Compared to legacy `VOXVOC01` on `ursula sing`, P2 restores natural vocal spectral tilt (`-2.08 -> -3.80 dB/oct` on tenor, `-2.86 -> -3.66 dB/oct` on soprano), cuts `hayden_2` derivative kurtosis (`99.4 -> 68.8`), and lowers `E_res cv_mae` by `0.53–0.56 dB`.
+2. **VOXVOC02-P2 is a clear overall step up:** Compared to Probe, P2 cuts JEPA `composite_energy` by **-9.2%** overall (**-10.7%** on GTSinger), `mel_l1_db` by **-35.7%**, `waveform_skew_err` by **-23.4%**, and `tilt_drift` by **3x** (`1.17 -> 0.39`), while raising the `void_score` floor from `88.73 -> 93.41`. Compared to legacy `VOXVOC01` on `ursula sing`, P2 restores natural vocal spectral tilt (`-2.08 -> -3.80 dB/oct` on tenor, `-2.86 -> -3.66 dB/oct` on soprano), cuts `flannel` derivative kurtosis (`99.4 -> 68.8`), and lowers `E_res cv_mae` by `0.53–0.56 dB`.
 3. **Three concrete Wave 3 targets exposed by ECHOGRAM + JEPA (invisible to Mel-L1 alone):**
    - **Temporal transition surprise regression on P2:** `transition_surprise_mean` rose **+55%** (`0.1678 -> 0.2599`) and `p95` rose **+42%** (`0.8102 -> 1.1528`, spiking to `1.984` on `04_gtsinger_0007`) from Probe to P2. Adding a JEPA/multi-frame temporal-coherence or delta-phase consistency term in Wave 3 directly targets this.
    - **VCTK speech 4–12 kHz overshoot:** `E_res ref_hf_4_12k_bias_db` is `+2.68 dB` on VCTK (`+3.39 dB` on `07_vctk_p225_0383`), vs `+0.49 dB` on GTSinger.

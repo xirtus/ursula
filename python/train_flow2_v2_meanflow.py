@@ -913,14 +913,14 @@ def evaluate_meanflow_splits(
             )[0].cpu().numpy()
             dur_s = float(np.abs(dpred - it["dur_target"]).sum())
 
-        src = it.get("_source", "synthv")
+        src = it.get("_source", "refsynth")
         buckets = ["overall"]
         if sid >= 22:
-            buckets.append("suno")
+            buckets.append("custom")
         else:
             buckets.append("base22")
-        if src == "synthv":
-            buckets.append("synthv2")
+        if src == "refsynth":
+            buckets.append("refsynth")
         elif src == "nus48e":
             buckets.extend(["human_combined", "nus48e"])
         elif src == "gtsinger":
@@ -1000,7 +1000,8 @@ def train_meanflow(args: argparse.Namespace) -> None:
         export_voxflow2_bin,
         verify_voxflow2_roundtrip,
     )
-    from train_flow_acoustic import discover_corpus as discover_synthv_corpus
+    from local_names import from_disk, on_disk
+    from train_flow_acoustic import discover_corpus as discover_refsynth_corpus
     from train_flow_human import discover_human_corpus
 
     device = resolve_device(args.device)
@@ -1036,12 +1037,12 @@ def train_meanflow(args: argparse.Namespace) -> None:
     for p in ema_model.parameters():
         p.requires_grad_(False)
 
-    # Load cached corpora (SynthV + Human + optional Suno)
-    synthv_cache = vox_flow_dir / "cache"
+    # Load cached corpora (Ref Synth + Human + optional Custom)
+    refsynth_cache = vox_flow_dir / "cache"
     human_cache = vox_flow_dir / "cache_human"
-    suno_cache = vox_flow_dir / "cache_suno"
+    custom_cache = vox_flow_dir / on_disk("cache_custom")
 
-    sv_jobs = discover_synthv_corpus()
+    sv_jobs = discover_refsynth_corpus()
     hu_jobs = discover_human_corpus(open_manifest)
     train_items: List[Dict[str, Any]] = []
     val_items: List[Dict[str, Any]] = []
@@ -1058,19 +1059,19 @@ def train_meanflow(args: argparse.Namespace) -> None:
         (val_items if is_val else train_items).append(d)
 
     for j in sv_jobs:
-        _load_npz(synthv_cache / f"{j.uid}.npz", "synthv", j.uid, j.is_val, clean_studio=1.0)
+        _load_npz(refsynth_cache / on_disk(f"{j.uid}.npz"), "refsynth", j.uid, j.is_val, clean_studio=1.0)
     for j in hu_jobs:
         _load_npz(human_cache / f"{j.uid}.npz", j.source, j.uid, j.is_val, clean_studio=0.0)
 
-    if n_singers > 22 and suno_cache.exists():
-        # Reuse cached Suno items cleanly if present
-        suno_val_uids = {
-            "suno_anyone_010", "suno_silence_008", "suno_want_033",
-            "suno_hereboy_009", "suno_mystic_023", "suno_weekend_014", "suno_snalla_008",
+    if n_singers > 22 and custom_cache.exists():
+        # Reuse cached Custom items cleanly if present
+        custom_val_uids = {
+            "custom_anyone_010", "custom_silence_008", "custom_want_033",
+            "custom_hereboy_009", "custom_mystic_023", "custom_weekend_014", "custom_snalla_008",
         }
-        for p in sorted(suno_cache.glob("*.npz")):
-            uid = p.stem
-            _load_npz(p, "suno", uid, uid in suno_val_uids, clean_studio=1.0)
+        for p in sorted(custom_cache.glob("*.npz")):
+            uid = from_disk(p.stem)
+            _load_npz(p, "custom", uid, uid in custom_val_uids, clean_studio=1.0)
 
     if not train_items or not val_items:
         raise RuntimeError(f"Insufficient cached items (train={len(train_items)}, val={len(val_items)})")
@@ -1250,7 +1251,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-dir", type=str, default=str(DEFAULT_MODELS_DIR))
     p.add_argument("--out-name", type=str, default="ursula_flow2_29_meanflow")
     p.add_argument("--vox-root", type=str, default="", help="Root dir holding ref/ (defaults to VOX_ROOT env/path)")
-    p.add_argument("--cache-dir", type=str, default="", help="Dir holding cache/, cache_human/, cache_suno/")
+    p.add_argument("--cache-dir", type=str, default="", help="Dir holding cache/, cache_human/, cache_custom/")
     p.add_argument("--mirror-dir", type=str, default="")
     p.add_argument("--sigma", type=float, default=DEFAULT_SIGMA, help="Aligned sigma_train == sigma_infer")
     p.add_argument("--detach-base-prob", type=float, default=DEFAULT_DETACH_BASE_PROB, help="Default 0.0 (un-detached joint)")

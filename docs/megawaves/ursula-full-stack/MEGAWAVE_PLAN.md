@@ -17,9 +17,9 @@
 ## 2. 12-Month Peak (Organized 24/7 Multi-Agent Fleet)
 | Lens | Concrete 1-Year End State | Measurable Target |
 | --- | --- | --- |
-| **User Capabilities** | Drag-and-drop 10 s voice/instrument instant clone + 3-min M5 `<500 KB` LoRA shells + 18+ presets + tactile SwiftUI Dark Liquid Glass AU/VST3/CLAP + solo violin/cello/sax/trumpet/guitar | `<16 ms` live MPE latency, `<0.15×` RTF on 1 CPU core, `<10¢` pitch MAE |
+| **User Capabilities** | Drag-and-drop 10 s voice/instrument instant clone + 3-min M5 `<500 KB` LoRA shells + 18+ presets + tactile SwiftUI Dark Glass AU/VST3/CLAP + solo violin/cello/sax/trumpet/guitar | `<16 ms` live MPE latency, `<0.15×` RTF on 1 CPU core, `<10¢` pitch MAE |
 | **Self-Built Factory** | `ursula_colab_forge.py` + Soma Perceptual Sleep Distillation (`SoulX-Singer`/`Humaneness` → `verify.rs` gate → Rust student) | Manual 8-step release/eval loop → `1` CLI command |
-| **Competitor & Tech Horizon** | Beats OpenSing/DiffSinger on CPU speed (`2–12×`) & footprint (`32 MB` vs `500 MB+`), beats SynthV on zero-dep openness & instant/3-min cloning | `0` external crates, `19.9 MB` vocoder, `<500 KB` shells |
+| **Competitor & Tech Horizon** | Beats OpenSing/DiffSinger on CPU speed (`2–12×`) & footprint (`32 MB` vs `500 MB+`), beats Ref Synth on zero-dep openness & instant/3-min cloning | `0` external crates, `19.9 MB` vocoder, `<500 KB` shells |
 | **Stack Sovereignty** | Zero Python/ONNX/GPU/SaaS at inference; pure Rust DSP + NEON/AVX2 + native macOS/SexOS audio | `0` runtime deps, `1.2 MB` stripped binary |
 
 ## 3. Time Compression (Fake Calendar Time vs. True Hard Physics)
@@ -31,7 +31,7 @@
 | `WavLM-Base` perceptual feature loss on `VOXVOC02-P3` | 1 month | True GPU compute | **`NOW` (GPU Wave 1)** | A100 warm-start from `P2` step 8k, 4k steps (~22 min), KEEP/KILL vs `0.6602` |
 | Solo orchestral instrument `VOXVOC02` (`TinySOL` + `GuitarSet`) | 2–3 months | True GPU compute | **`NOW` (GPU Wave 2)** | A100 4k-step `TinySOL` (violin/cello/sax/trumpet) + `GuitarSet` proof (~25 min) |
 | `VOXFLOW3` (128-mel, no refiner, 3 MB zero-shot Timbre Encoder) | 3–4 months | True GPU + data | `NEXT_WAVE` | Launch after GPU Wave 2 if A100 budget remains |
-| Native SwiftUI Liquid Glass AU/VST3/CLAP + `<16 ms` causal streaming | 2–3 months | Fake + audio host QA | `NEXT_WAVE` | Spec frozen in `PRESETS_AND_VST_SPEC.md` + 3 `vst_v2` renders |
+| Native SwiftUI Glass AU/VST3/CLAP + `<16 ms` causal streaming | 2–3 months | Fake + audio host QA | `NEXT_WAVE` | Spec frozen in `PRESETS_AND_VST_SPEC.md` + 3 `vst_v2` renders |
 | 30-min personal flagship dry voice recordings | Weeks (human) | True Hard Physics | `TRUE_LONG_POLE` | Phoneme checklist ready in `STUDIO_RECORDING_PROMPT_SHEET.md` |
 
 ## 4. Factory Asset Locked Into `NOW`
@@ -58,4 +58,4 @@
 
 ## 7. Honest Deferrals (`TRUE_LONG_POLE`)
 - **30-min personal dry voice recordings:** Human mic session required; phoneme-balanced recording sheet ready.
-- **Full native SwiftUI AUv3/VST3/CLAP wrapper:** Requires Xcode/AudioUnit host harness; spec, 22 automation params, and 3 liquid-glass mockups are frozen and ready for Next Wave.
+- **Full native SwiftUI AUv3/VST3/CLAP wrapper:** Requires Xcode/AudioUnit host harness; spec, 22 automation params, and 3 glass mockups are frozen and ready for Next Wave.

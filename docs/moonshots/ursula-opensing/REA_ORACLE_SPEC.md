@@ -182,7 +182,7 @@ Maps Ursula's native zero-dependency `.bin` models directly into `.osing` withou
     "numMels": 80,
     "phonemeCount": 42,
     "singerId": 0,
-    "singerSlug": "natalie_2",
+    "singerSlug": "chiffon",
     "recommendedCleanStudio": 1.0,
     "recommendedRefineSteps": 0,
     "recommendedRefineSigma": 0.08,
@@ -202,7 +202,7 @@ Maps Ursula's native zero-dependency `.bin` models directly into `.osing` withou
   - OpenSing uppercase ARPAbet (stress stripped) → lowercase Ursula symbol (`AA`→`aa`, `IH`→`ih`, ..., `ZH`→`zh`; `H`→`hh`).
   - Missing in OpenSing ARPAbet: Ursula adds `ax` (`17`, reduced schwa).
   - Japanese `ja_*` tokens: approximate via closest Ursula phoneme table (e.g., `ja_a`→`aa`, `ja_i`→`iy`, `ja_u`→`uw`, `ja_e`→`eh`, `ja_o`→`ow`, `ja_N`→`n`, `ja_r`→`r`/`l`, `ja_ts`→`t s`, `ja_j`→`jh`, `ja_h`→`hh`, `ja_cl`→geminate duration hold, not emitted) until a native JP model is trained.
-  - Swedish (`sv`): map via `SWEDISH_WORD_MAP` (harvested from `studio/ursula_server.py`) + Swedish grapheme rules directly onto the 42-phoneme set (`suno_weekend` ID `27`, `suno_snalla` ID `28`).
+  - Swedish (`sv`): map via `SWEDISH_WORD_MAP` (harvested from `studio/ursula_server.py`) + Swedish grapheme rules directly onto the 42-phoneme set (`custom_weekend` ID `27`, `custom_snalla` ID `28`).
 - **Model Pair Compatibility Guard** (from `ursula-engine/src/main.rs::validate_model_pair`):
   - `singer_id < acoustic.n_singers()`
   - `acoustic.sample_rate == vocoder.sample_rate`
@@ -514,11 +514,11 @@ In addition to OpenSing's note-level checks, Ursula's extended quality gate (`--
 | --- | --- | --- |
 | Sample rate & bit depth | `48000` Hz, `pcm_s16le` (or `24`/`f32` opt-in) | Already satisfied in `wav.rs` |
 | Peak / RMS dBFS | No clipping (`peak_dbfs <= -0.3`), sane vocal level | Gate enforced |
-| Zero-Crossing Rate (ZCR Hz) | `0.5 * sr * count(sign changes) / (N - 1)` | SynthV copy-synth currently **2.6–3.1x** reference (`natalie_2`: 1257→3854, `hayden_2`: 1564→3986, `solaria`: 2134→4323 Hz) |
+| Zero-Crossing Rate (ZCR Hz) | `0.5 * sr * count(sign changes) / (N - 1)` | Ref Synth copy-synth currently **2.6–3.1x** reference (`chiffon`: 1257→3854, `flannel`: 1564→3986, `organdy`: 2134→4323 Hz) |
 | ZCR Ratio vs Reference | `zcr_test / max(zcr_ref, 1.0)` (target `~0.85–1.15`) | Flags phase-vocoded/noisy HF timbre |
-| HNR by Band (dB) | Autocorrelation peak ratio `10*log10(r_max / (1 - r_max))` in voiced frames per band | Controlled probe: Alto refine 0→8 dropped HNR `19.5 → 17.8 dB`, Natalie `19.5 → 15.3 dB` |
+| HNR by Band (dB) | Autocorrelation peak ratio `10*log10(r_max / (1 - r_max))` in voiced frames per band | Controlled probe: Alto refine 0→8 dropped HNR `19.5 → 17.8 dB`, Chiffon `19.5 → 15.3 dB` |
 | Spectral Tilt (dB/oct) | Linear regression slope of log-band energy vs `log2(center_hz)` | Captures thin/bright vs warm balance |
-| 7-Band Relative Energy (dB) | `<200`, `200-1k`, `1-3k`, `3-6k`, `6-10k`, `10-16k`, `>16k` Hz relative to total | Natalie MIDI 64: `<200 Hz` `-51.2 dB`, `6-10 kHz` `-26.4 dB` (vs Alto `-31.3` / `-37.9 dB`) |
+| 7-Band Relative Energy (dB) | `<200`, `200-1k`, `1-3k`, `3-6k`, `6-10k`, `10-16k`, `>16k` Hz relative to total | Chiffon MIDI 64: `<200 Hz` `-51.2 dB`, `6-10 kHz` `-26.4 dB` (vs Alto `-31.3` / `-37.9 dB`) |
 | 22 vs 29 Model Routing | Singers `0..=21` → `ursula_flow2_22.bin`; `22..=28` → `ursula_flow2_29.bin` (unless explicit override) | Prevents measured base-22 regression (`base_mel_l1`: `0.7498→0.7638`, `mel_l1_e2e`: `0.8437→0.8816`, `hf_mel_l1`: `0.7432→0.7748`, `f0_cents_mae`: `44.88→45.34`, `uv_acc`: `96.49→96.27%`) |
 | `refine_steps` / `refine_sigma` Metadata | Report exact values used in JSON/oracle output; reconcile Studio default `0` vs CLI default `8` | Avoids silent mismatch across Studio & CLI |
 
@@ -532,7 +532,7 @@ In addition to OpenSing's note-level checks, Ursula's extended quality gate (`--
 2. **Empty `track.notes` crashes `plan_timeline`** at `syl[-1].end` (`IndexError`) — guard with explicit empty-track return or silence buffer.
 3. **`derive_from` chaining / cycles**: OpenSing resolves `by_name[t.derive_from]` directly without handling derived-from-derived or detecting cycles. Reject missing targets and cycles explicitly.
 4. **`verify.py` fails to apply `transpose`/`detune_cents`/`delay_ms` on derived tracks** when passed `--track double_l` or `--track harmony`. Ursula should account for `transpose`/`delay_ms` when verifying a derived track.
-5. **Bass pitch floor in `verify.py`:** `_estimate_f0_autocorr` hardcodes `fmin = 110.0 Hz` (`A2`), which misses baritone/bass voices (`suno_anyone` goes down to MIDI 46 = `Bb2` ≈ `116.5 Hz`, and `G2` = `98 Hz` or `F2` = `87 Hz` is completely missed). Lower `fmin` to `65.0 Hz` (`C2`) when checking low voices (or accept `--fmin`/`--fmax`).
+5. **Bass pitch floor in `verify.py`:** `_estimate_f0_autocorr` hardcodes `fmin = 110.0 Hz` (`A2`), which misses baritone/bass voices (`custom_anyone` goes down to MIDI 46 = `Bb2` ≈ `116.5 Hz`, and `G2` = `98 Hz` or `F2` = `87 Hz` is completely missed). Lower `fmin` to `65.0 Hz` (`C2`) when checking low voices (or accept `--fmin`/`--fmax`).
 6. **`g2p_ja` silently ignores unknown characters** (kanji, punctuation, spaces) and falls back to `["a"]` if empty. Emit a warning in `--json` when kanji/unmapped chars are dropped.
 7. **`unpack_voicebank` does not re-check path escape against `out_dir.resolve()`** before writing; only checks `_is_safe_relpath`. Add canonical containment check too.
 8. **`verify_render` with `note.midi` on `opensing.json` missing `range`**: skips range check cleanly (no crash). Keep that behavior.
@@ -554,7 +554,7 @@ In addition to OpenSing's note-level checks, Ursula's extended quality gate (`--
 1. **Zero-dependency single native binary (~1 MB):** Eliminates Python 3.11+, `numpy`, `scipy`, `soundfile`, `pyyaml`, `cmudict`, and multi-hundred-MB `onnxruntime` install trees. Instant startup (ms vs hundreds of ms/seconds).
 2. **Native 48 kHz HNM-Vocos (`ursula-hnm`) inside `.osing`:** No ONNX conversion, no CUDA DLL preloading, no 0.5 GB dynamic-shape GPU memory cliffs, `ZIP_STORED` `.bin` weights ready for direct zero-copy mmap.
 3. **True `breathiness` and `tension` conditioning on neural voices:** OpenSing silently ignores `breathiness`/`tension` in `neural-onnx`; Ursula feeds them natively into `VOXFLOW2`.
-4. **Built-in Swedish (`sv`) support:** Native `SWEDISH_WORD_MAP` + rules + `suno_weekend` / `suno_snalla` voices alongside English (and Japanese bridge).
+4. **Built-in Swedish (`sv`) support:** Native `SWEDISH_WORD_MAP` + rules + `custom_weekend` / `custom_snalla` voices alongside English (and Japanese bridge).
 5. **Regression-safe `22/29` automatic model routing:** Protects base-22 voices from the documented 29-voice fine-tuning regression automatically while keeping all 29 voices usable.
 6. **Integrated Phase 0 objective quality metrics in `verify --json --quality`:** ZCR, HNR by band, spectral tilt, 7-band energy balance, and `refine_steps`/`refine_sigma` echo so AI agents can catch metallic/tinny/phasey timbre automatically, not just pitch error.
 7. **Millisecond-unit `articulationMs` optional alias:** Eliminates silent frame-rate mismatch bugs between 44.1k/512 and 48k/240 banks.

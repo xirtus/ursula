@@ -168,7 +168,7 @@ pub struct Flow2Params {
     /// Number of RK2 Midpoint shallow-flow refinement steps (`0` = deterministic `base_mel` only).
     ///
     /// Default `0`: empirical `models/ursula_flow2_29_report.json` shows 8 RK2 steps regress
-    /// Mel-L1 by `+0.118` all29 (`0.776 -> 0.894`, `+15.2%`) and `+0.134` synthv2
+    /// Mel-L1 by `+0.118` all29 (`0.776 -> 0.894`, `+15.2%`) and `+0.134` refsynth
     /// (`0.509 -> 0.643`, `+26.3%`) while spending 16 refiner evaluations; callers can still
     /// explicitly pass `--refine-steps 8` (and future `VOXFLOW3` MeanFlow checkpoints will beat base).
     pub refine_steps: usize,
@@ -3263,7 +3263,7 @@ mod tests {
     fn test_flow2_params_default_refine_sigma() {
         let d = Flow2Params::default();
         // Empirical regression fix (models/ursula_flow2_29_report.json):
-        // 8 RK2 steps regress Mel-L1 by +0.118 all29 (+15.2%) and +0.134 synthv2 (+26.3%).
+        // 8 RK2 steps regress Mel-L1 by +0.118 all29 (+15.2%) and +0.134 refsynth (+26.3%).
         assert_eq!(d.refine_steps, 0);
         assert!((d.refine_sigma - 0.08).abs() < 1e-6);
         assert!(d.singer_blend.is_empty());

@@ -39,7 +39,7 @@
 - **OpenSing Vowel-on-Beat (`timeline.py:162-215`):** Places every syllable's vowel nucleus **exactly on the written beat**, pulling onset consonants into the preceding gap/coda window using singer-measured `articulation` parameters (`initial`, `final`, `joined`, `refFrames`, `speedExponent`, `pair`, `cluster`, `last`):
   - `speed(gap) = (min(gap, refFrames) / refFrames) ^ speedExponent`
   - `d_i = base_i * speed(gap) * exp(shrink)` (`shrink = pair` if 2 consonants, `cluster` if ≥3; last consonant scaled by `exp(last)`).
-- **DiffSinger / OpenUtau / Vocaloid Prior:** Consonant pre-roll prevents rhythmic drag at >110 BPM and fixes slurred clusters; Japanese small `っ` (`ja_cl`) holds the *next* onset consonant (`GEMINATE_FRAMES`), and `ou`/`ei` collapse into sustained long vowels.
+- **DiffSinger / OpenUtau Prior:** Consonant pre-roll prevents rhythmic drag at >110 BPM and fixes slurred clusters; Japanese small `っ` (`ja_cl`) holds the *next* onset consonant (`GEMINATE_FRAMES`), and `ou`/`ei` collapse into sustained long vowels.
 
 ---
 
@@ -47,7 +47,7 @@
 
 - **SMS / Spectral Modeling Synthesis (Serra & Smith 1990) & PARSHL (Smith & Serra 1987):** Cleanly separates audio into deterministic sinusoidal partials (phase-tracked) + stochastic residual (time-varying filtered noise). Validates fixing `VOXVOC01` to gate/mask harmonic phasors by actual bin energy (do NOT normalize window-leakage bins to unit magnitude!).
 - **WORLD / D4C Aperiodicity (Morise 2016, "Definitive Decomposition Derived Dirt-Cheap"):** Estimates band-wise ratio between periodic and aperiodic energy at ultra-low cost. Gives Ursula a **zero-ML Harmonic-to-Noise Ratio (HNR)** & band-aperiodicity metric for `verify` and a training target for `VOXVOC01`'s `mix_logit` head.
-- **Klatt Formant Synthesizer Tricks (Klatt 1980):** Cascade/parallel voicing, aspiration, and frication noise separation + spectral-tilt control—explains why bright SynthV/Suno presets with -20 dB sub-200 Hz energy sound "thin/tin-like" regardless of vocoder sample rate.
+- **Klatt Formant Synthesizer Tricks (Klatt 1980):** Cascade/parallel voicing, aspiration, and frication noise separation + spectral-tilt control—explains why bright Ref Synth/Custom presets with -20 dB sub-200 Hz energy sound "thin/tin-like" regardless of vocoder sample rate.
 - **Demoscene / Tracker Fixed-Point Phase Accumulators (`u32` wrap):** Storing phase as `u32` (`inc = round(f0 * 2^32 / sr)`) wraps modulo `2π` in a **single wrapping integer add** (eliminates `f64::rem_euclid(1.0)` completely!). Upper bits index a tiny quarter-wave LUT or Chebyshev seed.
 - **Harmonic Table / Split-Radix Real FFT:** Real-valued STFT/iSTFT via packed `N/2`-point complex FFT runs **~2x faster** than running full radix-2 complex `N`-point FFT with zeroed imaginary lanes (`vocos.rs:193-199`).
 - **DOOM WAD / Quake PK3 / SF2 Zero-Copy Stored Archives:** OpenSing already writes `.onnx`/`.bin`/`.safetensors` as `ZIP_STORED` (`archive.py:13,70`). Parsing the ZIP Central Directory directly in Rust (~100 lines, zero decompression for stored assets!) and `mmap`-ing model bytes directly gives **<1 ms cold start** and eliminates OpenSing's full-archive temp-dir disk extraction (`render.py:100-103`) AND Ursula's `fs::read` + eager FP16→FP32 doubling (`f16.rs:125-145`).

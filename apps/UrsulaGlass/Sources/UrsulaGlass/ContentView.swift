@@ -39,7 +39,7 @@ struct ContentView: View {
         .frame(minWidth: 1180, minHeight: 760)
     }
 
-    // MARK: - Ambient Liquid Glass Backdrop
+    // MARK: - Ambient Glass Backdrop
 
     private var ambientLiquidBackdrop: some View {
         ZStack {
@@ -100,7 +100,7 @@ struct ContentView: View {
                             .font(.system(size: 17, weight: .bold, design: .rounded))
                             .tracking(2.2)
                             .foregroundStyle(.white)
-                        Text("LIQUID GLASS")
+                        Text("GLASS")
                             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(Color(red: 0.56, green: 0.88, blue: 1.0))
                             .padding(.horizontal, 6)
@@ -628,7 +628,7 @@ struct ContentView: View {
 
                     Spacer(minLength: 6)
 
-                    // Compact Dark Liquid Glass Physics Sculpt Selector
+                    // Compact Dark Glass Physics Sculpt Selector
                     HStack(spacing: 3) {
                         Text("PHYSICS")
                             .font(.system(size: 8.5, weight: .bold, design: .monospaced))

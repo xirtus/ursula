@@ -15,7 +15,7 @@ Locked architecture & binary contract (byte-for-byte parity with Rust `vocos.rs`
     Multi-Resolution STFT Discriminator (MRD, FFTs [512,1024,2048], hops [120,240,480]).
   - Losses: 45*Mel-L1 + 15*5-scale MR-STFT([256,512,1024,2048,4096]) + (after warmup)
     2.0*FM(MPD+MRD) + 1.0*HingeAdv(MPD+MRD).
-  - Corpus: 65% real human studio singing (GTSinger + NUS-48E sing/) + 35% clean SynthV 2,
+  - Corpus: 65% real human studio singing (GTSinger + NUS-48E sing/) + 35% clean Ref Synth,
     strict zero-leakage 6-clip held-out validation split.
   - Export: models/vox_vocos_48k.bin (VOXVOC01, exact 19,904,720 bytes FP16 weights + FP32 stats/biases).
 """
@@ -51,6 +51,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from local_names import on_disk
 from mel import (
     HOP_LENGTH,
     N_FFT,
@@ -61,24 +62,26 @@ from mel import (
     MelSpectrogram48k,
     save_mel_config,
 )
+import finetune_nsf_human
 from finetune_nsf_human import (
     ALL_HELDOUT_CLIPS,
     HUMAN_HELDOUT_CLIPS,
     HUMAN_HELDOUT_KEYS,
     OPEN_CORPUS_MANIFEST,
-    SYNTHV_HELDOUT_CLIPS,
-    SYNTHV_HELDOUT_KEYS,
     load_audio_48k_mono,
 )
 from train_nsf_hifigan import (
     FORBIDDEN_SUBSTRINGS,
     RMS_MIN,
-    TRAIN_GLOBS as SYNTHV_TRAIN_GLOBS,
+    TRAIN_GLOBS as REFSYNTH_TRAIN_GLOBS,
     MultiResolutionSTFTLoss,
     extract_f0_yin,
     is_valid_crop,
     update_ema,
 )
+
+REFSYNTH_HELDOUT_CLIPS = getattr(finetune_nsf_human, on_disk("REFSYNTH_HELDOUT_CLIPS"))
+REFSYNTH_HELDOUT_KEYS = getattr(finetune_nsf_human, on_disk("REFSYNTH_HELDOUT_KEYS"))
 
 # ---------------------------------------------------------------------------
 # Locked VOXVOC01 Constants
@@ -98,7 +101,7 @@ EXPECTED_VOXVOC01_BYTES = 19_904_720
 
 
 # ---------------------------------------------------------------------------
-# 128-Frame Valid Crop Helper & Dual-Domain Dataset (65% Human / 35% SynthV2)
+# 128-Frame Valid Crop Helper & Dual-Domain Dataset (65% Human / 35% Ref Synth)
 # ---------------------------------------------------------------------------
 def find_valid_frame_starts_128(wav: np.ndarray, stride_frames: int = 4) -> np.ndarray:
     """Return frame indices where a 128-frame (0.64s) crop passes RMS & zero-run filters."""
@@ -163,7 +166,7 @@ def load_item_cached_128(
 
 
 class VocosDualCorpusDataset:
-    """In-memory 65% real-human / 35% SynthV 2 dataset (128-frame crops) with zero-leakage held-out."""
+    """In-memory 65% real-human / 35% Ref Synth dataset (128-frame crops) with zero-leakage held-out."""
 
     def __init__(
         self,
@@ -180,8 +183,8 @@ class VocosDualCorpusDataset:
 
         self.human_items: List[Dict] = []
         self.human_weights: np.ndarray = np.zeros(0, dtype=np.float64)
-        self.synthv_items: List[Dict] = []
-        self.synthv_weights: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.refsynth_items: List[Dict] = []
+        self.refsynth_weights: np.ndarray = np.zeros(0, dtype=np.float64)
         self.heldout: Dict[str, Dict] = {}
         self.stats: Dict = {}
 
@@ -193,8 +196,8 @@ class VocosDualCorpusDataset:
             manifest = json.load(f)
 
         human_heldout_set = set(HUMAN_HELDOUT_CLIPS.values())
-        synthv_heldout_set = set(SYNTHV_HELDOUT_CLIPS.values())
-        all_heldout_set = human_heldout_set | synthv_heldout_set
+        refsynth_heldout_set = set(REFSYNTH_HELDOUT_CLIPS.values())
+        all_heldout_set = human_heldout_set | refsynth_heldout_set
 
         for name, p in ALL_HELDOUT_CLIPS.items():
             if not os.path.isfile(p):
@@ -231,22 +234,22 @@ class VocosDualCorpusDataset:
             if p not in human_manifest_paths:
                 raise RuntimeError(f"Human held-out clip {name} not in singing manifest: {p}")
 
-        synthv_all: List[str] = []
-        for pat in SYNTHV_TRAIN_GLOBS:
-            synthv_all.extend(sorted(glob.glob(pat)))
-        for p in synthv_all:
+        refsynth_all: List[str] = []
+        for pat in REFSYNTH_TRAIN_GLOBS:
+            refsynth_all.extend(sorted(glob.glob(pat)))
+        for p in refsynth_all:
             for bad in FORBIDDEN_SUBSTRINGS:
                 if bad in p:
-                    raise RuntimeError(f"Forbidden file entered SynthV corpus: {p}")
-        synthv_train_files = [p for p in synthv_all if p not in all_heldout_set]
+                    raise RuntimeError(f"Forbidden file entered Ref Synth corpus: {p}")
+        refsynth_train_files = [p for p in refsynth_all if p not in all_heldout_set]
 
-        train_path_set = {p for p, _ in human_train_specs} | set(synthv_train_files)
+        train_path_set = {p for p, _ in human_train_specs} | set(refsynth_train_files)
         overlap = train_path_set & all_heldout_set
         assert len(overlap) == 0, f"Leakage detected! Overlap: {overlap}"
 
         print(
             f"[Corpus] Loading {len(human_train_specs)} real-human + "
-            f"{len(synthv_train_files)} SynthV 2 + {len(ALL_HELDOUT_CLIPS)} held-out WAVs "
+            f"{len(refsynth_train_files)} Ref Synth + {len(ALL_HELDOUT_CLIPS)} held-out WAVs "
             f"(T={VOCOS_CROP_FRAMES}, workers={self.num_workers})...",
             flush=True,
         )
@@ -309,25 +312,25 @@ class VocosDualCorpusDataset:
         self.human_weights = h_weights
 
         def _load_sv(p: str) -> Dict:
-            return load_item_cached_128(p, self.f0_cache_dir, meta={"domain": "synthv2", "source": "synthv2"})
+            return load_item_cached_128(p, self.f0_cache_dir, meta={"domain": "refsynth", "source": "refsynth"})
 
         with ThreadPoolExecutor(max_workers=self.num_workers) as pool:
-            loaded_sv = list(pool.map(_load_sv, synthv_train_files))
+            loaded_sv = list(pool.map(_load_sv, refsynth_train_files))
 
         sv_total_sec = 0.0
         sv_total_crops = 0
         for item in loaded_sv:
             sv_total_sec += item["n_frames"] * HOP_LENGTH / SAMPLE_RATE
             if len(item["valid_starts"]) > 0:
-                self.synthv_items.append(item)
+                self.refsynth_items.append(item)
                 sv_total_crops += len(item["valid_starts"])
 
-        sv_counts = np.array([len(it["valid_starts"]) for it in self.synthv_items], dtype=np.float64)
-        self.synthv_weights = np.sqrt(sv_counts)
-        self.synthv_weights /= self.synthv_weights.sum()
+        sv_counts = np.array([len(it["valid_starts"]) for it in self.refsynth_items], dtype=np.float64)
+        self.refsynth_weights = np.sqrt(sv_counts)
+        self.refsynth_weights /= self.refsynth_weights.sum()
 
         for name, p in ALL_HELDOUT_CLIPS.items():
-            dom = "real_human" if name in HUMAN_HELDOUT_CLIPS else "synthv2"
+            dom = "real_human" if name in HUMAN_HELDOUT_CLIPS else "refsynth"
             self.heldout[name] = load_item_cached_128(p, self.f0_cache_dir, meta={"domain": dom})
 
         self.stats = {
@@ -339,20 +342,20 @@ class VocosDualCorpusDataset:
             "human_nus48e_sing_minutes": round(nus_sec / 60.0, 2),
             "human_valid_windows": human_total_crops,
             "human_singers": len(by_singer),
-            "synthv_train_files": len(self.synthv_items),
-            "synthv_train_minutes": round(sv_total_sec / 60.0, 2),
-            "synthv_valid_windows": sv_total_crops,
+            "refsynth_train_files": len(self.refsynth_items),
+            "refsynth_train_minutes": round(sv_total_sec / 60.0, 2),
+            "refsynth_valid_windows": sv_total_crops,
             "human_sampling_ratio": self.human_ratio,
             "gtsinger_share_of_human": self.gtsinger_share_of_human,
             "heldout_human": list(HUMAN_HELDOUT_KEYS),
-            "heldout_synthv": list(SYNTHV_HELDOUT_KEYS),
+            "heldout_refsynth": list(REFSYNTH_HELDOUT_KEYS),
             "zero_leakage_verified": True,
             "load_time_sec": round(time.time() - t0, 2),
         }
         print(
             f"[Corpus] Ready in {time.time() - t0:.1f}s | "
             f"Human={len(self.human_items)} files ({human_total_sec/60.0:.1f}m, {human_total_crops} wins) | "
-            f"SynthV2={len(self.synthv_items)} files ({sv_total_sec/60.0:.1f}m, {sv_total_crops} wins) | "
+            f"Ref Synth={len(self.refsynth_items)} files ({sv_total_sec/60.0:.1f}m, {sv_total_crops} wins) | "
             f"Held-out={list(self.heldout.keys())}",
             flush=True,
         )
@@ -386,7 +389,7 @@ class VocosDualCorpusDataset:
             math.floor((step - 1) * batch_size * self.human_ratio + 1e-9)
         )
         n_human = max(0, min(batch_size, n_human))
-        n_synthv = batch_size - n_human
+        n_refsynth = batch_size - n_human
 
         wavs = np.empty((batch_size, VOCOS_CROP_SAMPLES), dtype=np.float32)
         f0s = np.empty((batch_size, VOCOS_CROP_FRAMES), dtype=np.float32)
@@ -400,10 +403,10 @@ class VocosDualCorpusDataset:
                 f0s[idx] = f0
                 idx += 1
 
-        if n_synthv > 0:
-            chosen_s = np.random.choice(len(self.synthv_items), size=n_synthv, p=self.synthv_weights)
+        if n_refsynth > 0:
+            chosen_s = np.random.choice(len(self.refsynth_items), size=n_refsynth, p=self.refsynth_weights)
             for ci in chosen_s:
-                seg, f0 = self._sample_crop_from_item(self.synthv_items[int(ci)])
+                seg, f0 = self._sample_crop_from_item(self.refsynth_items[int(ci)])
                 wavs[idx] = seg
                 f0s[idx] = f0
                 idx += 1
@@ -1169,12 +1172,12 @@ def evaluate_vocos_heldout(
 
     human_agg = _agg(HUMAN_HELDOUT_KEYS)
     gtsinger_agg = _agg(("gtsinger_en_alto_1", "gtsinger_en_tenor_1"))
-    synthv_agg = _agg(SYNTHV_HELDOUT_KEYS)
-    all_keys = HUMAN_HELDOUT_KEYS + SYNTHV_HELDOUT_KEYS
+    refsynth_agg = _agg(REFSYNTH_HELDOUT_KEYS)
+    all_keys = HUMAN_HELDOUT_KEYS + REFSYNTH_HELDOUT_KEYS
 
-    w_mel = human_ratio * human_agg["mean_mel_l1"] + (1.0 - human_ratio) * synthv_agg["mean_mel_l1"]
-    w_stft = human_ratio * human_agg["mean_mr_stft"] + (1.0 - human_ratio) * synthv_agg["mean_mr_stft"]
-    w_stft5 = human_ratio * human_agg["mean_mr_stft_5scale"] + (1.0 - human_ratio) * synthv_agg["mean_mr_stft_5scale"]
+    w_mel = human_ratio * human_agg["mean_mel_l1"] + (1.0 - human_ratio) * refsynth_agg["mean_mel_l1"]
+    w_stft = human_ratio * human_agg["mean_mr_stft"] + (1.0 - human_ratio) * refsynth_agg["mean_mr_stft"]
+    w_stft5 = human_ratio * human_agg["mean_mr_stft_5scale"] + (1.0 - human_ratio) * refsynth_agg["mean_mr_stft_5scale"]
 
     return {
         "mean_mel_l1": round(float(np.mean([per[k]["mel_l1"] for k in all_keys])), 5),
@@ -1187,7 +1190,7 @@ def evaluate_vocos_heldout(
         "selection_score": round(float(w_stft + 2.0 * w_mel), 5),
         "real_human": human_agg,
         "gtsinger_only": gtsinger_agg,
-        "synthv2": synthv_agg,
+        "refsynth": refsynth_agg,
         "per_singer": per,
     }
 
@@ -1308,7 +1311,7 @@ def main() -> None:
     if not mel_cfg_path.exists():
         save_mel_config(mel_cfg_path)
 
-    # 2. Load 65% real-human / 35% SynthV 2 corpus (zero-leakage held-out)
+    # 2. Load 65% real-human / 35% Ref Synth corpus (zero-leakage held-out)
     dataset = VocosDualCorpusDataset(
         f0_cache_dir=SCRIPT_DIR / "cache" / "f0_v1",
         human_ratio=args.human_ratio,
@@ -1573,9 +1576,9 @@ def main() -> None:
             print(
                 f"  [VAL step {step:5d}] "
                 f"RAW H(mel={val_raw['real_human']['mean_mel_l1']:.4f} hf={val_raw['real_human']['mean_hf_mel_l1']:.4f} stft={val_raw['real_human']['mean_mr_stft']:.4f}) "
-                f"S(mel={val_raw['synthv2']['mean_mel_l1']:.4f} stft={val_raw['synthv2']['mean_mr_stft']:.4f}) | "
+                f"S(mel={val_raw['refsynth']['mean_mel_l1']:.4f} stft={val_raw['refsynth']['mean_mr_stft']:.4f}) | "
                 f"EMA H(mel={val_ema['real_human']['mean_mel_l1']:.4f} hf={val_ema['real_human']['mean_hf_mel_l1']:.4f} stft={val_ema['real_human']['mean_mr_stft']:.4f}) "
-                f"S(mel={val_ema['synthv2']['mean_mel_l1']:.4f} stft={val_ema['synthv2']['mean_mr_stft']:.4f})",
+                f"S(mel={val_ema['refsynth']['mean_mel_l1']:.4f} stft={val_ema['refsynth']['mean_mr_stft']:.4f})",
                 flush=True,
             )
             history.append(
@@ -1759,8 +1762,8 @@ def main() -> None:
         flush=True,
     )
     print(
-        f"  SynthV 2   (3 clips) : Mel-L1={val_bin['synthv2']['mean_mel_l1']:.4f} | HF-Mel={val_bin['synthv2']['mean_hf_mel_l1']:.4f} | "
-        f"MR-STFT(4)={val_bin['synthv2']['mean_mr_stft']:.4f} | MR-STFT(5)={val_bin['synthv2']['mean_mr_stft_5scale']:.4f}",
+        f"  Ref Synth   (3 clips) : Mel-L1={val_bin['refsynth']['mean_mel_l1']:.4f} | HF-Mel={val_bin['refsynth']['mean_hf_mel_l1']:.4f} | "
+        f"MR-STFT(4)={val_bin['refsynth']['mean_mr_stft']:.4f} | MR-STFT(5)={val_bin['refsynth']['mean_mr_stft_5scale']:.4f}",
         flush=True,
     )
     for k, v in val_bin["per_singer"].items():

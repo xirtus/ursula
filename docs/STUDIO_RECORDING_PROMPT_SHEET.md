@@ -1,6 +1,6 @@
 # Moan-Vox Studio Vocal Recording Prompt Sheet (5-Minute Dry Calibration)
 
-> **Purpose:** Capture a single **5-minute, studio-dry, close-mic mono vocal take** (or clean de-reverbed Suno vocal stem) that calibrates **VOXFLOW1** (elastic duration + prosody + 80-bin Slaney log-Mel) and **VOXNSF01** (48 kHz NSF-HiFiGAN vocoder) across sibilant constriction morphs, breath-to-belt dynamics (`CC2 → CC11`), real studio breaths/vocal fry/glottal stops, and connected A/B singing phrases.
+> **Purpose:** Capture a single **5-minute, studio-dry, close-mic mono vocal take** (or clean de-reverbed vocal stem) that calibrates **VOXFLOW1** (elastic duration + prosody + 80-bin Slaney log-Mel) and **VOXNSF01** (48 kHz NSF-HiFiGAN vocoder) across sibilant constriction morphs, breath-to-belt dynamics (`CC2 → CC11`), real studio breaths/vocal fry/glottal stops, and connected A/B singing phrases.
 
 ---
 
@@ -12,7 +12,7 @@
 | **Mic & Placement** | Large-diaphragm condenser or studio dynamic, **12–15 cm (5–6 in)** distance, **15° off-axis** | Captures full `4–10 kHz` `/s/` and `2–4 kHz` `/ʃ/` detail without plosive overload. |
 | **Pop Filter** | **Dual-mesh nylon or metal pop shield** 5 cm in front of capsule | Blocks `/p, t, k/` air blasts without dulling high-frequency fricatives. |
 | **Acoustic Space** | Dead dry booth or heavy blanket enclosure (**RT60 < 60 ms**) | Zero room reflections; reverb smears consonant bursts and breaks inverse fitting. |
-| **FX Chain** | **ZERO FX** — no reverb, delay, EQ, compressor, de-esser, noise gate, or Auto-Tune | De-essers destroy `/s/` & `/ʃ/` energy; gates clip quiet inhales, `/f, θ/` tails, and vocal fry. |
+| **FX Chain** | **ZERO FX** — no reverb, delay, EQ, compressor, de-esser, noise gate, or pitch correction | De-essers destroy `/s/` & `/ʃ/` energy; gates clip quiet inhales, `/f, θ/` tails, and vocal fry. |
 | **Gain Staging** | Full belt peaks at **`-6 to -3 dBFS`**; whisper breaths stay above **`-50 dBFS`** | Preserves full dynamic range for Pass 2 (`CC2 → CC11`) without clipping. |
 | **Utterance Gaps** | Leave a clean **`0.4–0.6 s` silence gap (`> 250 ms`)** between every item | Enables automatic, zero-clip utterance slicing in `ingest_mic_session.py`. |
 
@@ -145,7 +145,7 @@ Deliver **2 takes** of the 5-word vowel-initial set (10 tokens total), pausing *
 
 ---
 
-## Pass 4 — Connected A/B Melodies & Suno Dry Persona Guide (`3:55 – 5:00`)
+## Pass 4 — Connected A/B Melodies & Custom Dry Persona Guide (`3:55 – 5:00`)
 
 ### 4A. Live Mic Connected A/B Melodies (`3:55 – 5:00`)
 
@@ -160,9 +160,9 @@ Sing these **4 connected calibration lines** (directly aligned with `build_neura
 
 ---
 
-### 4B. Suno Dry Persona Guide (Custom Mode Style + Lyrics Templates)
+### 4B. Custom Dry Persona Guide (Custom Mode Style + Lyrics Templates)
 
-When bootstrapping a synthetic reference persona from **Suno Custom Mode** (before de-reverb + inverse-fitting / auto-ingest), use strict negative-space dry-studio tags so Suno generates a clean, solo close-mic vocal stem.
+When bootstrapping a synthetic reference persona from **a song generator in custom mode** (before de-reverb + inverse-fitting / auto-ingest), use strict negative-space dry-studio tags so the generator creates a clean, solo close-mic vocal stem.
 
 #### Ready-to-Paste Style Prompt Presets
 
@@ -179,9 +179,9 @@ When bootstrapping a synthetic reference persona from **Suno Custom Mode** (befo
   raw dry studio acapella, solo vocal only, zero beat, zero percussion, zero reverb, close-mic spoken-sung pop rap, ultra-crisp sibilants and affricates, tight diction, dry vocal booth mono stem, 114 bpm
   ```
 
-> **Suno Exclude Styles Box:** `reverb, echo, delay, chorus, harmonies, backing vocals, choir, drums, percussion, piano, guitar, synth, bass, strings, crowd, live room, lo-fi, vinyl`
+> **Exclude Styles Box:** `reverb, echo, delay, chorus, harmonies, backing vocals, choir, drums, percussion, piano, guitar, synth, bass, strings, crowd, live room, lo-fi, vinyl`
 
-#### Ready-to-Paste Suno Custom Mode Lyrics Template
+#### Ready-to-Paste Custom Mode Lyrics Template
 
 ```text
 [Solo Acapella Vocal Only, Ultra Dry Close-Mic]
@@ -216,7 +216,7 @@ Such a soft hush on the shore
 
 ### 4C. De-Reverb & Stem Hygiene Checklist (Before Inverse-Fitting / Ingest)
 
-Run every Suno export (or imperfect room recording) through this exact 5-step hygiene gate before feeding it to `ingest_mic_session.py`:
+Run every generator export (or imperfect room recording) through this exact 5-step hygiene gate before feeding it to `ingest_mic_session.py`:
 
 1. **[ ] Vocal Stem Isolation (if ANY accompaniment leaked):**
    - Separate with **BS-RoFormer** or **Mel-Band RoFormer** (`vocals_only`).
@@ -226,11 +226,11 @@ Run every Suno export (or imperfect room recording) through this exact 5-step hy
    - Inspect plosive/sibilant tails (`/tʃ/`, `/s/`, `/p/`) in a spectrogram: decay tails must drop below `-45 dBFS` within **`< 60 ms`**.
    - **Never** stack aggressive denoising that creates metallic "watery" artifacts in `2–8 kHz`.
 3. **[ ] Exact 48 kHz / 24-bit Mono PCM Conversion:**
-   - If sourcing from Suno (`44.1 kHz` WAV/MP3), upsample cleanly with high-precision `soxr` (prefer WAV export over MP3 to avoid `16 kHz` low-pass brickwall):
+   - If sourcing from a song generator (`44.1 kHz` WAV/MP3), upsample cleanly with high-precision `soxr` (prefer WAV export over MP3 to avoid `16 kHz` low-pass brickwall):
      ```bash
-     ffmpeg -i suno_dry_stem.wav -ac 1 -ar 48000 \
+     ffmpeg -i custom_dry_stem.wav -ac 1 -ar 48000 \
        -af "aresample=resampler=soxr:precision=28,highpass=f=35:poles=2" \
-       -c:a pcm_s24le suno_dry_48k_mono.wav
+       -c:a pcm_s24le custom_dry_48k_mono.wav
      ```
 4. **[ ] Gain & Dynamics Hygiene:**
    - High-pass at **`35 Hz`** only (kills DC offset and mic stand rumble while preserving **`80–250 Hz` vocal fry**).

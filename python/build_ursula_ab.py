@@ -10,7 +10,7 @@ Renders every clip natively via the zero-dependency Pure-Rust `ursula` binary us
 Sections generated in ursula_ab.html:
   1. Base-Mel (--refine-steps 0) vs. Shallow Flow (--refine-steps 8 --refine-sigma 0.08)
   2. Exact Codex Benchmark Phrases (--phonemes-score: "show me the sea", "show me the way", "so we may see")
-  3. All 7 Brand-New Suno Character Voices (22..28, EN & SV, Mono Lead + Stereo Double-Track)
+  3. All 7 Brand-New Custom Character Voices (22..28, EN & SV, Mono Lead + Stereo Double-Track)
   4. Real Human Studio Singers (EN-Alto-1, EN-Tenor-1, NUS-48E ADIZ, KENN) + GTSinger Technique Sweep
   5. Live Playable Vocal Instrument (`ursula play-note`) + Retro Vocalizer (`VOXNSF01`) Showcase
   6. Cross-Singer & Cross-Lingual Song-Swap Showcase ("Singing Each Other's Songs", EN <-> SV)
@@ -319,23 +319,23 @@ def build_cards() -> List[CardSpec]:
 
     cards.append(CardSpec(
         section=1,
-        title="Natalie 2 (SynthV 2 Pop Soprano) — Base-Mel vs. Shallow Flow (σ=0.08)",
+        title="Chiffon (Ref Synth Pop Soprano) — Base-Mel vs. Shallow Flow (σ=0.08)",
         tag="clean-studio 1.0 · Pure-Rust",
         subtitle='Phrase: "show me the sea, and let the light" (--phonemes-score, MIDI 64→71)',
         cols=3,
         clips=[
             ClipSpec(
-                clip_id="s1_natalie_base_mono", mode="sing_ph", singer="natalie_2",
+                clip_id="s1_chiffon_base_mono", mode="sing_ph", singer="chiffon",
                 phonemes_score=s1_score_nat, refine_steps=0, refine_sigma=0.0, clean_studio=1.0,
                 slot_label="A · Base-Mel (--refine-steps 0) · Mono", slot_cls="new",
             ),
             ClipSpec(
-                clip_id="s1_natalie_flow08_mono", mode="sing_ph", singer="natalie_2",
+                clip_id="s1_chiffon_flow08_mono", mode="sing_ph", singer="chiffon",
                 phonemes_score=s1_score_nat, refine_steps=8, refine_sigma=0.08, clean_studio=1.0,
                 slot_label="B · Shallow Flow (8 steps, σ=0.08) · Mono", slot_cls="ref",
             ),
             ClipSpec(
-                clip_id="s1_natalie_base_stereo", mode="sing_ph", singer="natalie_2",
+                clip_id="s1_chiffon_base_stereo", mode="sing_ph", singer="chiffon",
                 phonemes_score=s1_score_nat, refine_steps=0, refine_sigma=0.0, clean_studio=1.0,
                 double_track=True,
                 slot_label="C · Base-Mel + Stereo Double-Track", slot_cls="stereo",
@@ -372,7 +372,7 @@ def build_cards() -> List[CardSpec]:
     # -------------------------------------------------------------------------
     # SECTION 2: Exact Codex Benchmark Phrases (--phonemes-score)
     # "show me the sea", "show me the way", "so we may see"
-    # across Natalie 2, SOLARIA, EN-Alto-1, and suno_silence (Mono + Stereo!)
+    # across Chiffon, Organdy, EN-Alto-1, and custom_silence (Mono + Stereo!)
     # -------------------------------------------------------------------------
     codex_phrases = [
         ("sea", "show me the sea",
@@ -383,10 +383,10 @@ def build_cards() -> List[CardSpec]:
          "sil 0 0.24; s ow 64 0.48; w iy 67 0.44; m ey 69 0.48; s iy 71 0.88; sil 0 0.34"),
     ]
     codex_singers = [
-        ("natalie_2", "Natalie 2", 0),
-        ("solaria", "SOLARIA", 0),
+        ("chiffon", "Chiffon", 0),
+        ("organdy", "Organdy", 0),
         ("gtsinger_EN-Alto-1", "EN-Alto-1", -2),
-        ("suno_silence", "Suno Silence", -1),
+        ("custom_silence", "Custom Silence", -1),
     ]
     for p_slug, p_text, p_score in codex_phrases:
         mono_clips = []
@@ -415,11 +415,11 @@ def build_cards() -> List[CardSpec]:
         ))
 
     # -------------------------------------------------------------------------
-    # SECTION 3: All 7 Brand-New Suno Character Voices (22..28) — Fresh EN & SV Lyrics
+    # SECTION 3: All 7 Brand-New Custom Character Voices (22..28) — Fresh EN & SV Lyrics
     # -------------------------------------------------------------------------
-    suno_showcases = [
+    custom_showcases = [
         (
-            22, "suno_anyone", "Suno Anyone (EN · Deep Warm Baritone)",
+            22, "custom_anyone", "Custom Anyone (EN · Deep Warm Baritone)",
             "sing_lyrics",
             "hold the light when the night is long and shadows fall",
             "50,52,54,52,50,52,55,54,52,50,48",
@@ -427,7 +427,7 @@ def build_cards() -> List[CardSpec]:
             "Fresh English baritone phrase (MIDI 48–55)",
         ),
         (
-            23, "suno_silence", "Suno Silence (EN · Crisp Sibilance SH/S/CH Specialist)",
+            23, "custom_silence", "Custom Silence (EN · Crisp Sibilance SH/S/CH Specialist)",
             "sing_ph", "", "",
             "sil 0 0.24; sh iy 64 0.34; sh ih f t s 67 0.44; s ih l 65 0.30; v er 64 0.28; "
             "sh eh l z 69 0.56; sil 0 0.12; k ae ch 67 0.36; ih ng 65 0.26; sh aa r p 69 0.46; "
@@ -436,7 +436,7 @@ def build_cards() -> List[CardSpec]:
             'SH/S/CH sibilance drill: "she shifts silver shells, catching sharp sparks in silence" (MIDI 64–71)',
         ),
         (
-            24, "suno_want", "Suno Want (EN · Expressive Dynamic Indie Vocal)",
+            24, "custom_want", "Custom Want (EN · Expressive Dynamic Indie Vocal)",
             "sing_lyrics",
             "keep moving slow until the morning breaks the golden sky",
             "57,59,60,62,59,57,55,57,60,62,64",
@@ -444,7 +444,7 @@ def build_cards() -> List[CardSpec]:
             "Fresh English dynamic indie phrase (MIDI 55–64)",
         ),
         (
-            25, "suno_hereboy", "Suno Here Boy (EN · Intimate Clear Alto/Mezzo)",
+            25, "custom_hereboy", "Custom Here Boy (EN · Intimate Clear Alto/Mezzo)",
             "sing_lyrics",
             "stay close beside me as the quiet river runs away",
             "62,64,66,67,66,64,62,64,67,69,67",
@@ -452,7 +452,7 @@ def build_cards() -> List[CardSpec]:
             "Fresh English intimate alto phrase (MIDI 62–69)",
         ),
         (
-            26, "suno_mystic", "Suno Mystic (EN · Resonant Theatrical Low-Mid)",
+            26, "custom_mystic", "Custom Mystic (EN · Resonant Theatrical Low-Mid)",
             "sing_lyrics",
             "echoes of tomorrow rise inside the ancient crystal hall",
             "55,57,59,60,59,57,55,57,60,62,59",
@@ -460,7 +460,7 @@ def build_cards() -> List[CardSpec]:
             "Fresh English theatrical low-mid phrase (MIDI 55–62)",
         ),
         (
-            27, "suno_weekend", "Suno Weekend (SV · Crisp Swedish Modern Pop)",
+            27, "custom_weekend", "Custom Weekend (SV · Crisp Swedish Modern Pop)",
             "sing_ph", "", "",
             "sil 0 0.24; eh n 60 0.28; n uw 62 0.38; hh eh l y 64 0.48; iy 62 0.24; "
             "s t aa 64 0.40; d eh n 62 0.32; sil 0 0.12; y uw 65 0.38; s eh t 64 0.34; "
@@ -469,7 +469,7 @@ def build_cards() -> List[CardSpec]:
             'Fresh Swedish pop phrase: "en ny helg i staden, ljuset vaknar nu" (MIDI 60–67)',
         ),
         (
-            28, "suno_snalla", "Suno Snalla (SV · Airy Expressive Swedish Soprano/Mezzo)",
+            28, "custom_snalla", "Custom Snalla (SV · Airy Expressive Swedish Soprano/Mezzo)",
             "sing_ph", "", "",
             "sil 0 0.24; s t aa 64 0.38; n ah 66 0.28; k v aa r 69 0.50; hh uw s 67 0.34; "
             "m eh y 66 0.48; sil 0 0.12; n eh r 64 0.32; n aa t 67 0.40; eh n 66 0.26; "
@@ -478,7 +478,7 @@ def build_cards() -> List[CardSpec]:
             'Fresh Swedish lyric: "stanna kvar hos mig, nar natten blir till dag" (MIDI 64–71)',
         ),
     ]
-    for sid, slug, disp, mode, lyr, mcsv, phsc, tempo, br, ten, sub in suno_showcases:
+    for sid, slug, disp, mode, lyr, mcsv, phsc, tempo, br, ten, sub in custom_showcases:
         cards.append(CardSpec(
             section=3,
             title=f"[{sid}] {disp}",
@@ -576,9 +576,9 @@ def build_cards() -> List[CardSpec]:
     # SECTION 5: Live Playable Vocal Instrument (`ursula play-note`) + Retro Vocalizer (`VOXNSF01`)
     # -------------------------------------------------------------------------
     play_voices = [
-        ("suno_silence", "Suno Silence (MIDI 65 · F4)", 65.0),
+        ("custom_silence", "Custom Silence (MIDI 65 · F4)", 65.0),
         ("gtsinger_EN-Alto-1", "GTSinger EN-Alto-1 (MIDI 64 · E4)", 64.0),
-        ("natalie_2", "Natalie 2 (MIDI 67 · G4)", 67.0),
+        ("chiffon", "Chiffon (MIDI 67 · G4)", 67.0),
     ]
     for s_slug, s_disp, midi_n in play_voices:
         cid = s_slug.lower().replace("-", "_")
@@ -610,17 +610,17 @@ def build_cards() -> List[CardSpec]:
         cols=4,
         clips=[
             ClipSpec(
-                clip_id="s5_retro_natalie_nsf", mode="sing_lyrics", singer="natalie_2",
+                clip_id="s5_retro_chiffon_nsf", mode="sing_lyrics", singer="chiffon",
                 flow_bin=RETRO_FLOW_BIN, vocoder_bin=RETRO_NSF_BIN,
                 lyrics=retro_lyr, midi_csv="64,65,67,69,67,65,64,67,69", tempo=94.0,
-                slot_label="Natalie 2 · Retro VOXNSF01 (1.0 MB)", slot_cls="old",
+                slot_label="Chiffon · Retro VOXNSF01 (1.0 MB)", slot_cls="old",
             ),
             ClipSpec(
-                clip_id="s5_studio_natalie_vocos", mode="sing_lyrics", singer="natalie_2",
+                clip_id="s5_studio_chiffon_vocos", mode="sing_lyrics", singer="chiffon",
                 flow_bin=FLOW2_29_BIN, vocoder_bin=VOCOS_48K_BIN,
                 lyrics=retro_lyr, midi_csv="64,65,67,69,67,65,64,67,69", tempo=94.0,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Natalie 2 · Ursula Studio VOXVOC01", slot_cls="new",
+                slot_label="Chiffon · Ursula Studio VOXVOC01", slot_cls="new",
             ),
             ClipSpec(
                 clip_id="s5_retro_alto_nsf", mode="sing_lyrics", singer="gtsinger_EN-Alto-1",
@@ -641,7 +641,7 @@ def build_cards() -> List[CardSpec]:
     # -------------------------------------------------------------------------
     # SECTION 6: Cross-Singer & Cross-Lingual Song-Swap Showcase ("Singing Each Other's Songs")
     # -------------------------------------------------------------------------
-    # Song A: suno_silence's SH/S/CH calibration verse
+    # Song A: custom_silence's SH/S/CH calibration verse
     song_a_ph = (
         "sil 0 0.22; sh iy 64 0.34; sh ih f t s 67 0.44; s ao f t 65 0.42; "
         "sh ae 67 0.32; d ow z 64 0.42; sil 0 0.10; "
@@ -650,22 +650,22 @@ def build_cards() -> List[CardSpec]:
     )
     cards.append(CardSpec(
         section=6,
-        title="Song A — `suno_silence`'s SH/S/CH Calibration Verse (Cross-Singer & SV→EN)",
+        title="Song A — `custom_silence`'s SH/S/CH Calibration Verse (Cross-Singer & SV→EN)",
         tag="Cross-Lingual Disentanglement",
         subtitle='Lyrics: "she shifts soft shadows across six silver sheets" (--phonemes-score)',
         cols=4,
         clips=[
             ClipSpec(
-                clip_id="s6_songA_suno_snalla", mode="sing_ph", singer="suno_snalla",
+                clip_id="s6_songA_custom_snalla", mode="sing_ph", singer="custom_snalla",
                 phonemes_score=transpose_phonemes_score(song_a_ph, 1),
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Suno Snalla (Swedish Voice → English!)", slot_cls="sw",
+                slot_label="Custom Snalla (Swedish Voice → English!)", slot_cls="sw",
             ),
             ClipSpec(
-                clip_id="s6_songA_suno_mystic", mode="sing_ph", singer="suno_mystic",
+                clip_id="s6_songA_custom_mystic", mode="sing_ph", singer="custom_mystic",
                 phonemes_score=transpose_phonemes_score(song_a_ph, -7),
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Suno Mystic (Theatrical Low-Mid)", slot_cls="new",
+                slot_label="Custom Mystic (Theatrical Low-Mid)", slot_cls="new",
             ),
             ClipSpec(
                 clip_id="s6_songA_en_alto_1", mode="sing_ph", singer="gtsinger_EN-Alto-1",
@@ -674,15 +674,15 @@ def build_cards() -> List[CardSpec]:
                 slot_label="GTSinger EN-Alto-1 (Real Human)", slot_cls="ref",
             ),
             ClipSpec(
-                clip_id="s6_songA_natalie_2", mode="sing_ph", singer="natalie_2",
+                clip_id="s6_songA_chiffon", mode="sing_ph", singer="chiffon",
                 phonemes_score=song_a_ph,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Natalie 2 (SynthV 2 Soprano)", slot_cls="stereo",
+                slot_label="Chiffon (Ref Synth Soprano)", slot_cls="stereo",
             ),
         ],
     ))
 
-    # Song B: suno_snalla's Swedish chorus ("snalla skynda inte jag ar nastan klar")
+    # Song B: custom_snalla's Swedish chorus ("snalla skynda inte jag ar nastan klar")
     song_b_ph = (
         "sil 0 0.22; s n eh 66 0.38; l ah 64 0.30; "
         "sh uw n 67 0.40; d ah 66 0.28; "
@@ -693,44 +693,44 @@ def build_cards() -> List[CardSpec]:
     )
     cards.append(CardSpec(
         section=6,
-        title="Song B — `suno_snalla`'s Swedish Chorus (EN→SV Zero-Shot Cross-Lingual!)",
+        title="Song B — `custom_snalla`'s Swedish Chorus (EN→SV Zero-Shot Cross-Lingual!)",
         tag="English Voices Singing Swedish!",
         subtitle='Lyrics: "snalla skynda inte jag ar nastan klar" (--phonemes-score: s n eh l ah / sh uw n d ah / ih n t eh / y aa g / eh r / n eh s t ah n / k l aa r)',
         cols=4,
         clips=[
             ClipSpec(
-                clip_id="s6_songB_suno_want", mode="sing_ph", singer="suno_want",
+                clip_id="s6_songB_custom_want", mode="sing_ph", singer="custom_want",
                 phonemes_score=transpose_phonemes_score(song_b_ph, -7),
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Suno Want (English Voice → Swedish!)", slot_cls="sw",
+                slot_label="Custom Want (English Voice → Swedish!)", slot_cls="sw",
             ),
             ClipSpec(
-                clip_id="s6_songB_suno_silence", mode="sing_ph", singer="suno_silence",
+                clip_id="s6_songB_custom_silence", mode="sing_ph", singer="custom_silence",
                 phonemes_score=transpose_phonemes_score(song_b_ph, -1),
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Suno Silence (English Voice → Swedish!)", slot_cls="sw",
+                slot_label="Custom Silence (English Voice → Swedish!)", slot_cls="sw",
             ),
             ClipSpec(
-                clip_id="s6_songB_solaria", mode="sing_ph", singer="solaria",
+                clip_id="s6_songB_organdy", mode="sing_ph", singer="organdy",
                 phonemes_score=song_b_ph,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="SOLARIA (SynthV 2 → Swedish!)", slot_cls="stereo",
+                slot_label="Organdy (Ref Synth → Swedish!)", slot_cls="stereo",
             ),
             ClipSpec(
-                clip_id="s6_songB_suno_snalla", mode="sing_ph", singer="suno_snalla",
+                clip_id="s6_songB_custom_snalla", mode="sing_ph", singer="custom_snalla",
                 phonemes_score=song_b_ph,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Suno Snalla (Original Swedish Voice)", slot_cls="new",
+                slot_label="Custom Snalla (Original Swedish Voice)", slot_cls="new",
             ),
         ],
     ))
 
-    # Song C: suno_want's chorus
+    # Song C: custom_want's chorus
     song_c_lyr = "i like going slow and once i am there i do not let go"
     song_c_midi = "57,59,60,62,64,62,60,59,60,62,60,59,57,59,60"
     cards.append(CardSpec(
         section=6,
-        title="Song C — `suno_want`'s Chorus (Real Human + Suno + SynthV Swap)",
+        title="Song C — `custom_want`'s Chorus (Real Human + Custom + Ref Synth Swap)",
         tag="Zero-Sample Song Swap",
         subtitle=f'Lyrics: "{song_c_lyr}"',
         cols=3,
@@ -742,41 +742,41 @@ def build_cards() -> List[CardSpec]:
                 slot_label="GTSinger EN-Tenor-1 (Real Human Tenor)", slot_cls="ref",
             ),
             ClipSpec(
-                clip_id="s6_songC_suno_hereboy", mode="sing_lyrics", singer="suno_hereboy",
+                clip_id="s6_songC_custom_hereboy", mode="sing_lyrics", singer="custom_hereboy",
                 lyrics=song_c_lyr, midi_csv=transpose_midi_csv(song_c_midi, +5), tempo=98.0,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Suno Here Boy (Intimate Alto)", slot_cls="new",
+                slot_label="Custom Here Boy (Intimate Alto)", slot_cls="new",
             ),
             ClipSpec(
-                clip_id="s6_songC_hayden_2", mode="sing_lyrics", singer="hayden_2",
+                clip_id="s6_songC_flannel", mode="sing_lyrics", singer="flannel",
                 lyrics=song_c_lyr, midi_csv=transpose_midi_csv(song_c_midi, -2), tempo=98.0,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Hayden 2 (SynthV 2 Pop/Rock Tenor)", slot_cls="stereo",
+                slot_label="Flannel (Ref Synth Pop/Rock Tenor)", slot_cls="stereo",
             ),
         ],
     ))
 
-    # Song D: suno_anyone's chorus
+    # Song D: custom_anyone's chorus
     song_d_lyr = "anything that i am anything i become i can be anyone"
     song_d_midi = "62,64,66,64,62,64,67,66,64,62,64,66,67,66,64"
     cards.append(CardSpec(
         section=6,
-        title="Song D — `suno_anyone`'s Chorus (Swedish→English + Real Human Swap)",
+        title="Song D — `custom_anyone`'s Chorus (Swedish→English + Real Human Swap)",
         tag="SV→EN & NUS-48E Real Human",
         subtitle=f'Lyrics: "{song_d_lyr}"',
         cols=3,
         clips=[
             ClipSpec(
-                clip_id="s6_songD_suno_weekend", mode="sing_lyrics", singer="suno_weekend",
+                clip_id="s6_songD_custom_weekend", mode="sing_lyrics", singer="custom_weekend",
                 lyrics=song_d_lyr, midi_csv=song_d_midi, tempo=98.0,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Suno Weekend (Swedish Voice → English!)", slot_cls="sw",
+                slot_label="Custom Weekend (Swedish Voice → English!)", slot_cls="sw",
             ),
             ClipSpec(
-                clip_id="s6_songD_suno_hereboy", mode="sing_lyrics", singer="suno_hereboy",
+                clip_id="s6_songD_custom_hereboy", mode="sing_lyrics", singer="custom_hereboy",
                 lyrics=song_d_lyr, midi_csv=transpose_midi_csv(song_d_midi, +2), tempo=98.0,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Suno Here Boy (English Alto)", slot_cls="new",
+                slot_label="Custom Here Boy (English Alto)", slot_cls="new",
             ),
             ClipSpec(
                 clip_id="s6_songD_adiz", mode="sing_lyrics", singer="nus48e_ADIZ",
@@ -787,27 +787,27 @@ def build_cards() -> List[CardSpec]:
         ],
     ))
 
-    # Song E: suno_mystic's chorus
+    # Song E: custom_mystic's chorus
     song_e_lyr = "living in the present and walking in the future stepping in the future"
     song_e_midi = "50,52,53,55,53,52,50,52,53,55,57,55,53,55,57,55"
     cards.append(CardSpec(
         section=6,
-        title="Song E — `suno_mystic`'s Chorus (Baritone / R&B / NUS-48E Male Swap)",
+        title="Song E — `custom_mystic`'s Chorus (Baritone / R&B / NUS-48E Male Swap)",
         tag="Low-Mid Male Voice Swap",
         subtitle=f'Lyrics: "{song_e_lyr}"',
         cols=3,
         clips=[
             ClipSpec(
-                clip_id="s6_songE_suno_anyone", mode="sing_lyrics", singer="suno_anyone",
+                clip_id="s6_songE_custom_anyone", mode="sing_lyrics", singer="custom_anyone",
                 lyrics=song_e_lyr, midi_csv=transpose_midi_csv(song_e_midi, -2), tempo=102.0,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Suno Anyone (Deep Baritone)", slot_cls="new",
+                slot_label="Custom Anyone (Deep Baritone)", slot_cls="new",
             ),
             ClipSpec(
-                clip_id="s6_songE_ritchy_2", mode="sing_lyrics", singer="ritchy_2",
+                clip_id="s6_songE_velour", mode="sing_lyrics", singer="velour",
                 lyrics=song_e_lyr, midi_csv=transpose_midi_csv(song_e_midi, +3), tempo=102.0,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Ritchy 2 (SynthV 2 R&B Baritenor)", slot_cls="stereo",
+                slot_label="Velour (Ref Synth R&B Baritenor)", slot_cls="stereo",
             ),
             ClipSpec(
                 clip_id="s6_songE_kenn", mode="sing_lyrics", singer="nus48e_KENN",
@@ -818,27 +818,27 @@ def build_cards() -> List[CardSpec]:
         ],
     ))
 
-    # Song F: suno_hereboy's hook
+    # Song F: custom_hereboy's hook
     song_f_lyr = "if you would only see me i am right here boy"
     song_f_midi = "64,66,67,69,67,66,64,62,64,67,69,67"
     cards.append(CardSpec(
         section=6,
-        title="Song F — `suno_hereboy`'s Hook (Pop Sibilance / Soprano / Real Human Swap)",
+        title="Song F — `custom_hereboy`'s Hook (Pop Sibilance / Soprano / Real Human Swap)",
         tag="Hook Timbre Comparison",
         subtitle=f'Lyrics: "{song_f_lyr}"',
         cols=3,
         clips=[
             ClipSpec(
-                clip_id="s6_songF_suno_silence", mode="sing_lyrics", singer="suno_silence",
+                clip_id="s6_songF_custom_silence", mode="sing_lyrics", singer="custom_silence",
                 lyrics=song_f_lyr, midi_csv=song_f_midi, tempo=94.0,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Suno Silence (Crisp Pop Female)", slot_cls="new",
+                slot_label="Custom Silence (Crisp Pop Female)", slot_cls="new",
             ),
             ClipSpec(
-                clip_id="s6_songF_natalie_2", mode="sing_lyrics", singer="natalie_2",
+                clip_id="s6_songF_chiffon", mode="sing_lyrics", singer="chiffon",
                 lyrics=song_f_lyr, midi_csv=transpose_midi_csv(song_f_midi, +1), tempo=94.0,
                 refine_steps=0, clean_studio=1.0,
-                slot_label="Natalie 2 (SynthV 2 Pop Soprano)", slot_cls="stereo",
+                slot_label="Chiffon (Ref Synth Pop Soprano)", slot_cls="stereo",
             ),
             ClipSpec(
                 clip_id="s6_songF_en_alto_1", mode="sing_lyrics", singer="gtsinger_EN-Alto-1",
@@ -857,17 +857,17 @@ def build_cards() -> List[CardSpec]:
 # =============================================================================
 SECTION_HEADERS = {
     1: ("Section 1 · Base-Mel vs. Shallow Flow (σ=0.08)",
-        "Compare deterministic Base-Mel (--refine-steps 0) against 8-step RK2 Shallow Flow (--refine-steps 8 --refine-sigma 0.08) on both SynthV 2 and Real Human voices."),
+        "Compare deterministic Base-Mel (--refine-steps 0) against 8-step RK2 Shallow Flow (--refine-steps 8 --refine-sigma 0.08) on both Ref Synth and Real Human voices."),
     2: ("Section 2 · Exact Codex Benchmark Phrases (--phonemes-score)",
-        'Exact phonetic scores ("show me the sea", "show me the way", "so we may see") across Natalie 2, SOLARIA, Real Human EN-Alto-1, and Suno Silence in both Mono and Stereo Double-Track.'),
-    3: ("Section 3 · All 7 Brand-New Suno Character Voices (IDs 22..28)",
+        'Exact phonetic scores ("show me the sea", "show me the way", "so we may see") across Chiffon, Organdy, Real Human EN-Alto-1, and Custom Silence in both Mono and Stereo Double-Track.'),
+    3: ("Section 3 · All 7 Brand-New Custom Character Voices (IDs 22..28)",
         "Fresh English & Swedish lyrics rendered natively by pure-Rust VOXFLOW2 (29 singers) + VOXVOC01 with dead-silent studio floors (--clean-studio 1.0) in Mono Lead and Stereo Dual-Seed Retake."),
     4: ("Section 4 · Real Human Studio Singers & GTSinger Technique Sweep",
         "Zero-forgetting verification on Real Human singers (GTSinger EN-Alto-1, EN-Tenor-1, NUS-48E ADIZ, KENN) plus continuous Breathy → Clear → Pharyngeal Belt control sweeps."),
     5: ("Section 5 · Live Playable Vocal Instrument (`ursula play-note`) & Retro Vocalizer Showcase",
         "Direct real-time sustained notes (/aa/, /iy/, /uw/, /sh aa/) plus an apples-to-apples leap from 1.0 MB Retro Vocalizer (VOXFLOW1 + VOXNSF01) to Ursula Studio (VOXFLOW2 + VOXVOC01)."),
     6: ("Section 6 · Cross-Singer & Cross-Lingual Song-Swap Showcase (\"Singing Each Other's Songs\")",
-        "Zero-sample timbre, lyric, and language disentanglement: Swedish voices singing English, English & SynthV voices singing Swedish (\"snalla skynda inte jag ar nastan klar\"), and real humans performing Suno hooks."),
+        "Zero-sample timbre, lyric, and language disentanglement: Swedish voices singing English, English & Ref Synth voices singing Swedish (\"snalla skynda inte jag ar nastan klar\"), and real humans performing Custom hooks."),
 }
 
 
@@ -896,21 +896,21 @@ def render_html(
     if report and "final_best_metrics" in report:
         fm = report["final_best_metrics"]
         bm = report.get("baseline_step0_metrics", {})
-        s7 = fm["suno7"]
-        sv = fm["synthv2"]
+        s7 = fm["custom7"]
+        sv = fm["refsynth"]
         hu = fm["human_combined"]
-        s7_0 = bm.get("suno7", {})
+        s7_0 = bm.get("custom7", {})
         pills.append(
-            f'<span class="pill purple">Suno-7 Held-Out Base-Mel: {s7_0.get("base_mel_l1", 0):.3f} → {s7["base_mel_l1"]:.3f} · F0 {s7["f0_cents_mae"]:.1f}c · UV {s7["uv_acc_pct"]:.1f}%</span>'
+            f'<span class="pill purple">Custom-7 Held-Out Base-Mel: {s7_0.get("base_mel_l1", 0):.3f} → {s7["base_mel_l1"]:.3f} · F0 {s7["f0_cents_mae"]:.1f}c · UV {s7["uv_acc_pct"]:.1f}%</span>'
         )
         pills.append(
-            f'<span class="pill green">Base-22 Preserved · SynthV {sv["base_mel_l1"]:.3f} · Human {hu["base_mel_l1"]:.3f}</span>'
+            f'<span class="pill green">Base-22 Preserved · Ref Synth {sv["base_mel_l1"]:.3f} · Human {hu["base_mel_l1"]:.3f}</span>'
         )
 
-        # Compact per-singer Suno-7 convergence table
+        # Compact per-singer Custom-7 convergence table
         rows_html = []
-        for slug, sm in fm.get("suno_per_singer", {}).items():
-            b0 = s7_0_p = bm.get("suno_per_singer", {}).get(slug, {})
+        for slug, sm in fm.get("custom_per_singer", {}).items():
+            b0 = s7_0_p = bm.get("custom_per_singer", {}).get(slug, {})
             rows_html.append(
                 f"<tr><td><code>[{sm['singer_id']}] {html.escape(slug)}</code></td>"
                 f"<td>{b0.get('base_mel_l1', 0):.3f} → <b>{sm['base_mel_l1']:.3f}</b></td>"
@@ -922,12 +922,12 @@ def render_html(
 <details class="metrics-box">
   <summary>Held-Out 29-Singer Convergence &amp; Zero-Forgetting Report (Step 0 → Step {report.get('best_step', 2200)}, {report.get('best_source', 'ema')})</summary>
   <div class="mgrid">
-    <div class="mcard"><b>Suno-7 Held-Out (7 voices)</b><div>Base-Mel L1: {s7_0.get('base_mel_l1', 0):.4f} → <span class="hi">{s7['base_mel_l1']:.4f}</span></div><div>F0 MAE: {s7_0.get('f0_cents_mae', 0):.1f}c → <span class="hi">{s7['f0_cents_mae']:.1f}c</span> · UV: <span class="hi">{s7['uv_acc_pct']:.2f}%</span></div></div>
-    <div class="mcard"><b>SynthV 2 Held-Out (24 files)</b><div>Base-Mel L1: {bm.get('synthv2', {}).get('base_mel_l1', 0):.4f} → <span class="hi">{sv['base_mel_l1']:.4f}</span></div><div>F0 MAE: <span class="hi">{sv['f0_cents_mae']:.1f}c</span> · UV: <span class="hi">{sv['uv_acc_pct']:.2f}%</span></div></div>
+    <div class="mcard"><b>Custom-7 Held-Out (7 voices)</b><div>Base-Mel L1: {s7_0.get('base_mel_l1', 0):.4f} → <span class="hi">{s7['base_mel_l1']:.4f}</span></div><div>F0 MAE: {s7_0.get('f0_cents_mae', 0):.1f}c → <span class="hi">{s7['f0_cents_mae']:.1f}c</span> · UV: <span class="hi">{s7['uv_acc_pct']:.2f}%</span></div></div>
+    <div class="mcard"><b>Ref Synth Held-Out (24 files)</b><div>Base-Mel L1: {bm.get('refsynth', {}).get('base_mel_l1', 0):.4f} → <span class="hi">{sv['base_mel_l1']:.4f}</span></div><div>F0 MAE: <span class="hi">{sv['f0_cents_mae']:.1f}c</span> · UV: <span class="hi">{sv['uv_acc_pct']:.2f}%</span></div></div>
     <div class="mcard"><b>Real Human Held-Out (12 files)</b><div>Base-Mel L1: {bm.get('human_combined', {}).get('base_mel_l1', 0):.4f} → <span class="hi">{hu['base_mel_l1']:.4f}</span></div><div>F0 MAE: <span class="hi">{hu['f0_cents_mae']:.1f}c</span> · UV: <span class="hi">{hu['uv_acc_pct']:.2f}%</span></div></div>
   </div>
   <table class="mtable">
-    <thead><tr><th>Suno Voice</th><th>Base-Mel L1</th><th>Refined Mel L1 (σ=0.08)</th><th>F0 Cents MAE</th><th>UV Acc</th></tr></thead>
+    <thead><tr><th>Custom Voice</th><th>Base-Mel L1</th><th>Refined Mel L1 (σ=0.08)</th><th>F0 Cents MAE</th><th>UV Acc</th></tr></thead>
     <tbody>{''.join(rows_html)}</tbody>
   </table>
 </details>
@@ -1074,12 +1074,12 @@ def render_html(
 </div>
 <h1>URSULA · 29-SINGER NEURAL VOCAL STUDIO &amp; CROSS-LINGUAL SONG-SWAP ROOM</h1>
 <div class="pills">{''.join(pills)}</div>
-<p class="lead">Every clip below is synthesized natively at <b>48 kHz</b> by our zero-dependency Pure-Rust <code>ursula</code> engine running <b><code>ursula_flow2_29.bin</code></b> (6-Layer RoPE Conformer <code>VOXFLOW2</code>, 29 singers: 8 SynthV 2 + 12 NUS-48E + 2 GTSinger + 7 Suno English/Swedish character voices) into <b><code>ursula_vocos_48k.bin</code></b> (<code>VOXVOC01</code> HNM-Vocos).</p>
+<p class="lead">Every clip below is synthesized natively at <b>48 kHz</b> by our zero-dependency Pure-Rust <code>ursula</code> engine running <b><code>ursula_flow2_29.bin</code></b> (6-Layer RoPE Conformer <code>VOXFLOW2</code>, 29 singers: 8 Ref Synth + 12 NUS-48E + 2 GTSinger + 7 Custom English/Swedish character voices) into <b><code>ursula_vocos_48k.bin</code></b> (<code>VOXVOC01</code> HNM-Vocos).</p>
 
 <div class="jumps">
   <a href="#sec-1">1 · Base-Mel vs Shallow Flow</a>
   <a href="#sec-2">2 · Codex Benchmarks</a>
-  <a href="#sec-3">3 · 7 Suno Character Voices</a>
+  <a href="#sec-3">3 · 7 Custom Character Voices</a>
   <a href="#sec-4">4 · Real Humans &amp; Technique Sweep</a>
   <a href="#sec-5">5 · Live Play-Note &amp; Retro A/B</a>
   <a href="#sec-6">6 · Cross-Lingual Song-Swap</a>
