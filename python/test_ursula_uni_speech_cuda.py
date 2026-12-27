@@ -69,7 +69,9 @@ from train_ursula_uni_speech_cuda import (  # noqa: E402
     text_to_phonemes_and_stress,
     train_speaker_encoder,
     train_speech_prosody,
+    validate_speech_entries,
     verify_sha256_sidecar,
+    voxspeech_loss_fn,
     write_wav_pcm16,
 )
 
@@ -562,6 +564,7 @@ class TestUrsulaUniSpeechCUDA(unittest.TestCase):
                     "--mode", "speaker",
                     "--shard-manifest", str(sm),
                     "--device", "cpu",
+                    "--n-mels", "80",
                     "--steps", "2",
                     "--batch-size", "2",
                     "--crop-frames", "48",
@@ -585,6 +588,7 @@ class TestUrsulaUniSpeechCUDA(unittest.TestCase):
                     "--shard-manifest", str(sm),
                     "--cache-dir", str(td_p / "cache_sp"),
                     "--device", "cpu",
+                    "--n-mels", "80",
                     "--steps", "2",
                     "--batch-size", "2",
                     "--crop-frames", "48",
@@ -613,6 +617,7 @@ class TestUrsulaUniSpeechCUDA(unittest.TestCase):
                     "--mode", "speech",
                     "--speech-manifest", str(jsonl_p),
                     "--device", "cpu",
+                    "--n-mels", "80",
                     "--steps", "2",
                     "--batch-size", "2",
                     "--crop-frames", "48",
@@ -633,6 +638,7 @@ class TestUrsulaUniSpeechCUDA(unittest.TestCase):
                     "--mode", "speech",
                     "--speech-manifest", str(sm),
                     "--device", "cpu",
+                    "--n-mels", "80",
                     "--steps", "2",
                     "--batch-size", "2",
                     "--crop-frames", "48",
@@ -645,6 +651,231 @@ class TestUrsulaUniSpeechCUDA(unittest.TestCase):
             print(
                 f"[PASS test_07] CLI 2-step 24kHz smoke trains passed: "
                 f"URSSPK01={spk_bin.stat().st_size:,}B VOXSPK01={sp_bin.stat().st_size:,}B"
+            )
+
+    def test_08_c3_arch_fixes_aligned_crop_flags_prosody_only_and_128mel(self) -> None:
+        script = str(SCRIPT_DIR / "train_ursula_uni_speech_cuda.py")
+        sr = 48000
+        hop = 240
+        n_frames = 160
+        half = 80
+        rng = np.random.default_rng(123)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # Build 160-frame WAV: frames [0:80] = 200 Hz, frames [80:160] = 500 Hz
+            t0 = np.arange(half * hop, dtype=np.float32) / float(sr)
+            t1 = np.arange(half * hop, dtype=np.float32) / float(sr)
+            wav = np.concatenate([
+                0.4 * np.sin(2.0 * np.pi * 200.0 * t0),
+                0.4 * np.sin(2.0 * np.pi * 500.0 * t1),
+            ]).astype(np.float32)
+            wav_p = td_p / "two_seg.wav"
+            write_wav_pcm16(wav_p, wav, sr=sr)
+
+            # Real aligned .npz with distinct phoneme IDs, stress, and exact aligner durations
+            fph = np.concatenate([np.full(half, 10, dtype=np.int64), np.full(half, 25, dtype=np.int64)])
+            fst = np.concatenate([np.full(half, 1, dtype=np.int64), np.full(half, 2, dtype=np.int64)])
+            fdur = np.concatenate([
+                np.full(half, 0.042, dtype=np.float32),
+                np.full(half, 0.097, dtype=np.float32),
+            ])
+            npz_p = td_p / "two_seg_align.npz"
+            np.savez(npz_p, frame_phoneme_ids=fph, frame_stress=fst, frame_durations_s=fdur)
+
+            # Real 256-d speaker embedding
+            spk_vec = rng.standard_normal(DEFAULT_SPEAKER_DIM).astype(np.float32)
+            spk_vec /= float(np.linalg.norm(spk_vec))
+
+            # 1. Matched random-window cropping (NPZ path) + exact aligner durations
+            ent_npz = {
+                "uid": "seg_npz",
+                "path": str(wav_p),
+                "frame_phoneme_ids_path": str(npz_p),
+                "speaker_emb": spk_vec.tolist(),
+                "emotion": "neutral",
+                "text": "test",
+            }
+            bfn = _make_speech_manifest_batch_fn(
+                [ent_npz],
+                batch_size=8,
+                crop_frames=48,
+                rng=rng,
+                n_mels=128,
+                require_aligned=True,
+                require_speaker_emb=True,
+            )
+            ph, st, _sk, _em, sp, dur, lf0, vuv, _eng, mel = bfn(1)
+            self.assertEqual(tuple(mel.shape), (8, 128, 48))
+            saw_seg0 = False
+            saw_seg1 = False
+            saw_boundary = False
+            for b in range(8):
+                ph_b = ph[b].numpy()
+                st_b = st[b].numpy()
+                du_b = dur[b].numpy()
+                f0_b = np.exp(lf0[b].numpy()) * vuv[b].numpy()
+                mask0 = ph_b == 10
+                mask1 = ph_b == 25
+                self.assertTrue(np.all(mask0 | mask1), f"Unexpected phoneme IDs: {np.unique(ph_b)}")
+                if np.any(mask0):
+                    saw_seg0 = True
+                    self.assertTrue(np.all(st_b[mask0] == 1))
+                    self.assertTrue(np.allclose(du_b[mask0], 0.042, atol=1e-5))
+                    # Ignore transition frame right at boundary where STFT/YIN window spans 200->500 Hz
+                    m0_core = mask0.copy()
+                    if np.any(mask1):
+                        m0_core[max(0, int(np.argmax(mask1)) - 4) :] = False
+                    if np.any(m0_core):
+                        f0_0 = f0_b[m0_core & (vuv[b].numpy() > 0.5)]
+                        if len(f0_0) > 0:
+                            self.assertLess(abs(float(np.median(f0_0)) - 200.0), 15.0)
+                if np.any(mask1):
+                    saw_seg1 = True
+                    self.assertTrue(np.all(st_b[mask1] == 2))
+                    self.assertTrue(np.allclose(du_b[mask1], 0.097, atol=1e-5))
+                    m1_core = mask1.copy()
+                    if np.any(mask0):
+                        b_idx = int(np.argmax(mask1))
+                        m1_core[: min(len(m1_core), b_idx + 4)] = False
+                    if np.any(m1_core):
+                        f0_1 = f0_b[m1_core & (vuv[b].numpy() > 0.5)]
+                        if len(f0_1) > 0:
+                            self.assertLess(abs(float(np.median(f0_1)) - 500.0), 25.0)
+                if np.any(mask0) and np.any(mask1):
+                    saw_boundary = True
+                self.assertLess(float(np.max(np.abs(sp[b].numpy() - spk_vec))), 1e-5)
+            self.assertTrue(saw_seg0 and saw_seg1, "Expected random crop windows to sample both segments")
+            self.assertTrue(saw_boundary or (saw_seg0 and saw_seg1))
+
+            # 2. Inline frame_phoneme_ids + phone_durations_frames (exact aligner durations)
+            ent_inline = {
+                "uid": "seg_inline",
+                "path": str(wav_p),
+                "phoneme_ids": [10, 25],
+                "word_stress": [1, 2],
+                "phone_durations_frames": [half, half],
+                "phone_durations_s": [0.055, 0.111],
+                "speaker_emb": spk_vec.tolist(),
+            }
+            bfn_in = _make_speech_manifest_batch_fn(
+                [ent_inline],
+                batch_size=4,
+                crop_frames=48,
+                rng=np.random.default_rng(7),
+                n_mels=128,
+                require_aligned=True,
+                require_speaker_emb=True,
+            )
+            ph_i, st_i, *_rest_i = bfn_in(1)
+            du_i = _rest_i[3]
+            self.assertTrue(torch.allclose(du_i[ph_i == 10], torch.tensor(0.055), atol=1e-5))
+            self.assertTrue(torch.allclose(du_i[ph_i == 25], torch.tensor(0.111), atol=1e-5))
+
+            # 3. --require-aligned rejects unaligned entries
+            ent_unaligned = {
+                "uid": "no_align",
+                "path": str(wav_p),
+                "text": "hello world",
+                "speaker_emb": spk_vec.tolist(),
+            }
+            with self.assertRaises(ValueError):
+                validate_speech_entries([ent_unaligned], require_aligned=True)
+            with self.assertRaises(ValueError):
+                _make_speech_manifest_batch_fn([ent_unaligned], 1, 32, rng, require_aligned=True)(1)
+
+            # 4. --require-speaker-emb rejects missing and wrong-dim speaker_emb
+            ent_no_spk = {
+                "uid": "no_spk",
+                "path": str(wav_p),
+                "frame_phoneme_ids_path": str(npz_p),
+            }
+            with self.assertRaises(ValueError):
+                validate_speech_entries([ent_no_spk], require_speaker_emb=True)
+            ent_bad_dim = {
+                "uid": "bad_dim",
+                "path": str(wav_p),
+                "frame_phoneme_ids_path": str(npz_p),
+                "speaker_emb": [1.0, 2.0, 3.0],
+            }
+            with self.assertRaises(ValueError):
+                validate_speech_entries([ent_bad_dim], require_speaker_emb=True)
+
+            # 5. --prosody-only (mel_loss_weight=0.0) produces strictly ZERO mel_head gradient
+            m128 = VoxSpeechProsodyTorch(n_mels=128)
+            m128.zero_grad(set_to_none=True)
+            loss, comps = voxspeech_loss_fn(
+                m128, ph, st, _sk, _em, sp, dur, lf0, vuv, _eng, mel, mel_loss_weight=0.0
+            )
+            self.assertTrue(math.isfinite(float(loss.item())))
+            loss.backward()
+            self.assertIsNone(m128.mel_head.weight.grad, "Expected zero grad on mel_head.weight in prosody-only mode")
+            self.assertIsNone(m128.mel_head.bias.grad, "Expected zero grad on mel_head.bias in prosody-only mode")
+            self.assertIsNotNone(m128.prosody_head.weight.grad)
+            self.assertGreater(float(m128.prosody_head.weight.grad.abs().sum().item()), 0.0)
+
+            # 6. 128-mel VOXSPK01 export / reload exact parity
+            bin128 = td_p / "voxspk01_128.bin"
+            meta128 = export_voxspk01_bin(m128, bin128, write_sha256=True)
+            exp128 = compute_expected_voxspk01_bytes(42, 4, 6, 8, 256, 256, 768, 6, 7, 128)
+            self.assertEqual(meta128["n_mels"], 128)
+            self.assertEqual(meta128["file_size_bytes"], exp128)
+            self.assertEqual(bin128.stat().st_size, exp128)
+            m128_r = load_voxspk01_bin(bin128, verify_sidecar=True).eval()
+            self.assertEqual(m128_r.n_mels, 128)
+            with torch.no_grad():
+                o1 = m128_r(ph, st, _sk, _em, sp)
+            self.assertEqual(tuple(o1["mel_80"].shape), (8, 128, 48))
+
+            # 7. CLI unified 128-mel default + --prosody-only + --require-aligned + --require-speaker-emb
+            good_jsonl = td_p / "good_aligned.jsonl"
+            good_jsonl.write_text(json.dumps(ent_npz) + "\n", encoding="utf-8")
+            out_128 = td_p / "out_128"
+            proc_ok = subprocess.run(
+                [
+                    sys.executable, script,
+                    "--mode", "speech",
+                    "--speech-manifest", str(good_jsonl),
+                    "--prosody-only",
+                    "--require-aligned",
+                    "--require-speaker-emb",
+                    "--device", "cpu",
+                    "--steps", "2",
+                    "--batch-size", "2",
+                    "--crop-frames", "48",
+                    "--log-every", "1",
+                    "--out-dir", str(out_128),
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("n_mels=128", proc_ok.stdout)
+            self.assertIn("mel_w=0.00", proc_ok.stdout)
+            rep_128 = json.loads((out_128 / "ursula_uni_speech_cuda_speech_report.json").read_text())["reports"][0]
+            self.assertEqual(rep_128["n_mels"], 128)
+            self.assertEqual(rep_128["mel_loss_weight"], 0.0)
+            self.assertTrue(rep_128["prosody_only"])
+            self.assertEqual((out_128 / "ursula_voxspeech_prosody.bin").stat().st_size, exp128)
+
+            # CLI fails loudly when --require-aligned or --require-speaker-emb is violated
+            bad_jsonl = td_p / "bad_unaligned.jsonl"
+            bad_jsonl.write_text(json.dumps(ent_unaligned) + "\n", encoding="utf-8")
+            proc_bad_al = subprocess.run(
+                [sys.executable, script, "--mode", "speech", "--speech-manifest", str(bad_jsonl), "--require-aligned", "--device", "cpu", "--steps", "1"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc_bad_al.returncode, 0)
+
+            bad_spk_jsonl = td_p / "bad_spk.jsonl"
+            bad_spk_jsonl.write_text(json.dumps(ent_no_spk) + "\n", encoding="utf-8")
+            proc_bad_sp = subprocess.run(
+                [sys.executable, script, "--mode", "speech", "--speech-manifest", str(bad_spk_jsonl), "--require-speaker-emb", "--device", "cpu", "--steps", "1"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc_bad_sp.returncode, 0)
+
+            print(
+                f"[PASS test_08] C3 fixes verified: matched crop (NPZ+inline), "
+                f"require-aligned/speaker-emb, prosody-only zero mel grad, VOXSPK01-128={exp128:,}B"
             )
 
 

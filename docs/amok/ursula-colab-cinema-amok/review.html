@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Ursula Cinema Matrix Review</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg-0: #050811;
+  --bg-1: #0b1222;
+  --glass: rgba(15, 23, 42, 0.62);
+  --glass-strong: rgba(17, 27, 48, 0.78);
+  --border: rgba(148, 163, 184, 0.18);
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --cyan: #38bdf8;
+  --emerald: #34d399;
+  --amber: #fbbf24;
+  --rose: #fb7185;
+  --violet: #a78bfa;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: var(--sans);
+  color: var(--text);
+  background:
+    radial-gradient(900px 520px at 10% -5%, rgba(56, 189, 248, 0.16), transparent 60%),
+    radial-gradient(760px 480px at 90% 8%, rgba(167, 139, 250, 0.14), transparent 58%),
+    radial-gradient(640px 420px at 50% 100%, rgba(52, 211, 153, 0.10), transparent 65%),
+    linear-gradient(180deg, var(--bg-0), var(--bg-1));
+  line-height: 1.5;
+}
+.container {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 28px 22px 60px;
+}
+.glass {
+  background: var(--glass);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.36);
+}
+header.hero {
+  padding: 26px 28px;
+  margin-bottom: 22px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 18px;
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.84), rgba(17, 27, 48, 0.66));
+}
+.hero h1 {
+  margin: 0 0 6px;
+  font-size: clamp(1.4rem, 2.5vw, 2rem);
+  letter-spacing: -0.02em;
+}
+.hero .subtitle {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+.mono { font-family: var(--mono); }
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 14px;
+  margin-bottom: 22px;
+}
+.kpi {
+  padding: 16px 18px;
+}
+.kpi .label {
+  color: var(--muted);
+  font-size: 0.76rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+.kpi .value {
+  margin-top: 6px;
+  font-size: 1.45rem;
+  font-weight: 700;
+  font-family: var(--mono);
+}
+.kpi .hint {
+  margin-top: 4px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+section.panel {
+  padding: 20px 22px;
+  margin-bottom: 20px;
+}
+section.panel h2 {
+  margin: 0 0 14px;
+  font-size: 1.08rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 16px;
+}
+.subcard {
+  background: var(--glass-strong);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+.subcard h3 {
+  margin: 0 0 10px;
+  font-size: 0.93rem;
+  color: #f1f5f9;
+}
+.table-wrap {
+  overflow-x: auto;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+}
+th, td {
+  text-align: left;
+  padding: 10px 10px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+  vertical-align: top;
+}
+th {
+  color: var(--muted);
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+tr:last-child td { border-bottom: none; }
+.badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  font-family: var(--mono);
+  letter-spacing: 0.03em;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.badge-pass { background: rgba(52, 211, 153, 0.14); color: #6ee7b7; border-color: rgba(52, 211, 153, 0.36); }
+.badge-warn { background: rgba(251, 191, 36, 0.14); color: #fde68a; border-color: rgba(251, 191, 36, 0.36); }
+.badge-fail { background: rgba(251, 113, 133, 0.16); color: #fda4af; border-color: rgba(251, 113, 133, 0.42); }
+.badge-info { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.34); }
+.badge-neutral { background: rgba(148, 163, 184, 0.12); color: #cbd5e1; border-color: rgba(148, 163, 184, 0.25); }
+.badge-stack { display: flex; flex-wrap: wrap; gap: 5px; }
+.chart-svg { width: 100%; height: auto; display: block; }
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin-top: 8px;
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.legend-item i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.audio-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 14px;
+}
+.audio-card {
+  background: var(--glass-strong);
+  border: 1px solid rgba(148, 163, 184, 0.15);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+.audio-card .title {
+  font-family: var(--mono);
+  font-size: 0.83rem;
+  word-break: break-all;
+  margin-bottom: 4px;
+}
+.audio-card .meta {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-family: var(--mono);
+  margin-bottom: 8px;
+}
+audio {
+  width: 100%;
+  height: 36px;
+  border-radius: 8px;
+}
+.empty-state {
+  padding: 18px;
+  border: 1px dashed rgba(148, 163, 184, 0.28);
+  border-radius: 10px;
+  color: var(--muted);
+  font-size: 0.86rem;
+  text-align: center;
+}
+footer {
+  margin-top: 26px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-family: var(--mono);
+}
+@media print {
+  body { background: #0b1222; }
+  .glass { backdrop-filter: none; box-shadow: none; }
+}
+</style>
+</head>
+<body>
+<div class="container">
+  <header class="hero glass">
+    <div>
+      <h1>Ursula Cinema Matrix — Standalone Review</h1>
+      <p class="subtitle">Zero-CDN dark-glass audit · models dir: <span class="mono">/Users/xmacbookm5/Downloads/ursula_voice_matrix</span> · generated 2026-12-27 01:30 UTC</p>
+    </div>
+    <div><span class="badge badge-fail">GATE: FAIL</span></div>
+  </header>
+
+  <div class="kpi-grid">
+    <div class="kpi glass">
+      <div class="label">Models Scanned</div>
+      <div class="value">3</div>
+      <div class="hint">2 passed · 1 failed</div>
+    </div>
+    <div class="kpi glass">
+      <div class="label">SHA-256 Verified</div>
+      <div class="value">3/3</div>
+      <div class="hint">footer or .sha256 sidecar</div>
+    </div>
+    <div class="kpi glass">
+      <div class="label">Exact Binary Size</div>
+      <div class="value">2/2</div>
+      <div class="hint">locked URSSPK01/VOXSPK01/VOXVOC02</div>
+    </div>
+    <div class="kpi glass">
+      <div class="label">VOXSPK01 Causality</div>
+      <div class="value"><span class="badge badge-info">RF=85f</span></div>
+      <div class="hint">left-padded ConvNeXt</div>
+    </div>
+    <div class="kpi glass">
+      <div class="label">Fetch Corpus</div>
+      <div class="value">1,130</div>
+      <div class="hint">no fetch summary</div>
+    </div>
+    <div class="kpi glass">
+      <div class="label">Oracle Gate</div>
+      <div class="value">—</div>
+      <div class="hint">48 WAV audition asset(s)</div>
+    </div>
+  </div>
+
+  <section class="panel glass">
+    <h2><span>1. Binary Integrity, SHA-256 &amp; Causality Checks</span><span class="badge badge-info">3 artifacts</span></h2>
+    <div class="table-wrap"><table><thead><tr><th>Binary</th><th>Status</th><th>Size Check</th><th>SHA-256 Verification</th><th>Causality</th><th>Header Details</th></tr></thead><tbody><tr><td><strong class="mono">ursula_ecapa_tiny.bin</strong><div style="margin-top:4px"><span class="badge badge-info">URSSPK01</span></div></td><td><span class="badge badge-pass">PASS</span></td><td class="mono">3,269,176 B<div style="color:var(--muted);font-size:0.74rem">3.12 MiB</div><div style="margin-top:3px"><span class="badge badge-pass">EXACT</span></div></td><td><div class="badge-stack"><span class="badge badge-pass">FOOTER OK</span><span class="badge badge-pass">SIDECAR OK</span></div><div class="mono" style="font-size:0.72rem;color:var(--muted);margin-top:4px" title="dd141eb848fc953576b4abddee65fd38b53dc2e6f80ac94b13c36daa1861cd3f">dd141eb848fc…1861cd3f</div></td><td><span style="color:var(--muted)">—</span></td><td><div class="mono" style="font-size:0.77rem">mels=80, ch=256, mfa=512, emb=256</div></td></tr><tr><td><strong class="mono">ursula_voxspeech_prosody_128.bin</strong><div style="margin-top:4px"><span class="badge badge-info">VOXSPK01</span></div></td><td><span class="badge badge-pass">PASS</span></td><td class="mono">5,025,376 B<div style="color:var(--muted);font-size:0.74rem">4.79 MiB</div><div style="margin-top:3px"><span class="badge badge-pass">EXACT</span></div></td><td><div class="badge-stack"><span class="badge badge-pass">FOOTER OK</span><span class="badge badge-pass">SIDECAR OK</span></div><div class="mono" style="font-size:0.72rem;color:var(--muted);margin-top:4px" title="c1642974c2a4cb584a5a7d055cc2a872bfbe300b9074fa67773b45d98b84fb6c">c1642974c2a4…8b84fb6c</div></td><td><span class="badge badge-info">left-pad causal</span><div class="mono" style="font-size:0.74rem;color:var(--muted);margin-top:3px">85f (425 ms)</div></td><td><div class="mono" style="font-size:0.77rem">vocab=42, dim=256, hid=768, blk=6, k=7, mels=128, spk=256</div></td></tr><tr><td><strong class="mono">ursula_voxvoc03_uni_clean_48k.bin</strong><div style="margin-top:4px"><span class="badge badge-info">VOXVOC02</span></div></td><td><span class="badge badge-fail">FAIL</span></td><td class="mono">43,189,328 B<div style="color:var(--muted);font-size:0.74rem">41.19 MiB</div><div style="margin-top:3px"><span class="badge badge-neutral">CUSTOM</span></div></td><td><div class="badge-stack"><span class="badge badge-fail">FOOTER FAIL</span><span class="badge badge-pass">SIDECAR OK</span></div><div class="mono" style="font-size:0.72rem;color:var(--muted);margin-top:4px" title="483889055cb0ae7b6d8b6c944969a6438cd8e2fb415943cf4cb86787ea95712c">483889055cb0…ea95712c</div></td><td><span style="color:var(--muted)">—</span></td><td><div class="mono" style="font-size:0.77rem">sr=128, hop=512, n_fft=1536, mels=12</div><div style="margin-top:4px" class="badge-stack"><span class="badge badge-info">none</span></div></td></tr></tbody></table></div>
+  </section>
+
+  <section class="panel glass">
+    <h2><span>2. Corpus Source &amp; Channel Distribution</span><span class="badge badge-pass">Acoustic Firewall</span></h2>
+    <div class="meta-row"><span class="badge badge-neutral">clips=1,130</span><span class="badge badge-pass">clean=900</span><span class="badge badge-info">acting=230</span></div><div class="grid-2"><div class="subcard"><h3>By Source <span style="color:var(--muted);font-weight:400">(green=clean, violet=acting)</span></h3><svg class="chart-svg" viewBox="0 0 700 262" role="img" aria-label="Source Distribution">
+<line x1="210.0" y1="8" x2="210.0" y2="238" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3,4" />
+<text x="210.0" y="254" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">0</text>
+<line x1="300.0" y1="8" x2="300.0" y2="238" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3,4" />
+<text x="300.0" y="254" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">45</text>
+<line x1="390.0" y1="8" x2="390.0" y2="238" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3,4" />
+<text x="390.0" y="254" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">90</text>
+<line x1="480.0" y1="8" x2="480.0" y2="238" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3,4" />
+<text x="480.0" y="254" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">135</text>
+<line x1="570.0" y1="8" x2="570.0" y2="238" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3,4" />
+<text x="570.0" y="254" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">180</text>
+<g><title>vctk: 180 clips | role=unknown</title>
+<text x="200" y="28" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">vctk</text>
+<rect x="210" y="16" width="360" height="16" rx="4" fill="rgba(15,23,42,0.55)" />
+<rect x="210" y="16" width="360.0" height="16" rx="4" fill="#38bdf8" fill-opacity="0.88" />
+<text x="578" y="28" fill="#cbd5e1" font-size="11" font-family="ui-monospace,SFMono-Regular,monospace">180</text>
+</g>
+<g><title>expresso: 180 clips | role=unknown</title>
+<text x="200" y="56" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">expresso</text>
+<rect x="210" y="44" width="360" height="16" rx="4" fill="rgba(15,23,42,0.55)" />
+<rect x="210" y="44" width="360.0" height="16" rx="4" fill="#34d399" fill-opacity="0.88" />
+<text x="578" y="56" fill="#cbd5e1" font-size="11" font-family="ui-monospace,SFMono-Regular,monospace">180</text>
+</g>
+<g><title>libritts_r: 180 clips | role=unknown</title>
+<text x="200" y="84" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">libritts_r</text>
+<rect x="210" y="72" width="360" height="16" rx="4" fill="rgba(15,23,42,0.55)" />
+<rect x="210" y="72" width="360.0" height="16" rx="4" fill="#a78bfa" fill-opacity="0.88" />
+<text x="578" y="84" fill="#cbd5e1" font-size="11" font-family="ui-monospace,SFMono-Regular,monospace">180</text>
+</g>
+<g><title>ravdess: 180 clips | role=unknown</title>
+<text x="200" y="112" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">ravdess</text>
+<rect x="210" y="100" width="360" height="16" rx="4" fill="rgba(15,23,42,0.55)" />
+<rect x="210" y="100" width="360.0" height="16" rx="4" fill="#fbbf24" fill-opacity="0.88" />
+<text x="578" y="112" fill="#cbd5e1" font-size="11" font-family="ui-monospace,SFMono-Regular,monospace">180</text>
+</g>
+<g><title>gtsinger: 180 clips | role=unknown</title>
+<text x="200" y="140" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">gtsinger</text>
+<rect x="210" y="128" width="360" height="16" rx="4" fill="rgba(15,23,42,0.55)" />
+<rect x="210" y="128" width="360.0" height="16" rx="4" fill="#fb7185" fill-opacity="0.88" />
+<text x="578" y="140" fill="#cbd5e1" font-size="11" font-family="ui-monospace,SFMono-Regular,monospace">180</text>
+</g>
+<g><title>nonverbal_tts: 180 clips | role=unknown</title>
+<text x="200" y="168" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">nonverbal_tts</text>
+<rect x="210" y="156" width="360" height="16" rx="4" fill="rgba(15,23,42,0.55)" />
+<rect x="210" y="156" width="360.0" height="16" rx="4" fill="#60a5fa" fill-opacity="0.88" />
+<text x="578" y="168" fill="#cbd5e1" font-size="11" font-family="ui-monospace,SFMono-Regular,monospace">180</text>
+</g>
+<g><title>voice_acting_pipeline: 30 clips | role=unknown</title>
+<text x="200" y="196" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">voice_acting_pipeline</text>
+<rect x="210" y="184" width="360" height="16" rx="4" fill="rgba(15,23,42,0.55)" />
+<rect x="210" y="184" width="60.0" height="16" rx="4" fill="#2dd4bf" fill-opacity="0.88" />
+<text x="578" y="196" fill="#cbd5e1" font-size="11" font-family="ui-monospace,SFMono-Regular,monospace">30</text>
+</g>
+<g><title>archive_otr: 20 clips | role=unknown</title>
+<text x="200" y="224" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">archive_otr</text>
+<rect x="210" y="212" width="360" height="16" rx="4" fill="rgba(15,23,42,0.55)" />
+<rect x="210" y="212" width="40.0" height="16" rx="4" fill="#f472b6" fill-opacity="0.88" />
+<text x="578" y="224" fill="#cbd5e1" font-size="11" font-family="ui-monospace,SFMono-Regular,monospace">20</text>
+</g>
+</svg></div><div class="subcard"><h3>By Channel / Acoustic Firewall Tier</h3><svg class="chart-svg" viewBox="0 0 700 178" role="img" aria-label="Channel / Firewall Distribution">
+<line x1="210.0" y1="8" x2="210.0" y2="154" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3,4" />
+<text x="210.0" y="170" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">0</text>
+<line x1="300.0" y1="8" x2="300.0" y2="154" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3,4" />
+<text x="300.0" y="170" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">180</text>
+<line x1="390.0" y1="8" x2="390.0" y2="154" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3,4" />
+<text x="390.0" y="170" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">360</text>
+<line x1="480.0" y1="8" x2="480.0" y2="154" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3,4" />
+<text x="480.0" y="170" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">540</text>
+<line x1="570.0" y1="8" x2="570.0" y2="154" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3,4" />
+<text x="570.0" y="170" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">720</text>
+<g><title>studio: 720 clips | role=studio</title>
+<text x="200" y="28" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">studio</text>
+<rect x="210" y="16" width="360" height="16" rx="4" fill="rgba(15,23,42,0.55)" />
+<rect x="210" y="16" width="360.0" height="16" rx="4" fill="#38bdf8" fill-opacity="0.88" />
+<text x="578" y="28" fill="#cbd5e1" font-size="11" font-family="ui-monospace,SFMono-Regular,monospace">720</text>
+</g>
+<g><title>audiobook: 180 clips | role=audiobook</title>
+<text x="200" y="56" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">audiobook</text>
+<rect x="210" y="44" width="360" height="16" rx="4" fill="rgba(15,23,42,0.55)" />
+<rect x="210" y="44" width="90.0" height="16" rx="4" fill="#34d399" fill-opacity="0.88" />
+<text x="578" y="56" fill="#cbd5e1" font-size="11" font-family="ui-monospace,SFMono-Regular,monospace">180</text>
+</g>
+<g><title>nonverbal: 180 clips | role=nonverbal</title>
+<text x="200" y="84" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">nonverbal</text>
+<rect x="210" y="72" width="360" height="16" rx="4" fill="rgba(15,23,42,0.55)" />
+<rect x="210" y="72" width="90.0" height="16" rx="4" fill="#a78bfa" fill-opacity="0.88" />
+<text x="578" y="84" fill="#cbd5e1" font-size="11" font-family="ui-monospace,SFMono-Regular,monospace">180</text>
+</g>
+<g><title>cinema: 30 clips | role=cinema</title>
+<text x="200" y="112" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">cinema</text>
+<rect x="210" y="100" width="360" height="16" rx="4" fill="rgba(15,23,42,0.55)" />
+<rect x="210" y="100" width="15.0" height="16" rx="4" fill="#fbbf24" fill-opacity="0.88" />
+<text x="578" y="112" fill="#cbd5e1" font-size="11" font-family="ui-monospace,SFMono-Regular,monospace">30</text>
+</g>
+<g><title>radio_drama: 20 clips | role=radio_drama</title>
+<text x="200" y="140" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,monospace">radio_drama</text>
+<rect x="210" y="128" width="360" height="16" rx="4" fill="rgba(15,23,42,0.55)" />
+<rect x="210" y="128" width="10.0" height="16" rx="4" fill="#fb7185" fill-opacity="0.88" />
+<text x="578" y="140" fill="#cbd5e1" font-size="11" font-family="ui-monospace,SFMono-Regular,monospace">20</text>
+</g>
+</svg></div></div>
+  </section>
+
+  <section class="panel glass">
+    <h2><span>3. Training Loss Curves</span><span class="badge badge-info">5 report(s)</span></h2>
+    <div class="grid-2"><div class="subcard"><h3 class="mono">align_report.json</h3><div class="meta-row"><span class="badge badge-info">unknown</span></div><div class="empty-state">No numeric loss curve series found in report JSON.</div></div><div class="subcard"><h3 class="mono">heldout_audit_report.json</h3><div class="meta-row"><span class="badge badge-info">unknown</span></div><div class="empty-state">No numeric loss curve series found in report JSON.</div></div><div class="subcard"><h3 class="mono">ursula_uni_speech_cuda_speaker_report.json</h3><div class="meta-row"><span class="badge badge-info">unknown</span></div><div class="empty-state">No numeric loss curve series found in report JSON.</div></div><div class="subcard"><h3 class="mono">ursula_uni_speech_cuda_speech_report.json</h3><div class="meta-row"><span class="badge badge-info">unknown</span></div><div class="empty-state">No numeric loss curve series found in report JSON.</div></div><div class="subcard"><h3 class="mono">ursula_voxvoc03_uni_clean_48k_report.json</h3><div class="meta-row"><span class="badge badge-info">ursula.voxvoc03_128_gan_report/1.0</span><span class="badge badge-neutral">cuda</span><span class="badge badge-neutral">steps=2500</span><span class="badge badge-pass">best@2500</span><span class="badge badge-pass">score=1.4927</span><span class="badge badge-neutral">time=44.0 m</span></div><svg class="chart-svg" viewBox="0 0 640 220" role="img" aria-label="ursula_voxvoc03_uni_clean_48k_report.json">
+<rect x="58" y="16" width="564" height="172" rx="6" fill="rgba(15,23,42,0.55)" stroke="rgba(148,163,184,0.18)" />
+<line x1="58" y1="188.0" x2="622" y2="188.0" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3,4" />
+<text x="50" y="192.0" text-anchor="end" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">0.663</text>
+<line x1="58" y1="145.0" x2="622" y2="145.0" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3,4" />
+<text x="50" y="149.0" text-anchor="end" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">2.551</text>
+<line x1="58" y1="102.0" x2="622" y2="102.0" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3,4" />
+<text x="50" y="106.0" text-anchor="end" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">4.439</text>
+<line x1="58" y1="59.0" x2="622" y2="59.0" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3,4" />
+<text x="50" y="63.0" text-anchor="end" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">6.327</text>
+<line x1="58" y1="16.0" x2="622" y2="16.0" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3,4" />
+<text x="50" y="20.0" text-anchor="end" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">8.215</text>
+<text x="58.0" y="210" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">0</text>
+<text x="340.0" y="210" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">1,250</text>
+<text x="622.0" y="210" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">2,500</text>
+<polyline fill="none" stroke="#38bdf8" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round" points="58.0,81.3 170.8,151.3 283.6,172.8 396.4,175.1 509.2,175.9 622.0,176.1" />
+<circle cx="58.0" cy="81.3" r="2.8" fill="#38bdf8"><title>mr_stft @ step 0: 5.3483</title></circle>
+<circle cx="170.8" cy="151.3" r="2.8" fill="#38bdf8"><title>mr_stft @ step 500: 2.2733</title></circle>
+<circle cx="283.6" cy="172.8" r="2.8" fill="#38bdf8"><title>mr_stft @ step 1000: 1.3322</title></circle>
+<circle cx="396.4" cy="175.1" r="2.8" fill="#38bdf8"><title>mr_stft @ step 1500: 1.2291</title></circle>
+<circle cx="509.2" cy="175.9" r="2.8" fill="#38bdf8"><title>mr_stft @ step 2000: 1.1942</title></circle>
+<circle cx="622.0" cy="176.1" r="2.8" fill="#38bdf8"><title>mr_stft @ step 2500: 1.1836</title></circle>
+<polyline fill="none" stroke="#34d399" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round" points="58.0,27.9 170.8,128.4 283.6,163.9 396.4,167.5 509.2,168.7 622.0,169.1" />
+<circle cx="58.0" cy="27.9" r="2.8" fill="#34d399"><title>composite_score @ step 0: 7.6937</title></circle>
+<circle cx="170.8" cy="128.4" r="2.8" fill="#34d399"><title>composite_score @ step 500: 3.278</title></circle>
+<circle cx="283.6" cy="163.9" r="2.8" fill="#34d399"><title>composite_score @ step 1000: 1.7228</title></circle>
+<circle cx="396.4" cy="167.5" r="2.8" fill="#34d399"><title>composite_score @ step 1500: 1.5635</title></circle>
+<circle cx="509.2" cy="168.7" r="2.8" fill="#34d399"><title>composite_score @ step 2000: 1.51</title></circle>
+<circle cx="622.0" cy="169.1" r="2.8" fill="#34d399"><title>composite_score @ step 2500: 1.4927</title></circle>
+</svg><div class="legend"><span class="legend-item"><i style="background:#38bdf8"></i>mr_stft: <strong>1.1836</strong></span><span class="legend-item"><i style="background:#34d399"></i>composite_score: <strong>1.4927</strong></span></div></div></div>
+  </section>
+
+  <section class="panel glass">
+    <h2><span>4. Perceptual Oracle Audit</span></h2>
+    <div class="meta-row"><span class="badge badge-fail">ORACLE FAIL</span><span class="badge badge-info">wavs=0/0</span><span class="badge badge-info">dnas=0/0</span><span class="badge badge-info">scripts=0/0</span><span class="badge badge-pass">dna_collapse=False</span><span class="badge badge-pass">acc_sing=0</span><span class="badge badge-neutral">worst_hf=—</span><span class="badge badge-neutral">worst_jump=— dB</span></div>
+  </section>
+
+  <section class="panel glass">
+    <h2><span>5. Audio Audition Gallery (<code>assets/</code>)</span><span class="badge badge-neutral">48 WAV file(s) from /Users/xmacbookm5/Projects/ursula/docs/amok/ursula-colab-cinema-amok/assets</span></h2>
+    <div class="audio-grid"><div class="audio-card"><div class="title">00_expresso_ex01_000002_s000_ref.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.90 s · 271.9 KiB</div><audio controls preload="metadata" src="assets/c2_ab_step2500/00_expresso_ex01_000002_s000_ref.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/c2_ab_step2500/00_expresso_ex01_000002_s000_ref.wav</div></div><div class="audio-card"><div class="title">00_expresso_ex01_000002_s000_voxvoc03_128.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.90 s · 271.9 KiB</div><audio controls preload="metadata" src="assets/c2_ab_step2500/00_expresso_ex01_000002_s000_voxvoc03_128.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/c2_ab_step2500/00_expresso_ex01_000002_s000_voxvoc03_128.wav</div></div><div class="audio-card"><div class="title">01_expresso_ex01_000007_s000_ref.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.15 s · 201.6 KiB</div><audio controls preload="metadata" src="assets/c2_ab_step2500/01_expresso_ex01_000007_s000_ref.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/c2_ab_step2500/01_expresso_ex01_000007_s000_ref.wav</div></div><div class="audio-card"><div class="title">01_expresso_ex01_000007_s000_voxvoc03_128.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.15 s · 201.6 KiB</div><audio controls preload="metadata" src="assets/c2_ab_step2500/01_expresso_ex01_000007_s000_voxvoc03_128.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/c2_ab_step2500/01_expresso_ex01_000007_s000_voxvoc03_128.wav</div></div><div class="audio-card"><div class="title">02_expresso_ex01_000014_s000_ref.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.50 s · 234.4 KiB</div><audio controls preload="metadata" src="assets/c2_ab_step2500/02_expresso_ex01_000014_s000_ref.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/c2_ab_step2500/02_expresso_ex01_000014_s000_ref.wav</div></div><div class="audio-card"><div class="title">02_expresso_ex01_000014_s000_voxvoc03_128.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.50 s · 234.4 KiB</div><audio controls preload="metadata" src="assets/c2_ab_step2500/02_expresso_ex01_000014_s000_voxvoc03_128.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/c2_ab_step2500/02_expresso_ex01_000014_s000_voxvoc03_128.wav</div></div><div class="audio-card"><div class="title">03_expresso_ex01_000017_s000_ref.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.15 s · 201.6 KiB</div><audio controls preload="metadata" src="assets/c2_ab_step2500/03_expresso_ex01_000017_s000_ref.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/c2_ab_step2500/03_expresso_ex01_000017_s000_ref.wav</div></div><div class="audio-card"><div class="title">03_expresso_ex01_000017_s000_voxvoc03_128.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.15 s · 201.6 KiB</div><audio controls preload="metadata" src="assets/c2_ab_step2500/03_expresso_ex01_000017_s000_voxvoc03_128.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/c2_ab_step2500/03_expresso_ex01_000017_s000_voxvoc03_128.wav</div></div><div class="audio-card"><div class="title">gt_copy_00_vctk_p225_000002_s000_00000_fea28305.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.55 s · 239.1 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_00_vctk_p225_000002_s000_00000_fea28305.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_00_vctk_p225_000002_s000_00000_fea28305.wav</div></div><div class="audio-card"><div class="title">gt_copy_01_vctk_p225_000003_s000_00001_8efa5d40.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.85 s · 267.2 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_01_vctk_p225_000003_s000_00001_8efa5d40.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_01_vctk_p225_000003_s000_00001_8efa5d40.wav</div></div><div class="audio-card"><div class="title">gt_copy_02_vctk_p225_000004_s000_00002_996c6fc2.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 6.15 s · 576.6 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_02_vctk_p225_000004_s000_00002_996c6fc2.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_02_vctk_p225_000004_s000_00002_996c6fc2.wav</div></div><div class="audio-card"><div class="title">gt_copy_03_vctk_p225_000005_s000_00003_2f538213.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 6.83 s · 640.8 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_03_vctk_p225_000005_s000_00003_2f538213.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_03_vctk_p225_000005_s000_00003_2f538213.wav</div></div><div class="audio-card"><div class="title">gt_copy_04_vctk_p225_000008_s000_00004_37321f0c.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 5.00 s · 468.8 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_04_vctk_p225_000008_s000_00004_37321f0c.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_04_vctk_p225_000008_s000_00004_37321f0c.wav</div></div><div class="audio-card"><div class="title">gt_copy_05_vctk_p225_000009_s000_00005_24cca057.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 5.65 s · 529.7 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_05_vctk_p225_000009_s000_00005_24cca057.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_05_vctk_p225_000009_s000_00005_24cca057.wav</div></div><div class="audio-card"><div class="title">gt_copy_06_vctk_p225_000010_s000_00006_8ac0f1ae.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 5.15 s · 482.9 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_06_vctk_p225_000010_s000_00006_8ac0f1ae.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_06_vctk_p225_000010_s000_00006_8ac0f1ae.wav</div></div><div class="audio-card"><div class="title">gt_copy_07_vctk_p225_000011_s000_00007_7c1f23dd.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 5.15 s · 482.9 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_07_vctk_p225_000011_s000_00007_7c1f23dd.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_07_vctk_p225_000011_s000_00007_7c1f23dd.wav</div></div><div class="audio-card"><div class="title">gt_copy_08_vctk_p225_000012_s000_00008_4715bc92.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 4.20 s · 393.8 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_08_vctk_p225_000012_s000_00008_4715bc92.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_08_vctk_p225_000012_s000_00008_4715bc92.wav</div></div><div class="audio-card"><div class="title">gt_copy_09_vctk_p225_000014_s000_00009_b4d263fa.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.50 s · 234.4 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_09_vctk_p225_000014_s000_00009_b4d263fa.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_09_vctk_p225_000014_s000_00009_b4d263fa.wav</div></div><div class="audio-card"><div class="title">gt_copy_10_vctk_p225_000014_s001_00010_7664feef.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 3.90 s · 365.7 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_10_vctk_p225_000014_s001_00010_7664feef.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_10_vctk_p225_000014_s001_00010_7664feef.wav</div></div><div class="audio-card"><div class="title">gt_copy_11_vctk_p225_000015_s000_00011_40200178.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 6.65 s · 623.5 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_11_vctk_p225_000015_s000_00011_40200178.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_11_vctk_p225_000015_s000_00011_40200178.wav</div></div><div class="audio-card"><div class="title">gt_copy_12_vctk_p225_000016_s000_00012_526f4db4.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.35 s · 220.4 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_12_vctk_p225_000016_s000_00012_526f4db4.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_12_vctk_p225_000016_s000_00012_526f4db4.wav</div></div><div class="audio-card"><div class="title">gt_copy_13_vctk_p225_000017_s000_00013_f81d48e3.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.30 s · 215.7 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_13_vctk_p225_000017_s000_00013_f81d48e3.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_13_vctk_p225_000017_s000_00013_f81d48e3.wav</div></div><div class="audio-card"><div class="title">gt_copy_14_vctk_p225_000018_s000_00014_3605a074.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.20 s · 206.3 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_14_vctk_p225_000018_s000_00014_3605a074.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_14_vctk_p225_000018_s000_00014_3605a074.wav</div></div><div class="audio-card"><div class="title">gt_copy_15_vctk_p225_000020_s000_00015_78f67233.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 5.97 s · 559.7 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_15_vctk_p225_000020_s000_00015_78f67233.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_15_vctk_p225_000020_s000_00015_78f67233.wav</div></div><div class="audio-card"><div class="title">gt_copy_16_vctk_p225_000021_s000_00016_74b232ac.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 6.12 s · 573.8 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_16_vctk_p225_000021_s000_00016_74b232ac.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_16_vctk_p225_000021_s000_00016_74b232ac.wav</div></div><div class="audio-card"><div class="title">gt_copy_17_vctk_p225_000022_s000_00017_812af85c.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 3.60 s · 337.5 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_17_vctk_p225_000022_s000_00017_812af85c.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_17_vctk_p225_000022_s000_00017_812af85c.wav</div></div><div class="audio-card"><div class="title">gt_copy_18_vctk_p225_000023_s000_00018_3c3a49e7.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 5.96 s · 558.3 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_18_vctk_p225_000023_s000_00018_3c3a49e7.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_18_vctk_p225_000023_s000_00018_3c3a49e7.wav</div></div><div class="audio-card"><div class="title">gt_copy_19_vctk_p225_000026_s000_00019_b9ab10b0.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 3.90 s · 365.7 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/gt_copy_19_vctk_p225_000026_s000_00019_b9ab10b0.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/gt_copy_19_vctk_p225_000026_s000_00019_b9ab10b0.wav</div></div><div class="audio-card"><div class="title">pred_00_vctk_p225_000002_s000_00000_fea28305.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.55 s · 239.1 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_00_vctk_p225_000002_s000_00000_fea28305.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_00_vctk_p225_000002_s000_00000_fea28305.wav</div></div><div class="audio-card"><div class="title">pred_01_vctk_p225_000003_s000_00001_8efa5d40.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.85 s · 267.2 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_01_vctk_p225_000003_s000_00001_8efa5d40.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_01_vctk_p225_000003_s000_00001_8efa5d40.wav</div></div><div class="audio-card"><div class="title">pred_02_vctk_p225_000004_s000_00002_996c6fc2.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 6.15 s · 576.6 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_02_vctk_p225_000004_s000_00002_996c6fc2.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_02_vctk_p225_000004_s000_00002_996c6fc2.wav</div></div><div class="audio-card"><div class="title">pred_03_vctk_p225_000005_s000_00003_2f538213.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 6.83 s · 640.8 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_03_vctk_p225_000005_s000_00003_2f538213.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_03_vctk_p225_000005_s000_00003_2f538213.wav</div></div><div class="audio-card"><div class="title">pred_04_vctk_p225_000008_s000_00004_37321f0c.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 5.00 s · 468.8 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_04_vctk_p225_000008_s000_00004_37321f0c.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_04_vctk_p225_000008_s000_00004_37321f0c.wav</div></div><div class="audio-card"><div class="title">pred_05_vctk_p225_000009_s000_00005_24cca057.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 5.65 s · 529.7 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_05_vctk_p225_000009_s000_00005_24cca057.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_05_vctk_p225_000009_s000_00005_24cca057.wav</div></div><div class="audio-card"><div class="title">pred_06_vctk_p225_000010_s000_00006_8ac0f1ae.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 5.15 s · 482.9 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_06_vctk_p225_000010_s000_00006_8ac0f1ae.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_06_vctk_p225_000010_s000_00006_8ac0f1ae.wav</div></div><div class="audio-card"><div class="title">pred_07_vctk_p225_000011_s000_00007_7c1f23dd.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 5.15 s · 482.9 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_07_vctk_p225_000011_s000_00007_7c1f23dd.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_07_vctk_p225_000011_s000_00007_7c1f23dd.wav</div></div><div class="audio-card"><div class="title">pred_08_vctk_p225_000012_s000_00008_4715bc92.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 4.20 s · 393.8 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_08_vctk_p225_000012_s000_00008_4715bc92.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_08_vctk_p225_000012_s000_00008_4715bc92.wav</div></div><div class="audio-card"><div class="title">pred_09_vctk_p225_000014_s000_00009_b4d263fa.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.50 s · 234.4 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_09_vctk_p225_000014_s000_00009_b4d263fa.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_09_vctk_p225_000014_s000_00009_b4d263fa.wav</div></div><div class="audio-card"><div class="title">pred_10_vctk_p225_000014_s001_00010_7664feef.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 3.90 s · 365.7 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_10_vctk_p225_000014_s001_00010_7664feef.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_10_vctk_p225_000014_s001_00010_7664feef.wav</div></div><div class="audio-card"><div class="title">pred_11_vctk_p225_000015_s000_00011_40200178.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 6.65 s · 623.5 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_11_vctk_p225_000015_s000_00011_40200178.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_11_vctk_p225_000015_s000_00011_40200178.wav</div></div><div class="audio-card"><div class="title">pred_12_vctk_p225_000016_s000_00012_526f4db4.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.35 s · 220.4 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_12_vctk_p225_000016_s000_00012_526f4db4.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_12_vctk_p225_000016_s000_00012_526f4db4.wav</div></div><div class="audio-card"><div class="title">pred_13_vctk_p225_000017_s000_00013_f81d48e3.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.30 s · 215.7 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_13_vctk_p225_000017_s000_00013_f81d48e3.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_13_vctk_p225_000017_s000_00013_f81d48e3.wav</div></div><div class="audio-card"><div class="title">pred_14_vctk_p225_000018_s000_00014_3605a074.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.20 s · 206.3 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_14_vctk_p225_000018_s000_00014_3605a074.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_14_vctk_p225_000018_s000_00014_3605a074.wav</div></div><div class="audio-card"><div class="title">pred_15_vctk_p225_000020_s000_00015_78f67233.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 5.97 s · 559.7 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_15_vctk_p225_000020_s000_00015_78f67233.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_15_vctk_p225_000020_s000_00015_78f67233.wav</div></div><div class="audio-card"><div class="title">pred_16_vctk_p225_000021_s000_00016_74b232ac.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 6.12 s · 573.8 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_16_vctk_p225_000021_s000_00016_74b232ac.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_16_vctk_p225_000021_s000_00016_74b232ac.wav</div></div><div class="audio-card"><div class="title">pred_17_vctk_p225_000022_s000_00017_812af85c.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 3.60 s · 337.5 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_17_vctk_p225_000022_s000_00017_812af85c.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_17_vctk_p225_000022_s000_00017_812af85c.wav</div></div><div class="audio-card"><div class="title">pred_18_vctk_p225_000023_s000_00018_3c3a49e7.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 5.96 s · 558.3 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_18_vctk_p225_000023_s000_00018_3c3a49e7.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_18_vctk_p225_000023_s000_00018_3c3a49e7.wav</div></div><div class="audio-card"><div class="title">pred_19_vctk_p225_000026_s000_00019_b9ab10b0.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 3.90 s · 365.7 KiB</div><audio controls preload="metadata" src="assets/flow128_v2_wavs/pred_19_vctk_p225_000026_s000_00019_b9ab10b0.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/flow128_v2_wavs/pred_19_vctk_p225_000026_s000_00019_b9ab10b0.wav</div></div></div>
+  </section>
+
+  <footer>Generated by scripts/render_cinema_matrix_report.py · stdlib Python only · zero external CDNs</footer>
+</div>
+</body>
+</html>

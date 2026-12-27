@@ -370,14 +370,14 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         repo_id="archive.org/otr",
         acoustic_role="acting",
         channel_tag="radio_drama",
-        license_tier="PUBLIC_OK",
-        license_spdx="PublicDomain",
+        license_tier="RESEARCH_LOCAL_ONLY",
+        license_spdx="Archival-Verify-PD",
         highpass_hz=65.0,
         quick_cap=120,
         cinema_cap=600,
         full_cap=2500,
         archive_query='collection:(oldtimeradio) AND mediatype:(audio) AND language:(eng OR English)',
-        notes="Archive.org classic Old Time Radio dramas (Suspense, X Minus One, Shadow).",
+        notes="Archive.org classic Old Time Radio dramas (Suspense, X Minus One, Shadow) — requires per-recording public-domain verification.",
     ),
     "archive_noir": SourceSpec(
         key="archive_noir",
@@ -385,14 +385,14 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         repo_id="archive.org/film-noir",
         acoustic_role="acting",
         channel_tag="cinema",
-        license_tier="PUBLIC_OK",
-        license_spdx="PublicDomain",
+        license_tier="RESEARCH_LOCAL_ONLY",
+        license_spdx="Archival-Verify-PD",
         highpass_hz=65.0,
         quick_cap=80,
         cinema_cap=400,
         full_cap=1500,
         archive_query='(subject:"film noir" OR title:"film noir" OR subject:"radio noir") AND mediatype:(audio OR movies) AND licenseurl:(*publicdomain* OR *zero*)',
-        notes="Archive.org public-domain film noir dialogue audio tracks.",
+        notes="Archive.org film noir dialogue audio tracks — requires per-recording public-domain verification.",
     ),
     "archive_librivox": SourceSpec(
         key="archive_librivox",
@@ -1224,7 +1224,7 @@ def fetch_archive_org_source(
     min_hf_ratio: float | None = None,
     per_source_timeout: float = 0.0,
 ) -> tuple[int, dict[str, int]]:
-    """Fetch public-domain radio drama / noir / LibriVox dramatic readings via Archive.org JSON API."""
+    """Fetch classic radio drama / noir / LibriVox dramatic readings via Archive.org JSON API."""
     added = 0
     rejects: dict[str, int] = {}
     need = max(0, max_clips - existing_count)

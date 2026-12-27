@@ -84,6 +84,7 @@ DEFAULT_N_SENTENCE_KINDS = 6     # statement, question, exclamation, whisper, co
 DEFAULT_EMOTION_DIM = 8
 DEFAULT_SPEAKER_DIM = 256
 DEFAULT_SPEECH_MELS = 80
+DEFAULT_UNIFIED_MELS = 128
 ECAPA_SCALE = 4
 ECAPA_DILATIONS = (2, 3, 4)
 ECAPA_ASP_HIDDEN = 128
@@ -1062,6 +1063,8 @@ def scan_manifest_guard(manifest_path: Union[str, Path]) -> Dict[str, Any]:
             return
         if "tar_path" not in ent and not Path(wp).is_file():
             missing += 1
+        ent = dict(ent)
+        ent.setdefault("_manifest_dir", str(p.parent))
         split = str(ent.get("split", default_split)).lower()
         if split in ("test_heldout", "test", "heldout"):
             rejected_fresh.append(wp)
@@ -1269,7 +1272,13 @@ def _extract_speech_entries_from_tar_shards(
                     "speaker_id": str(meta.get("speaker_id") or meta.get("speaker") or tp.stem),
                     "channel_tag": str(meta.get("channel_tag") or meta.get("source_dataset") or ""),
                 }
-                for key in ("phoneme_ids", "phonemes", "word_stress", "sentence_kind_id", "emotion_vec", "speaker_emb", "duration_s", "sample_rate"):
+                for key in (
+                    "phoneme_ids", "phonemes", "word_stress", "sentence_kind_id",
+                    "emotion_vec", "speaker_emb", "speaker_emb_path", "duration_s", "sample_rate",
+                    "frame_phoneme_ids_path", "frame_phoneme_ids", "frame_stress",
+                    "frame_word_stress", "phone_durations_frames", "phone_durations_s",
+                    "frame_durations_s", "frame_durations_frames", "phone_stress",
+                ):
                     if key in meta and meta[key] is not None:
                         ent[key] = meta[key]
                 ent.update(loc)
@@ -2360,6 +2369,7 @@ def voxspeech_loss_fn(
     target_vuv: torch.Tensor,
     target_energy: torch.Tensor,
     target_mel_80: torch.Tensor,
+    mel_loss_weight: float = 10.0,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     out = model(
         phoneme_ids,
@@ -2373,7 +2383,6 @@ def voxspeech_loss_fn(
     lf0 = out["log_f0"].float()
     vuv_logit = out["vuv_logit"].float()
     eng = out["energy"].float()
-    mel = out["mel_80"].float()
 
     t_dur = torch.clamp(target_duration_s.float(), min=1e-4)
     t_vuv = target_vuv.float()
@@ -2383,8 +2392,14 @@ def voxspeech_loss_fn(
     l_f0 = torch.sum(voiced_mask * torch.abs(lf0 - target_log_f0.float())) / (torch.sum(voiced_mask) + 1e-5)
     l_vuv = F.binary_cross_entropy_with_logits(vuv_logit, t_vuv)
     l_eng = torch.mean(torch.abs(eng - target_energy.float()))
-    l_mel = torch.mean(torch.abs(mel - target_mel_80.float()))
-    total = 2.0 * l_dur + 3.0 * l_f0 + 1.0 * l_vuv + 1.5 * l_eng + 10.0 * l_mel
+    mel_w = float(mel_loss_weight)
+    total = 2.0 * l_dur + 3.0 * l_f0 + 1.0 * l_vuv + 1.5 * l_eng
+    if mel_w > 0.0:
+        l_mel = torch.mean(torch.abs(out["mel_80"].float() - target_mel_80.float()))
+        total = total + mel_w * l_mel
+    else:
+        with torch.no_grad():
+            l_mel = torch.mean(torch.abs(out["mel_80"].detach().float() - target_mel_80.float()))
     return total, {
         "dur": l_dur.detach(),
         "f0": l_f0.detach(),
@@ -2509,6 +2524,7 @@ def train_speaker_encoder(
         "mode": "speaker",
         "device": str(dev),
         "bf16": bool(use_bf16),
+        "n_mels": model.n_mels,
         "params": count_trainable_parameters(model),
         "steps": int(steps),
         "losses": losses,
@@ -2531,8 +2547,13 @@ def train_speech_prosody(
     use_bf16: bool = False,
     resume_ckpt: Optional[Path] = None,
     save_ckpt_path: Optional[Path] = None,
+    mel_loss_weight: float = 10.0,
+    prosody_only: bool = False,
 ) -> Dict[str, Any]:
     """Train causal `VoxSpeechProsodyTorch` on CUDA / MPS / CPU."""
+    eff_mel_w = float(mel_loss_weight)
+    if prosody_only and eff_mel_w != 0.0:
+        eff_mel_w = 0.0
     dev = device if device is not None else next(model.parameters()).device
     model = model.to(dev)
     model.train()
@@ -2560,7 +2581,7 @@ def train_speech_prosody(
         t0 = time.perf_counter()
         opt.zero_grad(set_to_none=True)
         with make_autocast_ctx(dev, use_bf16):
-            loss_val, comps = voxspeech_loss_fn(model, *batch)
+            loss_val, comps = voxspeech_loss_fn(model, *batch, mel_loss_weight=eff_mel_w)
         loss_val.backward()
         gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
         opt.step()
@@ -2578,9 +2599,10 @@ def train_speech_prosody(
 
         if step == start_step + 1 or step % log_every == 0 or step == steps:
             print(
-                f"[speech  {step:5d}/{steps}] dev={dev.type} bf16={use_bf16} "
-                f"total={lv:.4f} mel={float(comps['mel']):.4f} "
+                f"[speech  {step:5d}/{steps}] dev={dev.type} bf16={use_bf16} n_mels={model.n_mels} "
+                f"mel_w={eff_mel_w:.2f} total={lv:.4f} mel={float(comps['mel']):.4f} "
                 f"f0={float(comps['f0']):.4f} dur={float(comps['dur']):.4f} "
+                f"eng={float(comps['energy']):.4f} vuv={float(comps['vuv']):.4f} "
                 f"grad_norm={gn:.4f} ({dt_ms:.1f} ms/step)",
                 flush=True,
             )
@@ -2591,6 +2613,8 @@ def train_speech_prosody(
             {
                 "mode": "speech",
                 "step": int(steps),
+                "n_mels": model.n_mels,
+                "mel_loss_weight": eff_mel_w,
                 "model": model.state_dict(),
                 "optimizer": opt.state_dict(),
                 "scheduler": sched.state_dict(),
@@ -2603,6 +2627,9 @@ def train_speech_prosody(
         "mode": "speech",
         "device": str(dev),
         "bf16": bool(use_bf16),
+        "n_mels": model.n_mels,
+        "mel_loss_weight": eff_mel_w,
+        "prosody_only": bool(prosody_only or eff_mel_w == 0.0),
         "params": count_trainable_parameters(model),
         "receptive_field_frames": model.receptive_field_frames,
         "steps": int(steps),
@@ -2646,6 +2673,291 @@ def _make_speaker_batch_fn(
     return _next
 
 
+def _resolve_entry_path(ent: Dict[str, Any], raw_path: str) -> Path:
+    p = Path(str(raw_path))
+    if p.is_absolute() or p.is_file():
+        return p
+    mdir = ent.get("_manifest_dir")
+    if mdir:
+        cand = Path(str(mdir)) / p
+        if cand.is_file():
+            return cand
+    return p
+
+
+def _expand_run_length_durations_s(frame_ph: np.ndarray, frame_dt: float) -> np.ndarray:
+    """Compute exact per-frame segment durations (in seconds) from contiguous aligner runs."""
+    n = len(frame_ph)
+    if n == 0:
+        return np.zeros(0, dtype=np.float32)
+    out = np.empty(n, dtype=np.float32)
+    start = 0
+    while start < n:
+        val = frame_ph[start]
+        end = start + 1
+        while end < n and frame_ph[end] == val:
+            end += 1
+        out[start:end] = max(1e-4, float(end - start) * frame_dt)
+        start = end
+    return out
+
+
+def _durations_from_phone_table(
+    frame_ph_len: int,
+    phone_dur_frames: Optional[np.ndarray],
+    phone_dur_s: Optional[np.ndarray],
+    frame_dt: float,
+) -> Optional[np.ndarray]:
+    if phone_dur_frames is None and phone_dur_s is None:
+        return None
+    if phone_dur_frames is not None:
+        d_frames = np.maximum(0, np.rint(np.asarray(phone_dur_frames, dtype=np.float64)).astype(np.int64))
+    else:
+        d_frames = np.maximum(
+            0, np.rint(np.asarray(phone_dur_s, dtype=np.float64) / max(frame_dt, 1e-8)).astype(np.int64)
+        )
+    if phone_dur_s is not None:
+        d_sec = np.maximum(1e-4, np.asarray(phone_dur_s, dtype=np.float32))
+    else:
+        d_sec = np.maximum(1e-4, d_frames.astype(np.float32) * frame_dt)
+    n_p = min(len(d_frames), len(d_sec))
+    if n_p <= 0:
+        return None
+    expanded = np.repeat(d_sec[:n_p], d_frames[:n_p]).astype(np.float32)
+    if len(expanded) == 0:
+        return None
+    if len(expanded) < frame_ph_len:
+        pad = np.full(frame_ph_len - len(expanded), float(expanded[-1]), dtype=np.float32)
+        expanded = np.concatenate([expanded, pad])
+    return expanded[:frame_ph_len]
+
+
+def _load_aligned_frame_targets(
+    ent: Dict[str, Any],
+    frame_dt: float,
+    require_aligned: bool = False,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Return `(frame_ph, frame_st, frame_dur_s)` when an entry carries real alignment.
+
+    Supports:
+      1. `frame_phoneme_ids_path` (`.npz` containing `frame_phoneme_ids` and optional
+         `frame_stress`, `frame_durations_s`, `frame_durations_frames`,
+         `phone_durations_s`, `phone_durations_frames`).
+      2. Inline `frame_phoneme_ids` (plus optional `frame_stress` and duration fields).
+      3. Inline `phone_durations_frames` / `phone_durations_s` paired with `phoneme_ids`/`phonemes`.
+
+    Raises `ValueError` when `require_aligned=True` and alignment is missing or invalid.
+    """
+    label = str(ent.get("uid") or ent.get("path") or ent.get("wav_path") or "<unknown>")
+    npz_raw = ent.get("frame_phoneme_ids_path")
+    if npz_raw:
+        npz_path = _resolve_entry_path(ent, str(npz_raw))
+        if not npz_path.is_file():
+            raise FileNotFoundError(
+                f"Alignment NPZ not found for entry {label}: {npz_path}"
+            )
+        with np.load(npz_path, allow_pickle=False) as z:
+            ph_key = None
+            for k in ("frame_phoneme_ids", "phoneme_ids_per_frame", "aligned_phoneme_ids"):
+                if k in z:
+                    ph_key = k
+                    break
+            if ph_key is None:
+                raise ValueError(
+                    f"Alignment NPZ {npz_path} for entry {label} missing 'frame_phoneme_ids'"
+                )
+            frame_ph = np.clip(
+                np.asarray(z[ph_key], dtype=np.int64).reshape(-1),
+                0,
+                DEFAULT_VOCAB_SIZE - 1,
+            )
+            if "frame_stress" in z:
+                frame_st = np.clip(
+                    np.asarray(z["frame_stress"], dtype=np.int64).reshape(-1),
+                    0,
+                    DEFAULT_N_STRESS - 1,
+                )
+            elif "word_stress" in z and len(z["word_stress"]) == len(frame_ph):
+                frame_st = np.clip(
+                    np.asarray(z["word_stress"], dtype=np.int64).reshape(-1),
+                    0,
+                    DEFAULT_N_STRESS - 1,
+                )
+            else:
+                frame_st = np.zeros(len(frame_ph), dtype=np.int64)
+
+            if len(frame_st) < len(frame_ph):
+                frame_st = np.pad(frame_st, (0, len(frame_ph) - len(frame_st)))
+            frame_st = frame_st[: len(frame_ph)]
+
+            frame_dur: Optional[np.ndarray] = None
+            if "frame_durations_s" in z:
+                frame_dur = np.maximum(1e-4, np.asarray(z["frame_durations_s"], dtype=np.float32).reshape(-1))
+            elif "frame_durations_frames" in z:
+                frame_dur = np.maximum(
+                    1e-4, np.asarray(z["frame_durations_frames"], dtype=np.float32).reshape(-1) * frame_dt
+                )
+            else:
+                pdf = z["phone_durations_frames"] if "phone_durations_frames" in z else ent.get("phone_durations_frames")
+                pds = z["phone_durations_s"] if "phone_durations_s" in z else ent.get("phone_durations_s")
+                frame_dur = _durations_from_phone_table(len(frame_ph), pdf, pds, frame_dt)
+            if frame_dur is None:
+                frame_dur = _expand_run_length_durations_s(frame_ph, frame_dt)
+            elif len(frame_dur) < len(frame_ph):
+                frame_dur = np.pad(
+                    frame_dur, (0, len(frame_ph) - len(frame_dur)), mode="constant", constant_values=frame_dt
+                )
+            frame_dur = frame_dur[: len(frame_ph)]
+        if len(frame_ph) == 0:
+            raise ValueError(f"Empty frame_phoneme_ids in {npz_path} for entry {label}")
+        return frame_ph, frame_st, frame_dur
+
+    inline_fph = ent.get("frame_phoneme_ids")
+    if inline_fph is not None and len(inline_fph) > 0:
+        frame_ph = np.clip(
+            np.asarray(inline_fph, dtype=np.int64).reshape(-1),
+            0,
+            DEFAULT_VOCAB_SIZE - 1,
+        )
+        raw_fst = ent.get("frame_stress")
+        if raw_fst is None:
+            raw_fst = ent.get("frame_word_stress")
+        if raw_fst is not None and len(raw_fst) > 0:
+            frame_st = np.clip(
+                np.asarray(raw_fst, dtype=np.int64).reshape(-1),
+                0,
+                DEFAULT_N_STRESS - 1,
+            )
+        else:
+            frame_st = np.zeros(len(frame_ph), dtype=np.int64)
+        if len(frame_st) < len(frame_ph):
+            frame_st = np.pad(frame_st, (0, len(frame_ph) - len(frame_st)))
+        frame_st = frame_st[: len(frame_ph)]
+
+        frame_dur = None
+        if ent.get("frame_durations_s") is not None and len(ent["frame_durations_s"]) > 0:
+            frame_dur = np.maximum(1e-4, np.asarray(ent["frame_durations_s"], dtype=np.float32).reshape(-1))
+        elif ent.get("frame_durations_frames") is not None and len(ent["frame_durations_frames"]) > 0:
+            frame_dur = np.maximum(
+                1e-4, np.asarray(ent["frame_durations_frames"], dtype=np.float32).reshape(-1) * frame_dt
+            )
+        else:
+            frame_dur = _durations_from_phone_table(
+                len(frame_ph),
+                ent.get("phone_durations_frames"),
+                ent.get("phone_durations_s"),
+                frame_dt,
+            )
+        if frame_dur is None:
+            frame_dur = _expand_run_length_durations_s(frame_ph, frame_dt)
+        elif len(frame_dur) < len(frame_ph):
+            frame_dur = np.pad(
+                frame_dur, (0, len(frame_ph) - len(frame_dur)), mode="constant", constant_values=frame_dt
+            )
+        frame_dur = frame_dur[: len(frame_ph)]
+        return frame_ph, frame_st, frame_dur
+
+    pdf = ent.get("phone_durations_frames")
+    pds = ent.get("phone_durations_s")
+    if (pdf is not None and len(pdf) > 0) or (pds is not None and len(pds) > 0):
+        ph, st = _encode_phonemes_and_stress(ent)
+        if len(ph) == 0:
+            raise ValueError(f"Entry {label} has phone durations but no phoneme sequence")
+        if pdf is not None and len(pdf) > 0:
+            d_frames = np.maximum(0, np.rint(np.asarray(pdf, dtype=np.float64)).astype(np.int64))
+        else:
+            d_frames = np.maximum(
+                0, np.rint(np.asarray(pds, dtype=np.float64) / max(frame_dt, 1e-8)).astype(np.int64)
+            )
+        if pds is not None and len(pds) > 0:
+            d_sec = np.maximum(1e-4, np.asarray(pds, dtype=np.float32))
+        else:
+            d_sec = np.maximum(1e-4, d_frames.astype(np.float32) * frame_dt)
+        n_p = min(len(ph), len(d_frames), len(d_sec))
+        if n_p <= 0 or int(np.sum(d_frames[:n_p])) <= 0:
+            raise ValueError(f"Entry {label} has invalid/empty phone durations")
+        st_use = st[:n_p] if len(st) >= n_p else np.pad(st, (0, n_p - len(st)))
+        frame_ph = np.repeat(ph[:n_p], d_frames[:n_p]).astype(np.int64)
+        frame_st = np.repeat(st_use[:n_p], d_frames[:n_p]).astype(np.int64)
+        frame_dur = np.repeat(d_sec[:n_p], d_frames[:n_p]).astype(np.float32)
+        return frame_ph, frame_st, frame_dur
+
+    if require_aligned:
+        raise ValueError(
+            f"Entry {label} lacks required alignment (--require-aligned): "
+            "expected 'frame_phoneme_ids_path', 'frame_phoneme_ids', "
+            "'phone_durations_frames', or 'phone_durations_s'."
+        )
+    return None
+
+
+def _resolve_speaker_emb(
+    ent: Dict[str, Any],
+    dim: int = DEFAULT_SPEAKER_DIM,
+    require_speaker_emb: bool = False,
+) -> np.ndarray:
+    """Resolve a real L2-normalized speaker embedding or fall back only when allowed."""
+    label = str(ent.get("uid") or ent.get("path") or ent.get("wav_path") or "<unknown>")
+    sp_arr: Optional[np.ndarray] = None
+    sp_raw = ent.get("speaker_emb")
+    sp_path_raw = ent.get("speaker_emb_path")
+    if sp_raw is not None and len(sp_raw) > 0:
+        sp_arr = np.asarray(sp_raw, dtype=np.float32).reshape(-1)
+    elif sp_path_raw:
+        sp_path = _resolve_entry_path(ent, str(sp_path_raw))
+        if not sp_path.is_file():
+            raise FileNotFoundError(
+                f"Speaker embedding file not found for entry {label}: {sp_path}"
+            )
+        if sp_path.suffix == ".npz":
+            with np.load(sp_path, allow_pickle=False) as z:
+                k = "speaker_emb" if "speaker_emb" in z else next(iter(z.files))
+                sp_arr = np.asarray(z[k], dtype=np.float32).reshape(-1)
+        else:
+            sp_arr = np.asarray(np.load(sp_path, allow_pickle=False), dtype=np.float32).reshape(-1)
+
+    if sp_arr is not None:
+        if not np.all(np.isfinite(sp_arr)):
+            raise ValueError(f"Non-finite speaker_emb for entry {label}")
+        nrm = float(np.linalg.norm(sp_arr))
+        if require_speaker_emb:
+            if sp_arr.size != dim:
+                raise ValueError(
+                    f"Entry {label} speaker_emb has dim={sp_arr.size}, expected {dim} (--require-speaker-emb)"
+                )
+            if nrm <= 1e-8:
+                raise ValueError(
+                    f"Entry {label} speaker_emb has zero norm (--require-speaker-emb)"
+                )
+        out = np.zeros(dim, dtype=np.float32)
+        n = min(dim, sp_arr.size)
+        out[:n] = sp_arr[:n] / max(nrm, 1e-8)
+        return out
+
+    if require_speaker_emb:
+        raise ValueError(
+            f"Entry {label} lacks required {dim}-d 'speaker_emb' (--require-speaker-emb); "
+            "refusing to fall back to a synthetic speaker-ID hash vector."
+        )
+    return _speaker_id_to_fallback_emb(str(ent.get("speaker_id") or ""), dim=dim)
+
+
+def validate_speech_entries(
+    entries: Sequence[Dict[str, Any]],
+    require_aligned: bool = False,
+    require_speaker_emb: bool = False,
+    frame_dt: float = float(HOP_LENGTH) / float(SAMPLE_RATE),
+) -> None:
+    """Fail fast before training starts if strict alignment/embedding contracts are violated."""
+    if not require_aligned and not require_speaker_emb:
+        return
+    for ent in entries:
+        if require_aligned:
+            _load_aligned_frame_targets(ent, frame_dt=frame_dt, require_aligned=True)
+        if require_speaker_emb:
+            _resolve_speaker_emb(ent, dim=DEFAULT_SPEAKER_DIM, require_speaker_emb=True)
+
+
 def _make_speech_manifest_batch_fn(
     entries: List[Dict[str, Any]],
     batch_size: int,
@@ -2653,6 +2965,8 @@ def _make_speech_manifest_batch_fn(
     rng: np.random.Generator,
     n_mels: int = DEFAULT_SPEECH_MELS,
     resample: bool = True,
+    require_aligned: bool = False,
+    require_speaker_emb: bool = False,
 ):
     mel_fn = MelSpectrogramTorch(n_mels=n_mels, sr=SAMPLE_RATE, hop_length=HOP_LENGTH)
     frame_dt = float(HOP_LENGTH) / float(SAMPLE_RATE)
@@ -2671,6 +2985,12 @@ def _make_speech_manifest_batch_fn(
 
         for b in range(batch_size):
             ent = entries[int(rng.integers(0, len(entries)))]
+            aligned = _load_aligned_frame_targets(
+                ent, frame_dt=frame_dt, require_aligned=require_aligned
+            )
+            sp = _resolve_speaker_emb(
+                ent, dim=DEFAULT_SPEAKER_DIM, require_speaker_emb=require_speaker_emb
+            )
             loaded = _read_entry_wav_f32(ent)
             if loaded is None:
                 continue
@@ -2681,25 +3001,65 @@ def _make_speech_manifest_batch_fn(
                 wav = resample_to_48k_np(wav, sr, SAMPLE_RATE)
             mel = mel_fn.extract_np(wav)
             f0 = extract_f0_yin_fast(wav)
-            L = min(crop_frames, mel.shape[1], len(f0))
-            if L <= 0:
-                continue
-            ph, st = _encode_phonemes_and_stress(ent)
-            if len(ph) > 0:
-                if len(ph) < L:
-                    align_idx = np.floor(np.arange(L, dtype=np.float64) * (len(ph) / float(L))).astype(np.int64)
-                    align_idx = np.clip(align_idx, 0, len(ph) - 1)
-                    b_ph[b, :L] = ph[align_idx]
-                    if len(st) == len(ph):
-                        b_st[b, :L] = st[align_idx]
-                    elif len(st) > 0:
-                        b_st[b, : min(L, len(st))] = np.clip(st[: min(L, len(st))], 0, DEFAULT_N_STRESS - 1)
+
+            if aligned is not None:
+                frame_ph, frame_st, frame_dur = aligned
+                T = min(mel.shape[1], len(f0), len(frame_ph))
+                if T <= 0:
+                    continue
+                if T > crop_frames:
+                    s = int(rng.integers(0, T - crop_frames + 1))
+                    L = crop_frames
                 else:
-                    b_ph[b, :L] = ph[:L]
-                    if len(st) > 0:
-                        b_st[b, : min(L, len(st))] = np.clip(st[: min(L, len(st))], 0, DEFAULT_N_STRESS - 1)
-            elif len(st) > 0:
-                b_st[b, : min(L, len(st))] = np.clip(st[: min(L, len(st))], 0, DEFAULT_N_STRESS - 1)
+                    s = 0
+                    L = T
+                e = s + L
+                b_ph[b, :L] = frame_ph[s:e]
+                b_st[b, :L] = frame_st[s:e]
+                b_du[b, :L] = np.clip(frame_dur[s:e], 1e-4, 2.0).astype(np.float32)
+                mel_win = mel[:, s:e]
+                f0_win = f0[s:e]
+            else:
+                T = min(mel.shape[1], len(f0))
+                if T <= 0:
+                    continue
+                if T > crop_frames:
+                    s = int(rng.integers(0, T - crop_frames + 1))
+                    L = crop_frames
+                else:
+                    s = 0
+                    L = T
+                e = s + L
+                mel_win = mel[:, s:e]
+                f0_win = f0[s:e]
+                ph, st = _encode_phonemes_and_stress(ent)
+                if len(ph) > 0:
+                    if len(ph) < L:
+                        align_idx = np.floor(np.arange(L, dtype=np.float64) * (len(ph) / float(L))).astype(np.int64)
+                        align_idx = np.clip(align_idx, 0, len(ph) - 1)
+                        b_ph[b, :L] = ph[align_idx]
+                        if len(st) == len(ph):
+                            b_st[b, :L] = st[align_idx]
+                        elif len(st) > 0:
+                            b_st[b, : min(L, len(st))] = np.clip(st[: min(L, len(st))], 0, DEFAULT_N_STRESS - 1)
+                    else:
+                        b_ph[b, :L] = ph[:L]
+                        if len(st) > 0:
+                            b_st[b, : min(L, len(st))] = np.clip(st[: min(L, len(st))], 0, DEFAULT_N_STRESS - 1)
+                elif len(st) > 0:
+                    b_st[b, : min(L, len(st))] = np.clip(st[: min(L, len(st))], 0, DEFAULT_N_STRESS - 1)
+
+                # Legacy unaligned fallback only (aligned entries always use real aligner durations)
+                frame_e_fb = mel_win.mean(axis=0)
+                e_min = float(np.min(frame_e_fb))
+                e_max = float(np.max(frame_e_fb))
+                e_norm = (frame_e_fb - e_min) / max(e_max - e_min, 1e-5)
+                if len(ph) > 0:
+                    avg_dur = float(np.clip((L * frame_dt) / float(len(ph)), 0.015, 0.16))
+                else:
+                    avg_dur = frame_dt * 2.0
+                weights = 0.6 + 0.8 * e_norm
+                b_du[b, :L] = np.clip(avg_dur * weights, 0.005, 0.25).astype(np.float32)
 
             b_sk[b] = _infer_sentence_kind_id(ent)
             em_raw = ent.get("emotion_vec")
@@ -2708,32 +3068,13 @@ def _make_speech_manifest_batch_fn(
             else:
                 em = _emotion_to_vec(str(ent.get("emotion") or ""), ent.get("nonverbal_tags"))
             b_em[b, : min(DEFAULT_EMOTION_DIM, len(em))] = em[:DEFAULT_EMOTION_DIM]
+            b_sp[b] = sp
 
-            sp_raw = ent.get("speaker_emb")
-            if sp_raw is not None and len(sp_raw) > 0:
-                sp = np.asarray(sp_raw, dtype=np.float32)
-            else:
-                sp = _speaker_id_to_fallback_emb(str(ent.get("speaker_id") or ""))
-            nrm = max(float(np.linalg.norm(sp)), 1e-8)
-            b_sp[b, : min(DEFAULT_SPEAKER_DIM, len(sp))] = sp[:DEFAULT_SPEAKER_DIM] / nrm
-
-            b_ml[b, :, :L] = mel[:, :L]
-            vuv = (f0[:L] > 40.0).astype(np.float32)
+            b_ml[b, :, :L] = mel_win
+            vuv = (f0_win > 40.0).astype(np.float32)
             b_vv[b, :L] = vuv
-            b_f0[b, :L] = np.where(vuv > 0.5, np.log(np.maximum(f0[:L], 40.0)), 0.0)
-            frame_e = mel[:, :L].mean(axis=0)
-            b_en[b, :L] = frame_e
-
-            # Non-degenerate energy-weighted frame durations
-            e_min = float(np.min(frame_e))
-            e_max = float(np.max(frame_e))
-            e_norm = (frame_e - e_min) / max(e_max - e_min, 1e-5)
-            if len(ph) > 0:
-                avg_dur = float(np.clip((L * frame_dt) / float(len(ph)), 0.015, 0.16))
-            else:
-                avg_dur = frame_dt * 2.0
-            weights = 0.6 + 0.8 * e_norm
-            b_du[b, :L] = np.clip(avg_dur * weights, 0.005, 0.25).astype(np.float32)
+            b_f0[b, :L] = np.where(vuv > 0.5, np.log(np.maximum(f0_win, 40.0)), 0.0)
+            b_en[b, :L] = mel_win.mean(axis=0)
 
         return (
             torch.from_numpy(b_ph),
@@ -2913,7 +3254,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     # Model / Training hyperparams
-    p.add_argument("--n-mels", type=int, default=DEFAULT_SPEECH_MELS, choices=[80, 128])
+    p.add_argument("--n-mels", type=int, default=DEFAULT_UNIFIED_MELS, choices=[80, 128])
+    p.add_argument(
+        "--prosody-only",
+        action="store_true",
+        help="Train VOXSPK01 on duration/log_f0/vuv/energy only (sets default --mel-loss-weight 0.0)",
+    )
+    p.add_argument(
+        "--mel-loss-weight",
+        type=float,
+        default=None,
+        help="Weight on VOXSPK01 L1 mel loss (default: 0.0 if --prosody-only, else 10.0)",
+    )
+    p.add_argument(
+        "--require-aligned",
+        action="store_true",
+        help="Fail fast if any speech entry lacks frame_phoneme_ids_path / inline frame alignment / phone durations",
+    )
+    p.add_argument(
+        "--require-speaker-emb",
+        action="store_true",
+        help="Fail fast if any speech entry lacks a real 256-d speaker_emb (never fall back to ID hash)",
+    )
     p.add_argument("--steps", type=int, default=4000)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--crop-frames", type=int, default=96)
@@ -2975,11 +3337,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise ValueError("--speech-dirs or --shard-manifest is required for --mode speaker")
             data = _merge_speaker_datasets(parts)
 
+            n_fft, fmin, fmax = _get_mel_spec_params(args.n_mels)
+            print(
+                f"[config] mode=speaker n_mels={args.n_mels} n_fft={n_fft} "
+                f"fmin={fmin} fmax={fmax} hop={HOP_LENGTH} sr={SAMPLE_RATE}",
+                flush=True,
+            )
             init_bin = args.init_bin or (
                 str(resume_path) if resume_path is not None and resume_path.suffix == ".bin" else ""
             )
             if init_bin:
                 enc = load_ursspk01_bin(init_bin, device=device)
+                if enc.n_mels != args.n_mels:
+                    raise ValueError(
+                        f"URSSPK01 init binary n_mels={enc.n_mels} mismatches --n-mels={args.n_mels}"
+                    )
             else:
                 enc = EcapaTinyTorch(n_mels=args.n_mels).to(device)
             aam = AAMSoftmaxLossTorch(enc.emb_dim, max(2, int(data["num_speakers"]))).to(device)
@@ -3030,11 +3402,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not speech_entries:
                 raise RuntimeError("No training entries left after filtering exclusions")
 
+            eff_mel_w = (
+                float(args.mel_loss_weight)
+                if args.mel_loss_weight is not None
+                else (0.0 if args.prosody_only else 10.0)
+            )
+            n_fft, fmin, fmax = _get_mel_spec_params(args.n_mels)
+            print(
+                f"[config] mode=speech n_mels={args.n_mels} n_fft={n_fft} "
+                f"fmin={fmin} fmax={fmax} hop={HOP_LENGTH} sr={SAMPLE_RATE} "
+                f"prosody_only={bool(args.prosody_only)} mel_loss_weight={eff_mel_w:.2f} "
+                f"require_aligned={bool(args.require_aligned)} "
+                f"require_speaker_emb={bool(args.require_speaker_emb)}",
+                flush=True,
+            )
+            validate_speech_entries(
+                speech_entries,
+                require_aligned=bool(args.require_aligned),
+                require_speaker_emb=bool(args.require_speaker_emb),
+            )
+
             init_bin = args.init_bin or (
                 str(resume_path) if resume_path is not None and resume_path.suffix == ".bin" else ""
             )
             if init_bin:
                 sp_model = load_voxspk01_bin(init_bin, device=device)
+                if sp_model.n_mels != args.n_mels:
+                    raise ValueError(
+                        f"VOXSPK01 init binary n_mels={sp_model.n_mels} mismatches --n-mels={args.n_mels}"
+                    )
             else:
                 sp_model = VoxSpeechProsodyTorch(n_mels=args.n_mels).to(device)
 
@@ -3048,6 +3444,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     rng,
                     n_mels=args.n_mels,
                     resample=bool(args.allow_sr_resample),
+                    require_aligned=bool(args.require_aligned),
+                    require_speaker_emb=bool(args.require_speaker_emb),
                 ),
                 steps=args.steps,
                 lr=args.lr_speech,
@@ -3057,6 +3455,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 use_bf16=bool(args.bf16),
                 resume_ckpt=resume_path if (resume_path and resume_path.suffix in (".pt", ".pth")) else None,
                 save_ckpt_path=out_dir / f"{Path(out_name).stem}.pt" if resume_path else None,
+                mel_loss_weight=eff_mel_w,
+                prosody_only=bool(args.prosody_only),
             )
             reports.append(rep)
 

@@ -81,11 +81,46 @@ class TestColabFetchCinemaSpeech(unittest.TestCase):
         payload = json.loads(res.stdout[res.stdout.index("{") :])
         tiers = {item["license_tier"] for item in payload["sources"]}
         self.assertEqual(tiers, {"PUBLIC_OK"})
+        selected_keys = {item["key"] for item in payload["sources"]}
+        self.assertNotIn("archive_otr", selected_keys)
+        self.assertNotIn("archive_noir", selected_keys)
+        for approved in ("vctk", "libritts_r", "lj_speech", "nonverbal_tts", "archive_librivox"):
+            self.assertIn(approved, selected_keys)
 
-        bad = run_cli("--dry-run", "--public-only", "--sources", "expresso")
-        self.assertEqual(bad.returncode, 2, msg=f"stdout={bad.stdout}\nstderr={bad.stderr}")
-        self.assertIn("REFUSED", bad.stderr)
-        self.assertIn("RESEARCH_LOCAL_ONLY", bad.stderr)
+        for key in ("archive_otr", "archive_noir"):
+            spec = fetcher.SOURCE_REGISTRY[key]
+            self.assertEqual(spec.license_tier, "RESEARCH_LOCAL_ONLY")
+            self.assertEqual(spec.license_spdx, "Archival-Verify-PD")
+
+        for blocked in ("expresso", "archive_otr", "archive_noir"):
+            with self.subTest(blocked=blocked):
+                bad = run_cli("--dry-run", "--public-only", "--sources", blocked)
+                self.assertEqual(bad.returncode, 2, msg=f"stdout={bad.stdout}\nstderr={bad.stderr}")
+                self.assertIn("REFUSED", bad.stderr)
+                self.assertIn("RESEARCH_LOCAL_ONLY", bad.stderr)
+
+        approved_csv = "vctk,libritts_r,lj_speech,nonverbal_tts,archive_librivox"
+        ok = run_cli("--public-only", "--sources", approved_csv, "--dry-run")
+        self.assertEqual(ok.returncode, 0, msg=f"stdout={ok.stdout}\nstderr={ok.stderr}")
+        ok_payload = json.loads(ok.stdout[ok.stdout.index("{") :])
+        ok_keys = [item["key"] for item in ok_payload["sources"]]
+        self.assertEqual(
+            ok_keys,
+            ["vctk", "libritts_r", "lj_speech", "nonverbal_tts", "archive_librivox"],
+        )
+        self.assertEqual({item["license_tier"] for item in ok_payload["sources"]}, {"PUBLIC_OK"})
+        forbidden = {
+            "expresso",
+            "ravdess",
+            "gtsinger",
+            "iscslp_movie_en1",
+            "expressive_speech",
+            "archive_otr",
+            "archive_noir",
+            "voice_acting_pipeline",
+            "story_tts",
+        }
+        self.assertTrue(forbidden.isdisjoint(ok_keys))
 
     def test_self_test_passes(self) -> None:
         res = run_cli("--self-test")
