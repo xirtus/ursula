@@ -3565,6 +3565,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "hardware latency benchmark (run with cargo test --release -- --ignored)"]
     fn bench_16_voices_concurrent_single_core() {
         let wp = Path::new(REAL_WAVEHAX_PATH);
         let mp = Path::new(REAL_MAPPER_PATH);
