@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Ursula Cinema Matrix Review</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg-0: #050811;
+  --bg-1: #0b1222;
+  --glass: rgba(15, 23, 42, 0.62);
+  --glass-strong: rgba(17, 27, 48, 0.78);
+  --border: rgba(148, 163, 184, 0.18);
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --cyan: #38bdf8;
+  --emerald: #34d399;
+  --amber: #fbbf24;
+  --rose: #fb7185;
+  --violet: #a78bfa;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: var(--sans);
+  color: var(--text);
+  background:
+    radial-gradient(900px 520px at 10% -5%, rgba(56, 189, 248, 0.16), transparent 60%),
+    radial-gradient(760px 480px at 90% 8%, rgba(167, 139, 250, 0.14), transparent 58%),
+    radial-gradient(640px 420px at 50% 100%, rgba(52, 211, 153, 0.10), transparent 65%),
+    linear-gradient(180deg, var(--bg-0), var(--bg-1));
+  line-height: 1.5;
+}
+.container {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 28px 22px 60px;
+}
+.glass {
+  background: var(--glass);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.36);
+}
+header.hero {
+  padding: 26px 28px;
+  margin-bottom: 22px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 18px;
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.84), rgba(17, 27, 48, 0.66));
+}
+.hero h1 {
+  margin: 0 0 6px;
+  font-size: clamp(1.4rem, 2.5vw, 2rem);
+  letter-spacing: -0.02em;
+}
+.hero .subtitle {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+.mono { font-family: var(--mono); }
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 14px;
+  margin-bottom: 22px;
+}
+.kpi {
+  padding: 16px 18px;
+}
+.kpi .label {
+  color: var(--muted);
+  font-size: 0.76rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+.kpi .value {
+  margin-top: 6px;
+  font-size: 1.45rem;
+  font-weight: 700;
+  font-family: var(--mono);
+}
+.kpi .hint {
+  margin-top: 4px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+section.panel {
+  padding: 20px 22px;
+  margin-bottom: 20px;
+}
+section.panel h2 {
+  margin: 0 0 14px;
+  font-size: 1.08rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 16px;
+}
+.subcard {
+  background: var(--glass-strong);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+.subcard h3 {
+  margin: 0 0 10px;
+  font-size: 0.93rem;
+  color: #f1f5f9;
+}
+.table-wrap {
+  overflow-x: auto;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+}
+th, td {
+  text-align: left;
+  padding: 10px 10px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+  vertical-align: top;
+}
+th {
+  color: var(--muted);
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+tr:last-child td { border-bottom: none; }
+.badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  font-family: var(--mono);
+  letter-spacing: 0.03em;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.badge-pass { background: rgba(52, 211, 153, 0.14); color: #6ee7b7; border-color: rgba(52, 211, 153, 0.36); }
+.badge-warn { background: rgba(251, 191, 36, 0.14); color: #fde68a; border-color: rgba(251, 191, 36, 0.36); }
+.badge-fail { background: rgba(251, 113, 133, 0.16); color: #fda4af; border-color: rgba(251, 113, 133, 0.42); }
+.badge-info { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.34); }
+.badge-neutral { background: rgba(148, 163, 184, 0.12); color: #cbd5e1; border-color: rgba(148, 163, 184, 0.25); }
+.badge-stack { display: flex; flex-wrap: wrap; gap: 5px; }
+.chart-svg { width: 100%; height: auto; display: block; }
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin-top: 8px;
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.legend-item i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.audio-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 14px;
+}
+.audio-card {
+  background: var(--glass-strong);
+  border: 1px solid rgba(148, 163, 184, 0.15);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+.audio-card .title {
+  font-family: var(--mono);
+  font-size: 0.83rem;
+  word-break: break-all;
+  margin-bottom: 4px;
+}
+.audio-card .meta {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-family: var(--mono);
+  margin-bottom: 8px;
+}
+audio {
+  width: 100%;
+  height: 36px;
+  border-radius: 8px;
+}
+.empty-state {
+  padding: 18px;
+  border: 1px dashed rgba(148, 163, 184, 0.28);
+  border-radius: 10px;
+  color: var(--muted);
+  font-size: 0.86rem;
+  text-align: center;
+}
+footer {
+  margin-top: 26px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-family: var(--mono);
+}
+@media print {
+  body { background: #0b1222; }
+  .glass { backdrop-filter: none; box-shadow: none; }
+}
+</style>
+</head>
+<body>
+<div class="container">
+  <header class="hero glass">
+    <div>
+      <h1>Ursula Cinema Matrix — Standalone Review</h1>
+      <p class="subtitle">Zero-CDN dark-glass audit · models dir: <span class="mono">/Users/xmacbookm5/Downloads/ursula_voice_matrix</span> · generated 2026-12-27 08:36 UTC</p>
+    </div>
+    <div><span class="badge badge-fail">GATE: FAIL</span></div>
+  </header>
+
+  <div class="kpi-grid">
+    <div class="kpi glass">
+      <div class="label">Models Scanned</div>
+      <div class="value">4</div>
+      <div class="hint">2 passed · 1 failed</div>
+    </div>
+    <div class="kpi glass">
+      <div class="label">SHA-256 Verified</div>
+      <div class="value">4/4</div>
+      <div class="hint">footer or .sha256 sidecar</div>
+    </div>
+    <div class="kpi glass">
+      <div class="label">Exact Binary Size</div>
+      <div class="value">2/2</div>
+      <div class="hint">locked URSSPK01/VOXSPK01/VOXVOC02</div>
+    </div>
+    <div class="kpi glass">
+      <div class="label">VOXSPK01 Causality</div>
+      <div class="value"><span class="badge badge-info">RF=85f</span></div>
+      <div class="hint">left-padded ConvNeXt</div>
+    </div>
+    <div class="kpi glass">
+      <div class="label">Fetch Corpus</div>
+      <div class="value">—</div>
+      <div class="hint">no fetch summary</div>
+    </div>
+    <div class="kpi glass">
+      <div class="label">Oracle Gate</div>
+      <div class="value">—</div>
+      <div class="hint">4 WAV audition asset(s)</div>
+    </div>
+  </div>
+
+  <section class="panel glass">
+    <h2><span>1. Binary Integrity, SHA-256 &amp; Causality Checks</span><span class="badge badge-info">4 artifacts</span></h2>
+    <div class="table-wrap"><table><thead><tr><th>Binary</th><th>Status</th><th>Size Check</th><th>SHA-256 Verification</th><th>Causality</th><th>Header Details</th></tr></thead><tbody><tr><td><strong class="mono">ursula_ecapa_tiny.bin</strong><div style="margin-top:4px"><span class="badge badge-info">URSSPK01</span></div></td><td><span class="badge badge-pass">PASS</span></td><td class="mono">3,269,176 B<div style="color:var(--muted);font-size:0.74rem">3.12 MiB</div><div style="margin-top:3px"><span class="badge badge-pass">EXACT</span></div></td><td><div class="badge-stack"><span class="badge badge-pass">FOOTER OK</span><span class="badge badge-pass">SIDECAR OK</span></div><div class="mono" style="font-size:0.72rem;color:var(--muted);margin-top:4px" title="dd141eb848fc953576b4abddee65fd38b53dc2e6f80ac94b13c36daa1861cd3f">dd141eb848fc…1861cd3f</div></td><td><span style="color:var(--muted)">—</span></td><td><div class="mono" style="font-size:0.77rem">mels=80, ch=256, mfa=512, emb=256</div></td></tr><tr><td><strong class="mono">ursula_speech_flow_128_v1_20pass.bin</strong><div style="margin-top:4px"><span class="badge badge-info">SPKFLOW1</span></div></td><td><span class="badge badge-warn">WARN</span></td><td class="mono">10,637,344 B<div style="color:var(--muted);font-size:0.74rem">10.14 MiB</div><div style="margin-top:3px"><span class="badge badge-neutral">CUSTOM</span></div></td><td><div class="badge-stack"><span class="badge badge-pass">FOOTER OK</span><span class="badge badge-pass">SIDECAR OK</span></div><div class="mono" style="font-size:0.72rem;color:var(--muted);margin-top:4px" title="31b21e2b3a213bc55c4fef25a676441d3f6e848ec643814c450c8e1e7fbeffba">31b21e2b3a21…7fbeffba</div></td><td><span style="color:var(--muted)">—</span></td><td><div class="mono" style="font-size:0.77rem">unrecognized or legacy format</div></td></tr><tr><td><strong class="mono">ursula_voxspeech_prosody_128.bin</strong><div style="margin-top:4px"><span class="badge badge-info">VOXSPK01</span></div></td><td><span class="badge badge-pass">PASS</span></td><td class="mono">5,025,376 B<div style="color:var(--muted);font-size:0.74rem">4.79 MiB</div><div style="margin-top:3px"><span class="badge badge-pass">EXACT</span></div></td><td><div class="badge-stack"><span class="badge badge-pass">FOOTER OK</span><span class="badge badge-pass">SIDECAR OK</span></div><div class="mono" style="font-size:0.72rem;color:var(--muted);margin-top:4px" title="c1642974c2a4cb584a5a7d055cc2a872bfbe300b9074fa67773b45d98b84fb6c">c1642974c2a4…8b84fb6c</div></td><td><span class="badge badge-info">left-pad causal</span><div class="mono" style="font-size:0.74rem;color:var(--muted);margin-top:3px">85f (425 ms)</div></td><td><div class="mono" style="font-size:0.77rem">vocab=42, dim=256, hid=768, blk=6, k=7, mels=128, spk=256</div></td></tr><tr><td><strong class="mono">ursula_voxvoc03_uni_clean_48k.bin</strong><div style="margin-top:4px"><span class="badge badge-info">VOXVOC02</span></div></td><td><span class="badge badge-fail">FAIL</span></td><td class="mono">43,189,328 B<div style="color:var(--muted);font-size:0.74rem">41.19 MiB</div><div style="margin-top:3px"><span class="badge badge-neutral">CUSTOM</span></div></td><td><div class="badge-stack"><span class="badge badge-fail">FOOTER FAIL</span><span class="badge badge-pass">SIDECAR OK</span></div><div class="mono" style="font-size:0.72rem;color:var(--muted);margin-top:4px" title="483889055cb0ae7b6d8b6c944969a6438cd8e2fb415943cf4cb86787ea95712c">483889055cb0…ea95712c</div></td><td><span style="color:var(--muted)">—</span></td><td><div class="mono" style="font-size:0.77rem">sr=128, hop=512, n_fft=1536, mels=12</div><div style="margin-top:4px" class="badge-stack"><span class="badge badge-info">none</span></div></td></tr></tbody></table></div>
+  </section>
+
+  <section class="panel glass">
+    <h2><span>2. Corpus Source &amp; Channel Distribution</span><span class="badge badge-pass">Acoustic Firewall</span></h2>
+    <div class="empty-state">Pass --fetch-summary &lt;summary.json|speech_manifest.jsonl&gt; to render source/channel charts.</div>
+  </section>
+
+  <section class="panel glass">
+    <h2><span>3. Training Loss Curves</span><span class="badge badge-info">5 report(s)</span></h2>
+    <div class="grid-2"><div class="subcard"><h3 class="mono">align_report.json</h3><div class="meta-row"><span class="badge badge-info">unknown</span></div><div class="empty-state">No numeric loss curve series found in report JSON.</div></div><div class="subcard"><h3 class="mono">heldout_audit_report.json</h3><div class="meta-row"><span class="badge badge-info">unknown</span></div><div class="empty-state">No numeric loss curve series found in report JSON.</div></div><div class="subcard"><h3 class="mono">ursula_uni_speech_cuda_speaker_report.json</h3><div class="meta-row"><span class="badge badge-info">unknown</span></div><div class="empty-state">No numeric loss curve series found in report JSON.</div></div><div class="subcard"><h3 class="mono">ursula_uni_speech_cuda_speech_report.json</h3><div class="meta-row"><span class="badge badge-info">unknown</span></div><div class="empty-state">No numeric loss curve series found in report JSON.</div></div><div class="subcard"><h3 class="mono">ursula_voxvoc03_uni_clean_48k_report.json</h3><div class="meta-row"><span class="badge badge-info">ursula.voxvoc03_128_gan_report/1.0</span><span class="badge badge-neutral">cuda</span><span class="badge badge-neutral">steps=2500</span><span class="badge badge-pass">best@2500</span><span class="badge badge-pass">score=1.4927</span><span class="badge badge-neutral">time=44.0 m</span></div><svg class="chart-svg" viewBox="0 0 640 220" role="img" aria-label="ursula_voxvoc03_uni_clean_48k_report.json">
+<rect x="58" y="16" width="564" height="172" rx="6" fill="rgba(15,23,42,0.55)" stroke="rgba(148,163,184,0.18)" />
+<line x1="58" y1="188.0" x2="622" y2="188.0" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3,4" />
+<text x="50" y="192.0" text-anchor="end" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">0.663</text>
+<line x1="58" y1="145.0" x2="622" y2="145.0" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3,4" />
+<text x="50" y="149.0" text-anchor="end" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">2.551</text>
+<line x1="58" y1="102.0" x2="622" y2="102.0" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3,4" />
+<text x="50" y="106.0" text-anchor="end" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">4.439</text>
+<line x1="58" y1="59.0" x2="622" y2="59.0" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3,4" />
+<text x="50" y="63.0" text-anchor="end" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">6.327</text>
+<line x1="58" y1="16.0" x2="622" y2="16.0" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3,4" />
+<text x="50" y="20.0" text-anchor="end" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">8.215</text>
+<text x="58.0" y="210" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">0</text>
+<text x="340.0" y="210" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">1,250</text>
+<text x="622.0" y="210" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace,SFMono-Regular,monospace">2,500</text>
+<polyline fill="none" stroke="#38bdf8" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round" points="58.0,81.3 170.8,151.3 283.6,172.8 396.4,175.1 509.2,175.9 622.0,176.1" />
+<circle cx="58.0" cy="81.3" r="2.8" fill="#38bdf8"><title>mr_stft @ step 0: 5.3483</title></circle>
+<circle cx="170.8" cy="151.3" r="2.8" fill="#38bdf8"><title>mr_stft @ step 500: 2.2733</title></circle>
+<circle cx="283.6" cy="172.8" r="2.8" fill="#38bdf8"><title>mr_stft @ step 1000: 1.3322</title></circle>
+<circle cx="396.4" cy="175.1" r="2.8" fill="#38bdf8"><title>mr_stft @ step 1500: 1.2291</title></circle>
+<circle cx="509.2" cy="175.9" r="2.8" fill="#38bdf8"><title>mr_stft @ step 2000: 1.1942</title></circle>
+<circle cx="622.0" cy="176.1" r="2.8" fill="#38bdf8"><title>mr_stft @ step 2500: 1.1836</title></circle>
+<polyline fill="none" stroke="#34d399" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round" points="58.0,27.9 170.8,128.4 283.6,163.9 396.4,167.5 509.2,168.7 622.0,169.1" />
+<circle cx="58.0" cy="27.9" r="2.8" fill="#34d399"><title>composite_score @ step 0: 7.6937</title></circle>
+<circle cx="170.8" cy="128.4" r="2.8" fill="#34d399"><title>composite_score @ step 500: 3.278</title></circle>
+<circle cx="283.6" cy="163.9" r="2.8" fill="#34d399"><title>composite_score @ step 1000: 1.7228</title></circle>
+<circle cx="396.4" cy="167.5" r="2.8" fill="#34d399"><title>composite_score @ step 1500: 1.5635</title></circle>
+<circle cx="509.2" cy="168.7" r="2.8" fill="#34d399"><title>composite_score @ step 2000: 1.51</title></circle>
+<circle cx="622.0" cy="169.1" r="2.8" fill="#34d399"><title>composite_score @ step 2500: 1.4927</title></circle>
+</svg><div class="legend"><span class="legend-item"><i style="background:#38bdf8"></i>mr_stft: <strong>1.1836</strong></span><span class="legend-item"><i style="background:#34d399"></i>composite_score: <strong>1.4927</strong></span></div></div></div>
+  </section>
+
+  <section class="panel glass">
+    <h2><span>4. Perceptual Oracle Audit</span></h2>
+    <div class="empty-state">Pass --oracle-json &lt;oracle_matrix_v1.json&gt; to display perceptual &amp; continuity audit results.</div>
+  </section>
+
+  <section class="panel glass">
+    <h2><span>5. Audio Audition Gallery (<code>assets/</code>)</span><span class="badge badge-neutral">4 WAV file(s) from /Users/xmacbookm5/Projects/ursula/docs/amok/ursula-speak-pure-rust/assets</span></h2>
+    <div class="audio-grid"><div class="audio-card"><div class="title">rust_speak_ask_8step.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.23 s · 209.6 KiB</div><audio controls preload="metadata" src="assets/rust_speak_ask_8step.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/rust_speak_ask_8step.wav</div></div><div class="audio-card"><div class="title">rust_speak_kg_ask_8step.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.09 s · 196.0 KiB</div><audio controls preload="metadata" src="assets/rust_speak_kg_ask_8step.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/rust_speak_kg_ask_8step.wav</div></div><div class="audio-card"><div class="title">rust_speak_kg_spoons_rk2.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.73 s · 256.0 KiB</div><audio controls preload="metadata" src="assets/rust_speak_kg_spoons_rk2.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/rust_speak_kg_spoons_rk2.wav</div></div><div class="audio-card"><div class="title">rust_speak_spoons_rk2.wav</div><div class="meta">PCM16 · 48,000 Hz · 1 ch · 2.42 s · 227.4 KiB</div><audio controls preload="metadata" src="assets/rust_speak_spoons_rk2.wav"></audio><div style="margin-top:5px;font-size:0.7rem;color:var(--muted)" class="mono">assets/rust_speak_spoons_rk2.wav</div></div></div>
+  </section>
+
+  <footer>Generated by scripts/render_cinema_matrix_report.py · stdlib Python only · zero external CDNs</footer>
+</div>
+</body>
+</html>

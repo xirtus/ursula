@@ -28,6 +28,9 @@ use std::process;
 use std::time::Instant;
 
 use ursula_engine::bench::{run_bench_from_paths, BenchConfig};
+use ursula_engine::causal_wavehax::{
+    load_default_v15_paths, LiveMidiVoiceV15, HOP as CAUSAL_HOP,
+};
 use ursula_engine::expression::{generate_note_f0_curve_seeded, track_seed, SplitMix64};
 use ursula_engine::f16::{read_f32_vec, write_f32_slice};
 use ursula_engine::flow::{
@@ -39,20 +42,23 @@ use ursula_engine::flow2::{
     MorphControl, VoxFlow2Model, VOXFLOW2_MAGIC,
 };
 use ursula_engine::g2p::{
-    is_pause_id, lyric_to_phonemes_lang, phonemes_to_ursula_ids, G2pOverrides, PH_BR, PH_SIL,
+    is_pause_id, lyric_to_phonemes_lang, phonemes_to_ursula_ids, word_to_phonemes,
+    word_to_syllables, G2pOverrides, PH_BR, PH_SIL,
 };
 use ursula_engine::json::{self, Value as JsonValue};
 use ursula_engine::mcp::run_mcp_stdio;
+use ursula_engine::melody_composer::{compose_melody, fnv1a_seed, MelodyRequest, VocalRange};
 use ursula_engine::midi::{
     parse_midi_file, score_from_midi_and_lyrics, summary_to_json, write_midi_bytes, MidiNote,
 };
+use ursula_engine::npc_markup::{parse_npc_script, NonVerbalCue, NpcSegmentKind, NpcTelemetry};
 use ursula_engine::nsf::{VoxNsfModel, VOXNSF01_MAGIC};
 use ursula_engine::oscore::{
     is_vowel, midi_to_hz as midi_to_hz_f64, note_name_to_midi, parse_oscore_bytes, plan_timeline,
     ArenaScratch, ArticulationTable, Score, Track, DEFAULT_TAIL_SEC, PREROLL_SEC,
 };
 use ursula_engine::osing::{
-    self, crc32, inflate_rfc1951, parse_zip, OsingArchive, DEFAULT_MAX_MEMBER_BYTES,
+    self, crc32, inflate_rfc1951, parse_zip, sha256_hex, OsingArchive, DEFAULT_MAX_MEMBER_BYTES,
     MANIFEST_NAME, VOICE_CONFIG_NAME, ZIP_METHOD_DEFLATED, ZIP_METHOD_STORED,
 };
 use ursula_engine::physics::{apply_physics_sculpt_with_stats, PhysicsSculptParams};
@@ -61,15 +67,23 @@ use ursula_engine::presets::{
     compile_prompt_to_sliders, PresetVault, SliderState,
 };
 use ursula_engine::shell::{clone_shell_from_wav, load_shell};
+use ursula_engine::speak;
+use ursula_engine::speech_prosody::{
+    plan_speech_phrase, synthesize_nonverbal_pcm, NonVerbalType, SpeechProsodyConfig,
+};
 use ursula_engine::svc::{convert_audio_svc, SvcOptions};
 use ursula_engine::synth_dsp::{synth_track_dsp, DspDefaults, DspNote, DspProfile, DspTrackParams};
 use ursula_engine::verify::{verify_wav_file, VerifyConfig, VerifyNote};
 use ursula_engine::vocos::{
     VocoderCarrierMode, VoxVocosModel, FLAG_PHASE_MOD_NOISE, VOXVOC01_MAGIC, VOXVOC02_MAGIC,
 };
+use ursula_engine::voice_dna::{
+    extract_viseme_timeline_from_pcm, extract_voice_dna_from_pcm, visemes_to_json, VisemeFrame,
+    VoiceDNA,
+};
 use ursula_engine::wav::{
-    read_wav_all, write_wav_format, write_wav_mono, write_wav_mono_format, write_wav_stereo_format,
-    WavFormat,
+    normalize_peak_safe, read_wav_all, read_wav_mono, write_wav_format, write_wav_mono,
+    write_wav_mono_format, write_wav_stereo_format, WavFormat,
 };
 
 enum AcousticModel {
@@ -601,8 +615,16 @@ fn print_usage() {
                Parse a Standard MIDI File (SMF 0/1) and emit tempo, track count, duration, and melody notes.\n\
            ursula svc <in.wav> <vox_vocoder.bin> <out.wav> [--pitch-shift ST] [--formant-shift ST] [--carrier default|flat|lf|brass|bowed|reed] [--phase-mod-noise] [--physics PRESET] [--shell FILE] [--prompt TEXT] [--seed N] [--wav-format pcm16|pcm24|f32] [--json]\n\
                Zero-sample Hum-to-Sing / Voice-to-Voice / Hum-to-Instrument transfer via VOXVOC02.\n\
+           ursula npc <flow2.bin> <vocos.bin> <voice> \"<script>\" <out.wav> [--seed N] [--visemes-out path.json] [--dna path.dna] [--mood tavern] [--bpm 96] [--json]\n\
+               Render Skyrim-style NPC script (Mode::Speak default, explicit ♪ sing ♪, [sigh]/[laugh]/[whisper]/[shout]) + Foreplay 0..=14 visemes.\n\
+           ursula speak --text \"<text>\" --out <out.wav> --prosody-bin <c3.bin> --flow-bin <flow.bin> --vocoder-bin <voc.bin> [--ref <wav>] [--sounds <csv>] [--speaker-bin <c1.bin>] [--default-speaker] [--speaking-rate 1.0] [--ode-steps 8] [--solver euler|rk2] [--cfg-scale 1.0] [--seed 42] [--emotion neutral] [--flags 0] [--ref-f0-hz HZ] [--json]\n\
+               Offline 48 kHz talking-voice CLI chaining URSSPK01 (C1) + VOXSPK01 (C3) + SPKFLOW1 (Flow) + VOXVOC (Vocoder).\n\
+           ursula voice-dna <in.wav> <out.dna> [--name label] [--json]\n\
+               Extract a SHA-256-sealed URSDNA1 VoiceDNA identity binary from a reference WAV.\n\
+           ursula causal-npc [--wavehax path.mvx1] [--mapper path.mvx1] [--voices 16] [--frames 120] [--out-wav path.wav] [--json]\n\
+               Benchmark N concurrent real-time Causal Wavehax v1.5 NPC voices (5.0 ms frames) with optional voice-0 WAV output.\n\
            ursula --mcp | ursula mcp\n\
-               Start the built-in zero-dependency JSON-RPC 2.0 MCP stdio server (7 live Ursula tools).\n\
+               Start the built-in zero-dependency JSON-RPC 2.0 MCP stdio server (10 live Ursula tools).\n\
          \n\
          LEGACY USAGE:\n\
            ursula sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> \"<lyrics>\" <midi_csv> <out.wav> [OPTIONS]\n\
@@ -3106,7 +3128,7 @@ fn resolve_cli_synth_controls(
                 tension: tension_arg.unwrap_or(0.0),
                 clean_studio: clean_arg.unwrap_or(1.0),
                 refine_steps: refine_steps_arg.unwrap_or(presets::REFINE_STEPS_DEFAULT as usize),
-                refine_sigma: refine_sigma_arg.unwrap_or(0.08),
+                refine_sigma: refine_sigma_arg.unwrap_or(presets::REFINE_SIGMA_DEFAULT),
                 use_duration_net: false,
             },
             None,
@@ -3144,7 +3166,7 @@ fn resolve_cli_synth_controls(
             tension: 0.0,
             clean_studio: 1.0,
             refine_steps: presets::REFINE_STEPS_DEFAULT,
-            refine_sigma: 0.08,
+            refine_sigma: presets::REFINE_SIGMA_DEFAULT,
             ..SliderState::default()
         }
     };
@@ -4161,8 +4183,32 @@ fn cmd_bench(args: &[String]) -> Result<i32, String> {
         i += 1;
     }
 
-    let fp = flow_path.unwrap_or_else(|| "models/ursula_flow2_29.bin".to_string());
-    let vp = vocoder_path.unwrap_or_else(|| "models/ursula_vocos_v2_48k.bin".to_string());
+    let fp = flow_path.unwrap_or_else(|| {
+        for cand in [
+            "models/ursula_flow2_reflow_gold.bin",
+            "models/ursula_flow2_synthv_99.bin",
+            "models/ursula_flow2_synthv_mf.bin",
+            "models/ursula_flow2_29.bin",
+        ] {
+            if std::path::Path::new(cand).is_file() {
+                return cand.to_string();
+            }
+        }
+        "models/ursula_flow2_29.bin".to_string()
+    });
+    let vp = vocoder_path.unwrap_or_else(|| {
+        for cand in [
+            "models/ursula_voxvoc03_80_clean_gan_48k.bin",
+            "models/ursula_vocos_synthv_99_48k.bin",
+            "models/ursula_vocos_v2_48k.bin",
+            "models/ursula_vocos_48k.bin",
+        ] {
+            if std::path::Path::new(cand).is_file() {
+                return cand.to_string();
+            }
+        }
+        "models/ursula_vocos_v2_48k.bin".to_string()
+    });
     let report = run_bench_from_paths(&fp, &vp, &cfg)?;
     if json_out {
         println!("{}", report.to_json());
@@ -4446,6 +4492,795 @@ fn cmd_vocode_vocos(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+fn append_with_cosine_crossfade(acc: &mut Vec<f32>, seg: &[f32], max_xfade: usize) {
+    if seg.is_empty() {
+        return;
+    }
+    if acc.is_empty() {
+        acc.extend_from_slice(seg);
+        return;
+    }
+    let xf = max_xfade.min(acc.len()).min(seg.len());
+    if xf > 1 {
+        let base = acc.len() - xf;
+        let denom = (xf - 1) as f32;
+        for i in 0..xf {
+            let phase = (i as f32 / denom) * std::f32::consts::FRAC_PI_2;
+            let fade_out = phase.cos();
+            let fade_in = phase.sin();
+            acc[base + i] = acc[base + i] * fade_out + seg[i] * fade_in;
+        }
+        acc.extend_from_slice(&seg[xf..]);
+    } else {
+        acc.extend_from_slice(seg);
+    }
+}
+
+fn npc_nonverbal_type(cue: NonVerbalCue) -> NonVerbalType {
+    match cue {
+        NonVerbalCue::Sigh => NonVerbalType::Sigh,
+        NonVerbalCue::Laugh => NonVerbalType::Laugh,
+        NonVerbalCue::Gasp => NonVerbalType::Gasp,
+        NonVerbalCue::Cough => NonVerbalType::Cough,
+        NonVerbalCue::Pant => NonVerbalType::Pant,
+        NonVerbalCue::Hum => NonVerbalType::Hum,
+        NonVerbalCue::Breath => NonVerbalType::Breath,
+    }
+}
+
+fn npc_nonverbal_viseme_ph(cue: NonVerbalCue) -> &'static str {
+    match cue {
+        NonVerbalCue::Sigh | NonVerbalCue::Breath | NonVerbalCue::Pant | NonVerbalCue::Gasp => "hh",
+        NonVerbalCue::Laugh => "aa",
+        NonVerbalCue::Cough => "k",
+        NonVerbalCue::Hum => "m",
+    }
+}
+
+fn npc_is_function_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "a" | "an" | "the" | "and" | "or" | "of" | "to" | "in" | "on" | "at" | "for" | "is"
+            | "are" | "was" | "were" | "be" | "my" | "your" | "his" | "her" | "our" | "their"
+            | "it" | "oh" | "but" | "by" | "with" | "from" | "as"
+    )
+}
+
+fn npc_words_with_phonemes(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for raw in text.split_whitespace() {
+        let clean: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
+            .collect();
+        if clean.is_empty() {
+            continue;
+        }
+        let phs: Vec<String> = word_to_phonemes(&clean)
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        if !phs.is_empty() {
+            out.push((clean, phs));
+        }
+    }
+    out
+}
+
+fn npc_words_with_syllables(text: &str) -> Vec<Vec<(Vec<String>, bool)>> {
+    let mut out = Vec::new();
+    for raw in text.split_whitespace() {
+        let clean: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
+            .collect();
+        if clean.is_empty() {
+            continue;
+        }
+        let is_func = npc_is_function_word(&clean);
+        let syls = word_to_syllables(&clean);
+        if syls.is_empty() {
+            continue;
+        }
+        let word_syls: Vec<(Vec<String>, bool)> = syls
+            .into_iter()
+            .enumerate()
+            .map(|(i, phs)| {
+                (
+                    phs.into_iter().map(ToString::to_string).collect(),
+                    !is_func && i == 0,
+                )
+            })
+            .collect();
+        out.push(word_syls);
+    }
+    out
+}
+
+fn default_base_f0_for_singer(singer_id: usize) -> f32 {
+    if let Some(s) = SINGERS.get(singer_id) {
+        let lo = s.to_ascii_lowercase();
+        if lo.contains("natalie") || lo.contains("solaria") || lo.contains("eleanor")
+            || lo.contains("mai") || lo.contains("sheena") || lo.contains("rosa")
+            || lo.contains("felicia") || lo.contains("saros") || lo.contains("saki")
+            || lo.contains("anri") || lo.contains("yuma")
+        {
+            return 225.0;
+        }
+    }
+    145.0
+}
+
+fn cmd_npc(args: &[String]) -> Result<i32, String> {
+    let mut positional = Vec::new();
+    let mut seed = 42u64;
+    let mut visemes_out: Option<String> = None;
+    let mut dna_path: Option<String> = None;
+    let mut default_mood = "tavern".to_string();
+    let mut default_bpm = 96.0f32;
+    let mut json_out = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seed" => {
+                i += 1;
+                let v = args.get(i).ok_or("--seed requires an integer")?;
+                seed = v.parse::<u64>().map_err(|_| format!("invalid --seed '{v}'"))?;
+            }
+            "--visemes-out" => {
+                i += 1;
+                visemes_out = Some(args.get(i).ok_or("--visemes-out requires a path")?.clone());
+            }
+            "--dna" => {
+                i += 1;
+                dna_path = Some(args.get(i).ok_or("--dna requires a path")?.clone());
+            }
+            "--mood" => {
+                i += 1;
+                default_mood = args.get(i).ok_or("--mood requires a name")?.clone();
+            }
+            "--bpm" => {
+                i += 1;
+                let v = args.get(i).ok_or("--bpm requires a number")?;
+                default_bpm = v.parse::<f32>().map_err(|_| format!("invalid --bpm '{v}'"))?;
+            }
+            "--json" => json_out = true,
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option '{other}' for npc"));
+            }
+            other => positional.push(other),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 5 {
+        return Err(
+            "npc requires: <flow2.bin> <vocos.bin> <voice> \"<script>\" <out.wav>".to_string(),
+        );
+    }
+
+    let flow_path = positional[0];
+    let vocos_path = positional[1];
+    let voice_arg = positional[2];
+    let script = positional[3];
+    let out_wav = positional[4];
+
+    let t0 = Instant::now();
+
+    let flow_bytes =
+        fs::read(flow_path).map_err(|e| format!("failed to read flow2 model '{flow_path}': {e}"))?;
+    let flow = VoxFlow2Model::from_bytes(&flow_bytes)?;
+    let voc_bytes =
+        fs::read(vocos_path).map_err(|e| format!("failed to read vocoder '{vocos_path}': {e}"))?;
+    let vocos = VoxVocosModel::from_bytes(&voc_bytes)?;
+
+    if flow.header.sample_rate != vocos.header.sample_rate
+        || flow.header.hop_length != vocos.header.hop_length
+        || flow.header.n_mels != vocos.header.n_mels
+    {
+        return Err(format!(
+            "model mismatch: VOXFLOW2(sr={}, hop={}, mels={}) vs VOXVOC(sr={}, hop={}, mels={})",
+            flow.header.sample_rate,
+            flow.header.hop_length,
+            flow.header.n_mels,
+            vocos.header.sample_rate,
+            vocos.header.hop_length,
+            vocos.header.n_mels
+        ));
+    }
+
+    let loaded_dna = if let Some(ref dp) = dna_path {
+        let bytes =
+            fs::read(dp).map_err(|e| format!("failed to read VoiceDNA file '{dp}': {e}"))?;
+        Some(VoiceDNA::from_bytes(&bytes)?)
+    } else {
+        None
+    };
+
+    let (singer_id, base_f0_hz, phys_deltas, dna_fatigue, dna_intox) =
+        if let Some(ref dna) = loaded_dna {
+            // Prefer a singer inside the loaded model's SynthV core (0..8) when using a SynthV-focused model,
+            // falling back to closest valid singer_id in `0..flow.header.n_singers`.
+            let max_s = flow.header.n_singers.max(1);
+            let preferred_synthv = dna
+                .blend_ids
+                .iter()
+                .map(|&id| id as usize)
+                .find(|&id| id < 8 && id < max_s);
+            let sid = if let Some(s_id) = preferred_synthv {
+                s_id
+            } else if max_s >= 8 {
+                let mut best = 0usize;
+                let mut best_d = f32::INFINITY;
+                // Canonical SynthV F0 center estimates: natalie_2, hayden_2, ritchy_2, sheena_2, mo_xu, kevin, nyl_ii, solaria
+                const SYNTHV_F0: [f32; 8] = [295.0, 195.0, 175.0, 345.0, 325.0, 220.0, 275.0, 370.0];
+                let lf0 = dna.f0_median_hz.max(65.0).ln();
+                for (i, &af0) in SYNTHV_F0.iter().enumerate() {
+                    let d = (lf0 - af0.ln()).abs();
+                    if d < best_d {
+                        best_d = d;
+                        best = i;
+                    }
+                }
+                best
+            } else {
+                (dna.closest_singer_id as usize).min(max_s - 1)
+            };
+            (
+                sid,
+                dna.f0_median_hz.clamp(75.0, 460.0),
+                dna.physiology.to_slider_deltas(),
+                dna.physiology.fatigue,
+                dna.physiology.intoxication,
+            )
+        } else {
+            let sid = resolve_singer_id(voice_arg)?;
+            if sid >= flow.header.n_singers {
+                return Err(format!(
+                    "singer_id {} out of range for model (n_singers={})",
+                    sid, flow.header.n_singers
+                ));
+            }
+            (sid, default_base_f0_for_singer(sid), (0.0, 0.0, 0.0, 1.0, 0.0), 0.0, 0.0)
+        };
+
+    let (phys_breath_d, phys_tension_d, phys_fry_d, phys_pace_mul, phys_pitch_drift_st) =
+        phys_deltas;
+    let sr = vocos.header.sample_rate as u32;
+    let xfade_samples = 120usize;
+
+    let parsed = parse_npc_script(script, &NpcTelemetry::default());
+    let mut full_pcm: Vec<f32> = Vec::new();
+    let mut all_visemes: Vec<VisemeFrame> = Vec::new();
+
+    let mut speak_segs = 0usize;
+    let mut sing_segs = 0usize;
+    let mut nonverbal_segs = 0usize;
+    let mut pause_segs = 0usize;
+
+    for seg in &parsed.segments {
+        let seg_seed = seed.wrapping_add((seg.index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let seg_start_s = if full_pcm.is_empty() {
+            0.0
+        } else {
+            let overlap = xfade_samples.min(full_pcm.len()) as f32;
+            (full_pcm.len() as f32 - overlap).max(0.0) / sr as f32
+        };
+
+        let mut seg_pcm: Vec<f32>;
+        let mut timed_spans: Vec<(f32, f32, String)> = Vec::new();
+
+        match &seg.kind {
+            NpcSegmentKind::Speak { text } => {
+                speak_segs += 1;
+                let words_ph = npc_words_with_phonemes(text);
+                if words_ph.is_empty() {
+                    continue;
+                }
+                let tel = seg.telemetry.clamped();
+                let shifted_f0 = (base_f0_hz
+                    * 2.0f32.powf((tel.pitch_shift_st + phys_pitch_drift_st) / 12.0))
+                .clamp(65.0, 480.0);
+                let pros_cfg = SpeechProsodyConfig {
+                    base_f0_hz: shifted_f0,
+                    speaking_rate: (tel.pace * phys_pace_mul).clamp(0.4, 2.2),
+                    breathiness: (tel.breathiness + phys_breath_d).clamp(0.0, 1.0),
+                    tension: (tel.tension + phys_tension_d).clamp(0.0, 1.0),
+                    whisper: tel.whisper,
+                    shout: tel.shout,
+                    fatigue: tel.fatigue.max(dna_fatigue),
+                    intoxication: tel.intoxication.max(dna_intox),
+                    sadness: tel.sadness,
+                    anger: tel.anger,
+                    joy: tel.joy,
+                    seed: seg_seed,
+                    ..SpeechProsodyConfig::default()
+                };
+                let planned = plan_speech_phrase(text, &words_ph, &pros_cfg);
+                let score_str = planned.to_phonemes_score();
+                let score = parse_phonemes_score(&score_str)?;
+
+                let is_whisper = tel.whisper > 0.35;
+                let is_shout = tel.shout > 0.35;
+                let breath = if is_whisper {
+                    0.95
+                } else {
+                    (0.18 + tel.breathiness * 0.65 + phys_breath_d * 0.5).clamp(0.0, 1.0)
+                };
+                let tension = if is_shout {
+                    0.85
+                } else {
+                    ((tel.tension - 0.5) * 1.4 + phys_tension_d).clamp(-1.0, 1.0)
+                };
+                let clean_studio = if is_whisper { 0.42 } else { 1.0 };
+
+                let flow_params = Flow2Params {
+                    singer_id,
+                    singer_blend: Vec::new(),
+                    seed: seg_seed,
+                    breath,
+                    tension,
+                    clean_studio,
+                    refine_steps: 0,
+                    refine_sigma: 0.08,
+                    use_duration_net: false,
+                };
+                let flow_out = flow.infer_score(&score, &flow_params)?;
+                seg_pcm = vocos.vocode(&flow_out.mel, &flow_out.f0_hz, seg_seed)?;
+
+                // Apply subtle acting dynamics / vocal texture shifts for whisper, shout, or DNA fry.
+                if is_whisper {
+                    let mut sliders = SliderState::default();
+                    sliders.breath = 0.95;
+                    sliders.brightness = -0.25;
+                    sliders.air = 0.55;
+                    let (proc_pcm, _) = apply_slider_dsp(&seg_pcm, sr, &sliders);
+                    seg_pcm = proc_pcm;
+                    for s in &mut seg_pcm {
+                        *s *= 0.65;
+                    }
+                } else if is_shout {
+                    let mut sliders = SliderState::default();
+                    sliders.brightness = 0.35;
+                    sliders.tension = 0.85;
+                    let (proc_pcm, _) = apply_slider_dsp(&seg_pcm, sr, &sliders);
+                    seg_pcm = proc_pcm;
+                    for s in &mut seg_pcm {
+                        *s = (*s * 1.25).clamp(-1.0, 1.0);
+                    }
+                } else if phys_fry_d.abs() > 0.05 {
+                    let mut sliders = SliderState::default();
+                    sliders.fry = phys_fry_d.clamp(0.0, 1.0);
+                    let (proc_pcm, _) = apply_slider_dsp(&seg_pcm, sr, &sliders);
+                    seg_pcm = proc_pcm;
+                }
+
+                let actual_dur = seg_pcm.len() as f32 / sr as f32;
+                let planned_dur = planned.total_duration_s.max(1e-4);
+                let scale = actual_dur / planned_dur;
+                for (a, b, ph) in planned.to_timed_phonemes() {
+                    timed_spans.push((a * scale, b * scale, ph));
+                }
+            }
+            NpcSegmentKind::Sing { text, directive } => {
+                sing_segs += 1;
+                let syl_words = npc_words_with_syllables(text);
+                if syl_words.is_empty() {
+                    continue;
+                }
+                let tel = seg.telemetry.clamped();
+                let shifted_f0 = (base_f0_hz
+                    * 2.0f32.powf((tel.pitch_shift_st + phys_pitch_drift_st) / 12.0))
+                .clamp(65.0, 480.0);
+                let range = VocalRange::from_median_f0_hz(shifted_f0);
+                let mood_str = directive
+                    .mood
+                    .map(|m| m.as_str())
+                    .unwrap_or(default_mood.as_str());
+                let bpm = directive.bpm.unwrap_or(default_bpm);
+                let seed_key = directive.seed_key.as_deref().unwrap_or(voice_arg);
+                let mel_seed = fnv1a_seed(seed_key, text) ^ seed;
+                let req = MelodyRequest {
+                    text,
+                    mood: mood_str,
+                    scale_override: directive.scale.as_deref(),
+                    bpm,
+                    range,
+                    authored_midi: &directive.notes_midi,
+                    seed: mel_seed,
+                };
+                let melody = compose_melody(&req, &syl_words);
+                let score_str = melody.to_phonemes_score();
+                let score = parse_phonemes_score(&score_str)?;
+
+                let flow_params = Flow2Params {
+                    singer_id,
+                    singer_blend: Vec::new(),
+                    seed: mel_seed,
+                    breath: (0.20 + phys_breath_d * 0.4).clamp(0.0, 1.0),
+                    tension: (0.05 + phys_tension_d * 0.5).clamp(-1.0, 1.0),
+                    clean_studio: 1.0,
+                    refine_steps: 0,
+                    refine_sigma: 0.08,
+                    use_duration_net: false,
+                };
+                let flow_out = flow.infer_score(&score, &flow_params)?;
+                seg_pcm = vocos.vocode(&flow_out.mel, &flow_out.f0_hz, mel_seed)?;
+
+                let actual_dur = seg_pcm.len() as f32 / sr as f32;
+                let mel_dur = melody.total_duration_s().max(1e-4);
+                let scale = actual_dur / mel_dur;
+                let mut t_cur = 0.0f32;
+                for note in &melody.notes {
+                    let note_dur = note.duration_s * scale;
+                    let n_ph = note.phonemes.len().max(1);
+                    let ph_dur = note_dur / n_ph as f32;
+                    for (pi, ph) in note.phonemes.iter().enumerate() {
+                        let a = t_cur + pi as f32 * ph_dur;
+                        timed_spans.push((a, a + ph_dur, ph.clone()));
+                    }
+                    t_cur += note_dur;
+                }
+            }
+            NpcSegmentKind::NonVerbal { cue, intensity } => {
+                nonverbal_segs += 1;
+                let nv_kind = npc_nonverbal_type(*cue);
+                seg_pcm = synthesize_nonverbal_pcm(nv_kind, base_f0_hz, *intensity, sr, seg_seed);
+                let dur = seg_pcm.len() as f32 / sr as f32;
+                timed_spans.push((0.0, dur, npc_nonverbal_viseme_ph(*cue).to_string()));
+            }
+            NpcSegmentKind::Pause { seconds } => {
+                pause_segs += 1;
+                let n = ((seconds.clamp(0.0, 10.0) * sr as f32).round() as usize).max(1);
+                seg_pcm = vec![0.0f32; n];
+                timed_spans.push((0.0, n as f32 / sr as f32, "sil".to_string()));
+            }
+        }
+
+        let span_refs: Vec<(f32, f32, &str)> = timed_spans
+            .iter()
+            .map(|(a, b, p)| (*a, *b, p.as_str()))
+            .collect();
+        let mut frames = extract_viseme_timeline_from_pcm(&seg_pcm, sr, 0.02, &span_refs);
+        for f in &mut frames {
+            f.time_s += seg_start_s;
+        }
+        all_visemes.extend(frames);
+        append_with_cosine_crossfade(&mut full_pcm, &seg_pcm, xfade_samples);
+    }
+
+    if full_pcm.is_empty() {
+        return Err("NPC script produced zero audio samples".to_string());
+    }
+    normalize_peak_safe(&mut full_pcm, -1.0);
+
+    if let Some(parent) = Path::new(out_wav).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create dir '{}': {e}", parent.display()))?;
+        }
+    }
+    write_wav_mono_format(out_wav, &full_pcm, sr, WavFormat::Pcm16)?;
+
+    if let Some(ref vp) = visemes_out {
+        if let Some(parent) = Path::new(vp).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create dir '{}': {e}", parent.display()))?;
+            }
+        }
+        fs::write(vp, visemes_to_json(&all_visemes))
+            .map_err(|e| format!("failed to write visemes JSON '{vp}': {e}"))?;
+    }
+
+    let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let duration_s = full_pcm.len() as f64 / sr as f64;
+    let rtf = (render_ms / 1000.0) / duration_s.max(1e-6);
+
+    if json_out {
+        let obj = JsonValue::Object(vec![
+            ("ok".to_string(), JsonValue::Bool(true)),
+            ("out_wav".to_string(), JsonValue::String(out_wav.to_string())),
+            (
+                "visemes_out".to_string(),
+                visemes_out
+                    .map(JsonValue::String)
+                    .unwrap_or(JsonValue::Null),
+            ),
+            ("singer_id".to_string(), JsonValue::Number(singer_id as f64)),
+            ("dna_used".to_string(), JsonValue::Bool(loaded_dna.is_some())),
+            ("base_f0_hz".to_string(), JsonValue::Number(round3(base_f0_hz as f64))),
+            ("segments".to_string(), JsonValue::Number(parsed.segments.len() as f64)),
+            ("speak_segs".to_string(), JsonValue::Number(speak_segs as f64)),
+            ("sing_segs".to_string(), JsonValue::Number(sing_segs as f64)),
+            ("nonverbal_segs".to_string(), JsonValue::Number(nonverbal_segs as f64)),
+            ("pause_segs".to_string(), JsonValue::Number(pause_segs as f64)),
+            ("duration_s".to_string(), JsonValue::Number(round3(duration_s))),
+            ("viseme_frames".to_string(), JsonValue::Number(all_visemes.len() as f64)),
+            ("render_ms".to_string(), JsonValue::Number(round3(render_ms))),
+            ("rtf".to_string(), JsonValue::Number(round3(rtf))),
+            (
+                "warnings".to_string(),
+                JsonValue::Array(
+                    parsed
+                        .warnings
+                        .iter()
+                        .map(|w| JsonValue::String(w.clone()))
+                        .collect(),
+                ),
+            ),
+        ]);
+        emit_json_ok(&obj);
+    } else {
+        println!(
+            "NPC rendered {} (segments={} speak={} sing={} nonverbal={} dur={:.2}s visemes={} render={:.1}ms RTF={:.3}x warnings={})",
+            out_wav,
+            parsed.segments.len(),
+            speak_segs,
+            sing_segs,
+            nonverbal_segs,
+            duration_s,
+            all_visemes.len(),
+            render_ms,
+            rtf,
+            parsed.warnings.len(),
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_voice_dna(args: &[String]) -> Result<i32, String> {
+    let mut positional = Vec::new();
+    let mut name_opt: Option<String> = None;
+    let mut json_out = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                i += 1;
+                name_opt = Some(args.get(i).ok_or("--name requires a label")?.clone());
+            }
+            "--json" => json_out = true,
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option '{other}' for voice-dna"));
+            }
+            other => positional.push(other),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 2 {
+        return Err("voice-dna requires: <in.wav> <out.dna> [--name label] [--json]".to_string());
+    }
+    let in_wav = positional[0];
+    let out_dna = positional[1];
+
+    let label = name_opt.unwrap_or_else(|| {
+        Path::new(in_wav)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("voice")
+            .to_string()
+    });
+
+    let (sr, pcm) = read_wav_mono(in_wav)?;
+    let t0 = Instant::now();
+    let dna = extract_voice_dna_from_pcm(&label, &pcm, sr)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let bytes = dna.to_bytes();
+    let sha256 = sha256_hex(&bytes);
+
+    if let Some(parent) = Path::new(out_dna).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create dir '{}': {e}", parent.display()))?;
+        }
+    }
+    fs::write(out_dna, &bytes).map_err(|e| format!("failed to write '{out_dna}': {e}"))?;
+
+    if json_out {
+        let mut val = json::parse(&dna.to_json())?;
+        val.set("ok", JsonValue::Bool(true));
+        val.set("in_wav", JsonValue::String(in_wav.to_string()));
+        val.set("out_dna", JsonValue::String(out_dna.to_string()));
+        val.set("bytes", JsonValue::Number(bytes.len() as f64));
+        val.set("ms", JsonValue::Number(round3(elapsed_ms)));
+        val.set("sha256", JsonValue::String(sha256));
+        emit_json_ok(&val);
+    } else {
+        println!(
+            "VoiceDNA saved {} ({} bytes, {:.2} ms, f0_median={:.1} Hz, closest_singer_id={}, blend_ids={:?}, sha256={})",
+            out_dna,
+            bytes.len(),
+            elapsed_ms,
+            dna.f0_median_hz,
+            dna.closest_singer_id,
+            dna.blend_ids,
+            sha256
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_causal_npc(args: &[String]) -> Result<i32, String> {
+    const DEFAULT_WAVEHAX: &str = "/Users/xmacbookm5/Projects/pms-education/docs/amok/moan-vox-v15-echogram-gold/models/causal_wavehax_v15_gold.mvx1";
+    const DEFAULT_MAPPER: &str = "/Users/xmacbookm5/Projects/pms-education/docs/amok/moan-vox-v15-echogram-gold/models/live_mapper_v15.mvx1";
+
+    let mut wavehax_path = DEFAULT_WAVEHAX.to_string();
+    let mut mapper_path = DEFAULT_MAPPER.to_string();
+    let mut n_voices = 16usize;
+    let mut n_frames = 120usize;
+    let mut out_wav: Option<String> = None;
+    let mut json_out = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wavehax" => {
+                i += 1;
+                wavehax_path = args.get(i).ok_or("--wavehax requires a path")?.clone();
+            }
+            "--mapper" => {
+                i += 1;
+                mapper_path = args.get(i).ok_or("--mapper requires a path")?.clone();
+            }
+            "--voices" => {
+                i += 1;
+                let v = args.get(i).ok_or("--voices requires an integer")?;
+                n_voices = v.parse::<usize>().map_err(|_| format!("invalid --voices '{v}'"))?;
+            }
+            "--frames" => {
+                i += 1;
+                let v = args.get(i).ok_or("--frames requires an integer")?;
+                n_frames = v.parse::<usize>().map_err(|_| format!("invalid --frames '{v}'"))?;
+            }
+            "--out-wav" => {
+                i += 1;
+                out_wav = Some(args.get(i).ok_or("--out-wav requires a path")?.clone());
+            }
+            "--json" => json_out = true,
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option '{other}' for causal-npc"));
+            }
+            other => return Err(format!("unexpected argument '{other}' for causal-npc")),
+        }
+        i += 1;
+    }
+
+    if n_voices == 0 || n_frames == 0 {
+        return Err("--voices and --frames must be >= 1".to_string());
+    }
+
+    let (base_vocoder, base_mapper) =
+        load_default_v15_paths(Path::new(&wavehax_path), Path::new(&mapper_path))?;
+    let n_singers = base_mapper.config().num_singers.max(1);
+
+    // Clone shares Arc<Weights> across all concurrent NPC voices (zero weight duplication).
+    let mut voices: Vec<LiveMidiVoiceV15> = (0..n_voices)
+        .map(|v| {
+            let mut voice = LiveMidiVoiceV15::new(base_mapper.clone(), base_vocoder.clone());
+            voice.set_singer(v % n_singers);
+            let vx = -0.3 + 0.6 * ((v % 4) as f32 / 3.0);
+            let vy = 0.2 + 0.6 * (((v / 4) % 4) as f32 / 3.0);
+            voice.set_vowel(vx, vy);
+            voice.set_expression(0.75 + 0.01 * (v as f32), 0.12, 0.10);
+            let midi = (52 + (v % 16) * 2) as u8;
+            voice.note_on(midi, 0.85);
+            voice
+        })
+        .collect();
+
+    let mut scratch = [0.0f32; CAUSAL_HOP];
+    // Warmup ticks (16 x 5.0 ms).
+    for _ in 0..16 {
+        for v in &mut voices {
+            v.process_block(std::hint::black_box(&mut scratch));
+        }
+    }
+
+    // Measure single-voice CPU latency cleanly (1 core).
+    let mut single_ms = Vec::with_capacity(n_frames);
+    for _ in 0..n_frames {
+        let t0 = Instant::now();
+        voices[0].process_block(std::hint::black_box(&mut scratch));
+        single_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    single_ms.sort_by(|a, b| a.total_cmp(b));
+    let single_p50_ms = single_ms[n_frames / 2];
+    let x_rt_single_voice = 5.0 / single_p50_ms.max(1e-9);
+
+    // Measure N concurrent voices per 5.0 ms audio tick.
+    let mut voice0_pcm: Vec<f32> = if out_wav.is_some() {
+        Vec::with_capacity(n_frames * CAUSAL_HOP)
+    } else {
+        Vec::new()
+    };
+    let mut tick_ms = Vec::with_capacity(n_frames);
+    for f in 0..n_frames {
+        // Gentle melodic movement on voice 0 so demo WAV sounds alive.
+        if out_wav.is_some() {
+            if f == n_frames / 3 {
+                voices[0].note_on(64, 0.88);
+                voices[0].set_vowel(0.1, 0.8);
+            } else if f == (2 * n_frames) / 3 {
+                voices[0].note_on(67, 0.90);
+                voices[0].set_vowel(-0.2, 0.5);
+            }
+        }
+        let t0 = Instant::now();
+        for (vi, v) in voices.iter_mut().enumerate() {
+            v.process_block(std::hint::black_box(&mut scratch));
+            if vi == 0 && out_wav.is_some() {
+                voice0_pcm.extend_from_slice(&scratch);
+            } else {
+                std::hint::black_box(scratch[0]);
+            }
+        }
+        tick_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    tick_ms.sort_by(|a, b| a.total_cmp(b));
+
+    let cpu_min_ms = tick_ms[0];
+    let cpu_p50_ms = tick_ms[n_frames / 2];
+    let cpu_p99_ms = tick_ms[((n_frames - 1) * 99) / 100];
+    let rtf_p50 = cpu_p50_ms / 5.0;
+    let pct_one_core = rtf_p50 * 100.0;
+
+    if let Some(ref ow) = out_wav {
+        if let Some(parent) = Path::new(ow).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create dir '{}': {e}", parent.display()))?;
+            }
+        }
+        normalize_peak_safe(&mut voice0_pcm, -1.0);
+        write_wav_mono_format(ow, &voice0_pcm, 48_000, WavFormat::Pcm16)?;
+    }
+
+    if json_out {
+        let pct_key = format!("pct_of_one_core_for_{n_voices}_voices");
+        let obj = JsonValue::Object(vec![
+            ("ok".to_string(), JsonValue::Bool(true)),
+            ("wavehax_path".to_string(), JsonValue::String(wavehax_path)),
+            ("mapper_path".to_string(), JsonValue::String(mapper_path)),
+            ("voices".to_string(), JsonValue::Number(n_voices as f64)),
+            ("frames".to_string(), JsonValue::Number(n_frames as f64)),
+            ("frame_ms".to_string(), JsonValue::Number(5.0)),
+            ("cpu_min_ms".to_string(), JsonValue::Number(round3(cpu_min_ms))),
+            ("cpu_p50_ms".to_string(), JsonValue::Number(round3(cpu_p50_ms))),
+            ("cpu_p99_ms".to_string(), JsonValue::Number(round3(cpu_p99_ms))),
+            ("single_voice_p50_ms".to_string(), JsonValue::Number(round3(single_p50_ms))),
+            ("rtf_p50".to_string(), JsonValue::Number(round3(rtf_p50))),
+            ("x_rt_single_voice".to_string(), JsonValue::Number(round3(x_rt_single_voice))),
+            (pct_key, JsonValue::Number(round3(pct_one_core))),
+            (
+                "out_wav".to_string(),
+                out_wav.map(JsonValue::String).unwrap_or(JsonValue::Null),
+            ),
+        ]);
+        emit_json_ok(&obj);
+    } else {
+        println!(
+            "Causal-NPC ({} voices x {} frames @ 5.0ms): min={:.3}ms p50={:.3}ms p99={:.3}ms RTF_p50={:.3}x 1-voice={:.1}xRT 1-core={:.1}%{}",
+            n_voices,
+            n_frames,
+            cpu_min_ms,
+            cpu_p50_ms,
+            cpu_p99_ms,
+            rtf_p50,
+            x_rt_single_voice,
+            pct_one_core,
+            out_wav
+                .as_deref()
+                .map(|p| format!(" wav={p}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(0)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -4469,6 +5304,10 @@ fn main() {
         "bench" => cmd_bench(&args[2..]),
         "midi-inspect" => cmd_midi_inspect(&args[2..]),
         "svc" => cmd_svc(&args[2..]),
+        "npc" => cmd_npc(&args[2..]),
+        "speak" => speak::cmd_speak(&args[2..]),
+        "voice-dna" => cmd_voice_dna(&args[2..]),
+        "causal-npc" => cmd_causal_npc(&args[2..]),
         "mcp" | "--mcp" => run_mcp_stdio(),
         "sing" => {
             if args[2..].iter().any(|a| a == "--voice") {

@@ -21,6 +21,7 @@ pub mod osing;
 pub mod physics;
 pub mod presets;
 pub mod shell;
+pub mod speak;
 pub mod speech_flow;
 pub mod speech_prosody;
 pub mod svc;
