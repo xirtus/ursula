@@ -513,6 +513,279 @@ class TestColabFetchCinemaSpeech(unittest.TestCase):
             self.assertEqual(rej.get("source_timeout"), 1)
             self.assertEqual(file_calls, ["emov_db/bea/a.wav"])
 
+    def test_extract_row_text_and_ravdess_statements(self) -> None:
+        # libritts_r: skips empty text, prefers text_normalized over text_original
+        self.assertEqual(
+            fetcher._extract_row_text(
+                {
+                    "text": "   ",
+                    "text_normalized": "  Hello from LibriTTS-R.  ",
+                    "text_original": "Raw original.",
+                }
+            ),
+            "Hello from LibriTTS-R.",
+        )
+        self.assertEqual(
+            fetcher._extract_row_text({"text": "", "text_original": "Fallback original."}),
+            "Fallback original.",
+        )
+        # ravdess standard statements (int and zero-padded str)
+        self.assertEqual(
+            fetcher._extract_row_text({"text": "", "statement": 1}),
+            "Kids are talking by the door.",
+        )
+        self.assertEqual(
+            fetcher._extract_row_text({"statement": "01"}),
+            "Kids are talking by the door.",
+        )
+        self.assertEqual(
+            fetcher._extract_row_text({"text": None, "statement": 2}),
+            "Dogs are sitting by the door.",
+        )
+        self.assertEqual(
+            fetcher._extract_row_text({"statement": "02"}),
+            "Dogs are sitting by the door.",
+        )
+        # lj_speech spoken_text and remaining fallbacks
+        self.assertEqual(
+            fetcher._extract_row_text({"spoken_text": "Printing, in the only sense."}),
+            "Printing, in the only sense.",
+        )
+        self.assertEqual(
+            fetcher._extract_row_text({"utterance": "Watch out!"}),
+            "Watch out!",
+        )
+        self.assertEqual(
+            fetcher._extract_row_text({"text": "  ", "caption": None, "statement": False}),
+            "",
+        )
+
+    def test_native_sr_hz_defaults_overrides_and_validation(self) -> None:
+        # Default falls back to SourceSpec.default_native_sr_hz
+        expected_defaults = {
+            "vctk": 48000,
+            "expresso": 48000,
+            "libritts_r": 24000,
+            "ravdess": 48000,
+            "lj_speech": 22050,
+            "gtsinger": 48000,
+            "nonverbal_tts": 24000,
+            "emovdb": 16000,
+            "archive_otr": 16000,
+            "archive_noir": 16000,
+            "archive_librivox": 22050,
+        }
+        for src_key, expected_sr in expected_defaults.items():
+            with self.subTest(source=src_key):
+                rec = fetcher.build_manifest_record(
+                    path=f"/tmp/{src_key}/clip.wav",
+                    speaker_id="spk",
+                    source_dataset=src_key,
+                    channel_tag=fetcher.SOURCE_REGISTRY[src_key].channel_tag,
+                    emotion="neutral",
+                    nonverbal_tags=[],
+                    text="Test sentence.",
+                    duration_s=3.0,
+                    snr_db=20.0,
+                    hf_ratio=0.02,
+                    license_tier=fetcher.SOURCE_REGISTRY[src_key].license_tier,
+                    acoustic_role=fetcher.SOURCE_REGISTRY[src_key].acoustic_role,
+                    split="train",
+                )
+                self.assertEqual(rec["native_sr_hz"], expected_sr)
+                self.assertEqual(fetcher.validate_manifest_record(rec), [])
+
+        # Explicit native_sr_hz overrides source default
+        rec_override = fetcher.build_manifest_record(
+            path="/tmp/libritts_r/clip.wav",
+            speaker_id="spk",
+            source_dataset="libritts_r",
+            channel_tag="audiobook",
+            emotion="neutral",
+            nonverbal_tags=[],
+            text="Line.",
+            duration_s=3.0,
+            snr_db=22.0,
+            hf_ratio=0.03,
+            native_sr_hz=16000,
+            license_tier="PUBLIC_OK",
+            acoustic_role="clean",
+            split="train",
+        )
+        self.assertEqual(rec_override["native_sr_hz"], 16000)
+
+        for bad_sr in (0, -16000, True):
+            with self.assertRaises(ValueError):
+                fetcher.build_manifest_record(
+                    path="/tmp/vctk/clip.wav",
+                    speaker_id="spk",
+                    source_dataset="vctk",
+                    channel_tag="studio",
+                    emotion="neutral",
+                    nonverbal_tags=[],
+                    text="Line.",
+                    duration_s=3.0,
+                    snr_db=22.0,
+                    hf_ratio=0.03,
+                    native_sr_hz=bad_sr,  # type: ignore[arg-type]
+                    license_tier="PUBLIC_OK",
+                    acoustic_role="clean",
+                    split="train",
+                )
+            bad_rec = dict(rec_override)
+            bad_rec["native_sr_hz"] = bad_sr
+            self.assertTrue(any("native_sr_hz" in e for e in fetcher.validate_manifest_record(bad_rec)))
+
+        # Real WAV header probe reads pre-resample rate (22050 Hz)
+        with tempfile.TemporaryDirectory() as td:
+            wav22 = Path(td) / "sr22k.wav"
+            fetcher.write_wav_pcm16(wav22, [0.1] * 2205, 22050)
+            self.assertEqual(fetcher._probe_audio_native_sr_hz(wav22), 22050)
+
+    def test_fetch_hf_datasets_preserves_native_sr_and_rich_text(self) -> None:
+        sr = 24000
+        sig = fetcher._synth_speech_like_signal(
+            sr, [(0.3, 3.2)], total_s=3.8, amp=0.45, noise_amp=0.001, hf_amp=0.10
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wav_path = root / "uttr.wav"
+            fetcher.write_wav_pcm16(wav_path, sig, sr)
+            wav_bytes = wav_path.read_bytes()
+            rows = [
+                {
+                    "audio": {"bytes": wav_bytes, "sampling_rate": 24000},
+                    "speaker_id": "101",
+                    "text": "",
+                    "text_normalized": "The rain fell softly all night.",
+                },
+                {
+                    "audio": {"bytes": wav_bytes, "sampling_rate": 48000},
+                    "actor": "04",
+                    "statement": "02",
+                },
+            ]
+
+            class _FakeDS:
+                def cast_column(self, _col: str, _feat: object) -> "_FakeDS":
+                    return self
+
+                def __iter__(self):
+                    return iter(rows)
+
+            fake_datasets = types.SimpleNamespace(
+                Audio=lambda decode=False: ("Audio", decode),
+                load_dataset=lambda *args, **kwargs: _FakeDS(),
+            )
+            out_dir = root / "raw_wavs_clean"
+            manifest = root / "speech_manifest.jsonl"
+            with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
+                added, _rej = fetcher.fetch_hf_datasets_source(
+                    fetcher.SOURCE_REGISTRY["libritts_r"],
+                    out_dir,
+                    manifest,
+                    max_clips=5,
+                    highpass_hz=0.0,
+                    seen_paths=set(),
+                    existing_count=0,
+                )
+            self.assertEqual(added, 2)
+            recs = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(recs[0]["text"], "The rain fell softly all night.")
+            self.assertEqual(recs[0]["native_sr_hz"], 24000)
+            self.assertEqual(recs[1]["text"], "Dogs are sitting by the door.")
+            self.assertEqual(recs[1]["native_sr_hz"], 48000)
+            for rec in recs:
+                self.assertEqual(fetcher.validate_manifest_record(rec), [])
+
+    def test_needs_whisper_transcript_and_transcribe_missing(self) -> None:
+        self.assertTrue(fetcher.needs_whisper_transcript(""))
+        self.assertTrue(fetcher.needs_whisper_transcript("   "))
+        self.assertTrue(fetcher.needs_whisper_transcript("0000"))
+        self.assertTrue(fetcher.needs_whisper_transcript("Show — 09 Episode"))
+        self.assertTrue(fetcher.needs_whisper_transcript("track 01", source_dataset="gtsinger"))
+        self.assertTrue(fetcher.needs_whisper_transcript("Suspense", source_dataset="archive_otr"))
+        self.assertFalse(
+            fetcher.needs_whisper_transcript("Suspense", source_dataset="archive_otr", transcript_source="whisper")
+        )
+        self.assertFalse(fetcher.needs_whisper_transcript("Kids are talking by the door.", source_dataset="ravdess"))
+        self.assertFalse(fetcher.needs_whisper_transcript("Good morning, everyone."))
+
+        # Dry-run exposes --whisper-model / --transcribe-missing
+        res_dry = run_cli("--dry-run", "--transcribe-missing", "--whisper-model", "base.en")
+        self.assertEqual(res_dry.returncode, 0, msg=res_dry.stderr)
+        self.assertIn("ENABLED (model=base.en)", res_dry.stdout)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wav_empty = root / "empty.wav"
+            wav_num = root / "num.wav"
+            wav_show = root / "show.wav"
+            wav_keep = root / "keep.wav"
+            for wp in (wav_empty, wav_num, wav_show, wav_keep):
+                fetcher.write_wav_pcm16(wp, [0.1] * 4800, 48000)
+
+            manifest = root / "speech_manifest.jsonl"
+            records = [
+                fetcher.build_manifest_record(
+                    path=wav_empty, speaker_id="s1", source_dataset="nonverbal_tts", channel_tag="nonverbal",
+                    emotion="neutral", nonverbal_tags=[], text="", duration_s=3.0, snr_db=18.0, hf_ratio=0.02,
+                    license_tier="PUBLIC_OK", acoustic_role="acting", split="train",
+                ),
+                fetcher.build_manifest_record(
+                    path=wav_num, speaker_id="s2", source_dataset="gtsinger", channel_tag="studio",
+                    emotion="neutral", nonverbal_tags=[], text="0000", duration_s=3.0, snr_db=22.0, hf_ratio=0.03,
+                    license_tier="RESEARCH_LOCAL_ONLY", acoustic_role="clean", split="train",
+                ),
+                fetcher.build_manifest_record(
+                    path=wav_show, speaker_id="s3", source_dataset="archive_otr", channel_tag="radio_drama",
+                    emotion="neutral", nonverbal_tags=[], text="Show — 09 Episode", duration_s=3.0, snr_db=14.0, hf_ratio=0.01,
+                    license_tier="RESEARCH_LOCAL_ONLY", acoustic_role="acting", split="train",
+                ),
+                fetcher.build_manifest_record(
+                    path=wav_keep, speaker_id="s4", source_dataset="vctk", channel_tag="studio",
+                    emotion="neutral", nonverbal_tags=[], text="Please call Stella.", duration_s=3.0, snr_db=25.0, hf_ratio=0.04,
+                    license_tier="PUBLIC_OK", acoustic_role="clean", split="train",
+                ),
+            ]
+            manifest.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            # Missing Whisper libs skip gracefully with warning (no exception).
+            import builtins
+
+            real_import = builtins.__import__
+
+            def _block_whisper(name: str, *args, **kwargs):
+                if name in ("faster_whisper", "transformers"):
+                    raise ImportError(f"blocked {name}")
+                return real_import(name, *args, **kwargs)
+
+            with mock.patch.object(builtins, "__import__", side_effect=_block_whisper):
+                summary_skip = fetcher.transcribe_missing_manifest(manifest, model_name="small.en")
+            self.assertIsNone(summary_skip["backend"])
+            self.assertEqual(summary_skip["needed"], 3)
+            self.assertEqual(summary_skip["updated"], 0)
+
+            # Injected transcriber fills only the 3 placeholder rows & marks transcript_source="whisper".
+            seen_audio: list[str] = []
+
+            def _fake_tx(audio_path: str) -> str:
+                seen_audio.append(Path(audio_path).name)
+                return f"Verbatim from {Path(audio_path).stem}."
+
+            summary = fetcher.transcribe_missing_manifest(manifest, model_name="small.en", transcriber=_fake_tx)
+            self.assertEqual(summary["updated"], 3)
+            self.assertEqual(seen_audio, ["empty.wav", "num.wav", "show.wav"])
+            out_recs = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(out_recs[0]["text"], "Verbatim from empty.")
+            self.assertEqual(out_recs[0]["transcript_source"], "whisper")
+            self.assertEqual(out_recs[1]["text"], "Verbatim from num.")
+            self.assertEqual(out_recs[1]["transcript_source"], "whisper")
+            self.assertEqual(out_recs[2]["text"], "Verbatim from show.")
+            self.assertEqual(out_recs[2]["transcript_source"], "whisper")
+            self.assertEqual(out_recs[3]["text"], "Please call Stella.")
+            self.assertNotIn("transcript_source", out_recs[3])
+
 
 if __name__ == "__main__":
     unittest.main()

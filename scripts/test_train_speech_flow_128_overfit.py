@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Unit tests for the upgraded SpeechFlow128Conformer multi-speaker trainer."""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import torch
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+PYTHON_DIR = REPO_ROOT / "python"
+for p in (str(SCRIPT_DIR), str(PYTHON_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import train_speech_flow_128_overfit as sf  # noqa: E402
+from train_ursula_uni_speech_cuda import (  # noqa: E402
+    DEFAULT_SPEAKER_DIM,
+    HOP_LENGTH,
+    SAMPLE_RATE,
+    write_wav_pcm16,
+)
+
+
+def _make_tiny_model(seed: int = 0) -> sf.SpeechFlow128Conformer:
+    torch.manual_seed(seed)
+    return sf.SpeechFlow128Conformer(
+        n_mels=128,
+        d_model=32,
+        n_heads=4,
+        ff_dim=64,
+        conv_k=5,
+        n_layers=1,
+    )
+
+
+def _make_synthetic_utt(
+    uid: str,
+    n_frames: int = 60,
+    seed: int = 0,
+    speaker_id: str = "spk_a",
+    wav_path: str = "",
+) -> dict:
+    rng = np.random.default_rng(seed)
+    mel = rng.normal(-4.0, 1.0, size=(128, n_frames)).astype(np.float32)
+    f0 = np.zeros(n_frames, dtype=np.float32)
+    # Create a voiced interior region with clear pitch contour 150 -> 260 Hz
+    v_start, v_end = max(1, n_frames // 6), max(2, n_frames - n_frames // 6)
+    f0[v_start:v_end] = np.linspace(150.0, 260.0, v_end - v_start, dtype=np.float32)
+    vuv = (f0 > 40.0).astype(np.float32)
+    energy = mel.mean(axis=0).astype(np.float32)
+    frame_ph = rng.integers(1, 20, size=(n_frames,), dtype=np.int64)
+    frame_st = rng.integers(0, 3, size=(n_frames,), dtype=np.int64)
+    spk = rng.normal(0.0, 1.0, size=(DEFAULT_SPEAKER_DIM,)).astype(np.float32)
+    spk /= max(float(np.linalg.norm(spk)), 1e-8)
+    return {
+        "uid": uid,
+        "stem": Path(wav_path).stem if wav_path else uid,
+        "wav_path": wav_path,
+        "sha256": "",
+        "speaker_id": speaker_id,
+        "split": "train",
+        "mel": mel,
+        "f0_hz": f0,
+        "vuv": vuv,
+        "energy": energy,
+        "frame_ph": frame_ph,
+        "frame_st": frame_st,
+        "speaker_emb": spk,
+        "n_frames": n_frames,
+    }
+
+
+def _write_synthetic_manifest(
+    root: Path,
+    specs: list[tuple[str, str, str, float]],
+    manifest_name: str = "manifest.jsonl",
+) -> Path:
+    """Create tiny valid 48 kHz WAVs + aligned JSONL manifest entries."""
+    lines = []
+    for i, (uid, spk_id, split, dur_s) in enumerate(specs):
+        n_samples = int(round(dur_s * SAMPLE_RATE))
+        t = np.arange(n_samples, dtype=np.float32) / float(SAMPLE_RATE)
+        freq = 160.0 + 30.0 * i
+        wav = (0.2 * np.sin(2.0 * math.pi * freq * t)).astype(np.float32)
+        wp = root / f"{uid}.wav"
+        write_wav_pcm16(wp, wav, sr=SAMPLE_RATE)
+
+        n_frames = max(1, n_samples // HOP_LENGTH)
+        ph_ids = [1 + ((k // 5 + i) % 15) for k in range(n_frames)]
+        st_ids = [k % 3 for k in range(n_frames)]
+        rng = np.random.default_rng(100 + i)
+        spk_emb = rng.normal(0.0, 1.0, size=(DEFAULT_SPEAKER_DIM,)).astype(np.float32)
+        spk_emb /= max(float(np.linalg.norm(spk_emb)), 1e-8)
+        entry = {
+            "uid": uid,
+            "path": str(wp),
+            "speaker_id": spk_id,
+            "split": split,
+            "frame_phoneme_ids": ph_ids,
+            "frame_stress": st_ids,
+            "speaker_emb": spk_emb.tolist(),
+        }
+        lines.append(json.dumps(entry))
+    mp = root / manifest_name
+    mp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return mp
+
+
+class TestSpeechFlow128Trainer(unittest.TestCase):
+    def test_ema_update_and_eval_selection(self) -> None:
+        model = _make_tiny_model(seed=1)
+        ema = sf.ModelEMA(model, decay=0.9)
+        orig_w = model.out_proj.weight.detach().clone()
+
+        with torch.no_grad():
+            model.out_proj.weight.add_(1.0)
+            model.mel_mean.fill_(2.5)
+        ema.update(model)
+
+        expected = 0.9 * orig_w + 0.1 * model.out_proj.weight.detach()
+        torch.testing.assert_close(ema.module.out_proj.weight, expected, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(ema.module.mel_mean, model.mel_mean)
+        self.assertFalse(any(p.requires_grad for p in ema.module.parameters()))
+
+        # Confirm decay=0.0 mirrors model directly
+        ema_zero = sf.ModelEMA(model, decay=0.0)
+        with torch.no_grad():
+            model.out_proj.weight.sub_(0.5)
+        ema_zero.update(model)
+        torch.testing.assert_close(ema_zero.module.out_proj.weight, model.out_proj.weight)
+
+        # Confirm --eval-only picks ema_model rather than raw model
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            man = _write_synthetic_manifest(root, [("u_ema", "spk_a", "train", 0.25)])
+            raw_m = _make_tiny_model(seed=2)
+            ema_m = sf.ModelEMA(raw_m, decay=0.995)
+            with torch.no_grad():
+                # Push raw model far away from ema_model
+                raw_m.out_proj.bias.fill_(50.0)
+                ema_m.module.out_proj.bias.fill_(0.0)
+            ckpt = root / "test.pt"
+            sf.save_checkpoint(ckpt, raw_m, ema_m, step=10, ema_decay=0.995)
+
+            out_dir = root / "eval_out"
+            rc = sf.main([
+                "--aligned-manifest", str(man),
+                "--resume-ckpt", str(ckpt),
+                "--eval-only",
+                "--ode-steps", "4",
+                "--device", "cpu",
+                "--out-dir", str(out_dir),
+            ])
+            self.assertEqual(rc, 0)
+            rep = json.loads((out_dir / "overfit_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["eval_source"], "ema_model")
+
+            # Verify saved pred_mel matches ema_model directly (not raw_m!)
+            utt = sf.load_aligned_utterances(man, max_utts=1, require_speaker_emb=True)[0]
+            with torch.no_grad():
+                direct_ema = ema_m.module.sample_sway(
+                    torch.from_numpy(utt["frame_ph"])[None],
+                    torch.from_numpy(utt["frame_st"])[None],
+                    torch.from_numpy(utt["speaker_emb"])[None],
+                    torch.from_numpy(utt["f0_hz"])[None],
+                    torch.from_numpy(utt["vuv"])[None],
+                    torch.from_numpy(utt["energy"])[None],
+                    steps=4, solver="euler", seed=42 + 1000,
+                )[0].numpy()
+            saved = np.load(rep["eval"]["utterances"][0]["pred_mel_npy"])
+            np.testing.assert_allclose(saved, direct_ema, atol=1e-5, rtol=1e-5)
+
+    def test_cosine_lr_decay_endpoint_min_lr(self) -> None:
+        base_lr = 3e-4
+        min_lr = 1e-5
+        warmup = 200
+        total = 2000
+
+        self.assertAlmostEqual(sf.compute_lr(0, total, base_lr, min_lr, warmup), min_lr, places=10)
+        self.assertAlmostEqual(
+            sf.compute_lr(warmup // 2, total, base_lr, min_lr, warmup),
+            0.5 * (base_lr + min_lr),
+            places=10,
+        )
+        self.assertAlmostEqual(sf.compute_lr(warmup, total, base_lr, min_lr, warmup), base_lr, places=10)
+        mid = (warmup + total) // 2
+        self.assertAlmostEqual(
+            sf.compute_lr(mid, total, base_lr, min_lr, warmup),
+            0.5 * (base_lr + min_lr),
+            places=10,
+        )
+        self.assertAlmostEqual(sf.compute_lr(total, total, base_lr, min_lr, warmup), min_lr, places=12)
+        self.assertAlmostEqual(sf.compute_lr(total + 500, total, base_lr, min_lr, warmup), min_lr, places=12)
+        # Edge cases
+        self.assertAlmostEqual(sf.compute_lr(1, 1, base_lr, min_lr, warmup), base_lr, places=12)
+        self.assertAlmostEqual(sf.compute_lr(0, 100, base_lr, min_lr, 0), base_lr, places=12)
+        self.assertAlmostEqual(sf.compute_lr(100, 100, base_lr, min_lr, 0), min_lr, places=12)
+
+    def test_speaking_rate_shortens_frames_and_preserves_f0(self) -> None:
+        u = _make_synthetic_utt("rate_utt", n_frames=120, seed=7)
+        rate = 1.2
+        ph_w, st_w, f0_w, vv_w, en_w = sf.warp_conditioning_rate(
+            u["frame_ph"], u["frame_st"], u["f0_hz"], u["vuv"], u["energy"], speaking_rate=rate
+        )
+        expected_len = int(round(120 / rate))
+        self.assertEqual(len(ph_w), expected_len)
+        self.assertEqual(len(st_w), expected_len)
+        self.assertEqual(len(f0_w), expected_len)
+        self.assertEqual(len(vv_w), expected_len)
+        self.assertEqual(len(en_w), expected_len)
+        self.assertEqual(ph_w.dtype, np.int64)
+        self.assertTrue(set(ph_w.tolist()).issubset(set(u["frame_ph"].tolist())))
+
+        orig_voiced = u["f0_hz"][u["vuv"] > 0.5]
+        new_voiced = f0_w[vv_w > 0.5]
+        self.assertGreater(new_voiced.size, 0)
+        # Zero pitch shift: voiced F0 range preserved in Hz, unvoiced remains exact 0
+        self.assertGreaterEqual(float(new_voiced.min()), float(orig_voiced.min()) - 1e-4)
+        self.assertLessEqual(float(new_voiced.max()), float(orig_voiced.max()) + 1e-4)
+        self.assertAlmostEqual(float(new_voiced.mean()), float(orig_voiced.mean()), delta=2.0)
+        self.assertTrue(np.all(f0_w[vv_w <= 0.5] == 0.0))
+
+        # Verify evaluate_and_render respects speaking_rate and computes finite metrics
+        with tempfile.TemporaryDirectory() as td:
+            model = _make_tiny_model(seed=3)
+            ev = sf.evaluate_and_render(
+                model=model,
+                utts=[u],
+                out_dir=Path(td),
+                device=torch.device("cpu"),
+                ode_steps=4,
+                speaking_rate=rate,
+            )
+            row = ev["utterances"][0]
+            self.assertEqual(row["pred_frames"], expected_len)
+            arr = np.load(row["pred_mel_npy"])
+            self.assertEqual(arr.shape, (128, expected_len))
+            self.assertTrue(np.isfinite(row["mel_l1"]))
+            self.assertGreater(row["rtf"], 0.0)
+
+    def test_export_oof_mels_valid_npy_and_vocoder_index(self) -> None:
+        model = _make_tiny_model(seed=4)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wp1 = root / "clip_alpha.wav"
+            wp2 = root / "clip_beta.wav"
+            write_wav_pcm16(wp1, np.zeros(SAMPLE_RATE // 4, dtype=np.float32), sr=SAMPLE_RATE)
+            write_wav_pcm16(wp2, np.zeros(SAMPLE_RATE // 4, dtype=np.float32), sr=SAMPLE_RATE)
+            u1 = _make_synthetic_utt("uid_1", n_frames=40, seed=11, wav_path=str(wp1))
+            u2 = _make_synthetic_utt("uid_2", n_frames=55, seed=12, wav_path=str(wp2))
+            # Duplicate stem test: u3 shares wav stem with u1
+            u3 = _make_synthetic_utt("uid_3", n_frames=30, seed=13, wav_path=str(wp1))
+
+            oof_dir = root / "oof"
+            summary = sf.export_oof_mels(
+                model=model,
+                utts=[u1, u2, u3],
+                oof_dir=oof_dir,
+                device=torch.device("cpu"),
+                ode_steps=4,
+                solver="euler",
+            )
+            self.assertEqual(summary["n_exported"], 3)
+            self.assertGreater(summary["mean_rtf"], 0.0)
+            man_path = oof_dir / "manifest.json"
+            self.assertTrue(man_path.is_file())
+            man = json.loads(man_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(man["entries"]), 3)
+            seen_paths = set()
+            for ent, expected_t in zip(man["entries"], [40, 55, 30]):
+                for field in ("mel_path", "sha256", "wav_path", "stem", "n_mels", "n_frames"):
+                    self.assertIn(field, ent)
+                p = Path(ent["mel_path"])
+                self.assertTrue(p.is_file())
+                self.assertNotIn(p, seen_paths)
+                seen_paths.add(p)
+                arr = np.load(p)
+                self.assertEqual(arr.dtype, np.float32)
+                self.assertEqual(arr.shape, (128, expected_t))
+                self.assertTrue(np.isfinite(arr).all())
+
+            # Direct <stem>.npy naming for train_voxvoc03_128_gan.py --oof-mel-dir
+            self.assertTrue((oof_dir / "clip_alpha.npy").is_file())
+            self.assertTrue((oof_dir / "clip_beta.npy").is_file())
+            self.assertTrue((oof_dir / "clip_alpha_uid_3.npy").is_file())
+            # Also confirm manifest.json sha256 matches real WAV bytes
+            self.assertEqual(man["entries"][0]["sha256"], sf._file_sha256(wp1))
+            self.assertEqual(man["entries"][1]["sha256"], sf._file_sha256(wp2))
+            # If soundfile is installed, verify live compatibility with train_voxvoc03_128_gan
+            try:
+                from train_voxvoc03_128_gan import _load_oof_manifest_index
+
+                by_sha, by_stem = _load_oof_manifest_index(oof_dir)
+                self.assertIn("clip_alpha", by_stem)
+                self.assertIn("clip_beta", by_stem)
+                self.assertGreaterEqual(len(by_sha), 2)
+            except ModuleNotFoundError:
+                pass
+
+    def test_resume_ckpt_roundtrip_fp32_fp16_and_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            man_train = _write_synthetic_manifest(
+                root,
+                [
+                    ("t1", "spk_a", "train", 0.20),
+                    ("t2", "spk_b", "train", 0.22),
+                    ("t3", "spk_c", "train", 0.18),
+                ],
+                manifest_name="train.jsonl",
+            )
+            man_eval = _write_synthetic_manifest(
+                root,
+                [("e1", "spk_z", "test_heldout", 0.21)],
+                manifest_name="eval.jsonl",
+            )
+            out1 = root / "run1"
+            oof_dir = root / "oof_e2e"
+            rc1 = sf.main([
+                "--aligned-manifest", str(man_train),
+                "--eval-manifest", str(man_eval),
+                "--max-utts", "0",
+                "--eval-utts", "2",
+                "--steps", "3",
+                "--batch-size", "2",
+                "--warmup-steps", "1",
+                "--min-lr", "1e-5",
+                "--ema-decay", "0.95",
+                "--d-model", "32",
+                "--n-heads", "4",
+                "--ff-dim", "64",
+                "--conv-k", "5",
+                "--n-layers", "1",
+                "--ode-steps", "4",
+                "--solver", "rk2",
+                "--cfg-dropout", "0.1",
+                "--cfg-scale", "1.2",
+                "--log-every", "1",
+                "--export-oof-mels", str(oof_dir),
+                "--device", "cpu",
+                "--out-dir", str(out1),
+            ])
+            self.assertEqual(rc1, 0)
+            rep1 = json.loads((out1 / "overfit_report.json").read_text(encoding="utf-8"))
+            for key in (
+                "ema_decay", "speaking_rate", "ode_steps", "mean_rtf",
+                "mean_mel_l1", "mean_cos_norm", "mean_cos_raw", "loss_history",
+                "heldout_eval", "oof_export",
+            ):
+                self.assertIn(key, rep1)
+            self.assertEqual(rep1["n_utts_total"], 3)
+            self.assertEqual(rep1["n_speakers"], 3)
+            self.assertEqual(rep1["heldout_eval"]["n_utts"], 1)
+            self.assertEqual(rep1["oof_export"]["n_exported"], 4)  # 3 train + 1 heldout
+            self.assertEqual(len(rep1["loss_history"]), 3)
+            self.assertAlmostEqual(rep1["loss_history"][-1]["lr"], 1e-5, places=10)
+            self.assertGreater(rep1["mean_rtf"], 0.0)
+            self.assertTrue(math.isfinite(rep1["mean_mel_l1"]))
+
+            # Resume from fp32 ckpt to step 5 and save fp16 ckpt
+            ckpt1 = out1 / "speech_flow_128.pt"
+            out2 = root / "run2_fp16"
+            rc2 = sf.main([
+                "--aligned-manifest", str(man_train),
+                "--resume-ckpt", str(ckpt1),
+                "--steps", "5",
+                "--batch-size", "2",
+                "--ckpt-fp16",
+                "--ode-steps", "4",
+                "--device", "cpu",
+                "--out-dir", str(out2),
+            ])
+            self.assertEqual(rc2, 0)
+            rep2 = json.loads((out2 / "overfit_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep2["start_step"], 3)
+            self.assertEqual(rep2["steps"], 5)
+            ckpt2 = out2 / "speech_flow_128.pt"
+            self.assertLess(ckpt2.stat().st_size, ckpt1.stat().st_size)
+
+            # Verify fp16 checkpoint keeps norm buffers in float32 and evaluates cleanly
+            raw2 = sf.load_checkpoint(ckpt2, torch.device("cpu"))
+            self.assertEqual(raw2["model"]["mel_mean"].dtype, torch.float32)
+            self.assertEqual(raw2["model"]["out_proj.weight"].dtype, torch.float16)
+            self.assertEqual(raw2["ema_model"]["out_proj.weight"].dtype, torch.float16)
+
+            out3 = root / "run3_eval_fp16"
+            rc3 = sf.main([
+                "--aligned-manifest", str(man_train),
+                "--resume-ckpt", str(ckpt2),
+                "--eval-only",
+                "--ode-steps", "4",
+                "--device", "cpu",
+                "--out-dir", str(out3),
+            ])
+            self.assertEqual(rc3, 0)
+            rep3 = json.loads((out3 / "overfit_report.json").read_text(encoding="utf-8"))
+            self.assertGreater(rep3["mean_rtf"], 0.0)
+            self.assertTrue(math.isfinite(rep3["mean_mel_l1"]))
+
+            # Legacy checkpoint (no ema_model key) loads cleanly
+            legacy_ckpt = root / "legacy.pt"
+            legacy_payload = {k: v for k, v in raw2.items() if k != "ema_model"}
+            torch.save(legacy_payload, legacy_ckpt)
+            out4 = root / "run4_legacy"
+            rc4 = sf.main([
+                "--aligned-manifest", str(man_train),
+                "--resume-ckpt", str(legacy_ckpt),
+                "--eval-only",
+                "--ode-steps", "4",
+                "--device", "cpu",
+                "--out-dir", str(out4),
+            ])
+            self.assertEqual(rc4, 0)
+
+    def test_streaming_norm_stats_matches_exact_concat(self) -> None:
+        utts = [
+            _make_synthetic_utt("a", n_frames=37, seed=21),
+            _make_synthetic_utt("b", n_frames=83, seed=22),
+            _make_synthetic_utt("c", n_frames=19, seed=23),
+        ]
+        m_mean, m_std, e_mean, e_std = sf.compute_norm_stats(utts)
+        cat_m = np.concatenate([u["mel"] for u in utts], axis=1)
+        cat_e = np.concatenate([u["energy"] for u in utts], axis=0)
+        np.testing.assert_allclose(m_mean, cat_m.mean(axis=1), atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(m_std, np.maximum(cat_m.std(axis=1), 0.1), atol=1e-5, rtol=1e-5)
+        self.assertAlmostEqual(e_mean, float(cat_e.mean()), places=5)
+        self.assertAlmostEqual(e_std, max(float(cat_e.std()), 0.1), places=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

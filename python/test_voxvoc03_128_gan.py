@@ -44,8 +44,11 @@ from train_voxvoc03_128_gan import (  # noqa: E402
     EXPECTED_VOXVOC03_BYTES,
     FLAG_CARRIER_COVERAGE_MASK,
     FLAG_LF_CARRIER,
+    FLAG_MICRO_JITTER,
     FLAG_NOISE_RESIDUAL_WEIGHT,
     FLAG_PHASE_MOD_NOISE,
+    FLAGS_V3_STUDIO_GLASS,
+    NOISE_SOFT_CLIP_SIGMA,
     VOCOS3_DIM,
     VOCOS3_HIDDEN_DIM,
     VOCOS3_IN_CH,
@@ -61,22 +64,30 @@ from train_voxvoc03_128_gan import (  # noqa: E402
     PhaseAwareMRSTFTLoss,
     SoftPiriformBalanceLoss,
     Vocos48kV3,
+    WavClipRecord,
     _apply_nyquist_mask_wav,
+    _find_oof_mel_npy,
     adversarial_d_loss,
     adversarial_g_loss,
     anti_wrapping_fn,
+    apply_micro_jitter_f0_torch,
     build_arg_parser,
     build_harmonic_weights,
+    compute_expected_voxvoc_bytes,
     compute_masked_mel_losses,
     compute_valid_max_hz,
     discover_pure_synthv_wav_dirs,
     export_voxvoc02_bin,
     feature_matching_loss,
+    gci_burst_envelope_from_phase01_torch,
     load_voxvoc02_bin,
+    load_voxvoc03_items,
+    micro_jitter_cents_f32,
     parse_low_band_dir_tokens_arg,
     parse_wav_dirs_arg,
     run_voxvoc03_train_step,
     sample_voxvoc03_batch,
+    soft_clip_noise_torch,
     train_voxvoc03_128_gan,
     verify_voxvoc02_roundtrip,
 )
@@ -759,6 +770,228 @@ class TestVoxVoc03128GAN(unittest.TestCase):
             )
         finally:
             gen_tiny.forward = orig_forward
+
+    def test_07_flag_micro_jitter_flags31_rust_parity_and_oof_safety(self) -> None:
+        """Verify FLAG_MICRO_JITTER (flags=31), Rust parity, --export-fp16, and OOF glob/stem safety."""
+        # 1. Exact bitmask & curve invariants matching crates/ursula-engine/src/vocos.rs
+        self.assertEqual(FLAG_MICRO_JITTER, 1 << 4)
+        self.assertEqual(DEFAULT_FLAGS, 15)
+        self.assertEqual(FLAGS_V3_STUDIO_GLASS, 31)
+
+        jit_300 = micro_jitter_cents_f32(300, hop_length=HOP_LENGTH, sample_rate=SAMPLE_RATE)
+        self.assertTrue(np.all(np.isfinite(jit_300)))
+        self.assertLess(abs(float(np.mean(jit_300))), 1e-2)
+        self.assertLess(abs(float(np.sqrt(np.mean(jit_300 * jit_300))) - 4.5), 0.05)
+
+        f0_edge = torch.tensor([[0.0, 35.0, 40.0, 40.1, 220.0, float("nan")]], dtype=torch.float32)
+        f0_jit = apply_micro_jitter_f0_torch(f0_edge, hop_length=HOP_LENGTH, sample_rate=SAMPLE_RATE)
+        self.assertEqual(float(f0_jit[0, 0].item()), 0.0)
+        self.assertEqual(float(f0_jit[0, 1].item()), 35.0)
+        self.assertEqual(float(f0_jit[0, 2].item()), 40.0)
+        self.assertGreaterEqual(float(f0_jit[0, 3].item()), 40.001)
+        self.assertTrue(math.isnan(float(f0_jit[0, 5].item())))
+
+        raw_n = torch.tensor([-20.0, -3.0, 0.0, 3.0, 20.0, float("nan"), float("inf")])
+        clipped = soft_clip_noise_torch(raw_n)
+        self.assertTrue(torch.isfinite(clipped).all())
+        self.assertLessEqual(float(clipped.abs().max().item()), NOISE_SOFT_CLIP_SIGMA + 1e-6)
+        self.assertEqual(float(clipped[5].item()), 0.0)
+        self.assertEqual(float(clipped[6].item()), 0.0)
+
+        grid = torch.linspace(0.0, 1.0, 4097)[:-1]
+        env = gci_burst_envelope_from_phase01_torch(grid)
+        self.assertTrue(torch.isfinite(env).all())
+        env_rms = float(torch.sqrt((env * env).mean()).item())
+        self.assertAlmostEqual(env_rms, 1.0, places=4)
+        # Verify continuity across wrap boundary (0.9999 vs 0.0001)
+        e_lo = float(gci_burst_envelope_from_phase01_torch(torch.tensor(0.9999)).item())
+        e_hi = float(gci_burst_envelope_from_phase01_torch(torch.tensor(0.0001)).item())
+        self.assertLess(abs(e_lo - e_hi), 1e-3)
+
+        # 2. flags=31 forward/backward with 0 NaNs + measurable pitch-flutter phase variation vs flags=15
+        torch.manual_seed(31)
+        gen15 = Vocos48kV3(dim=32, hidden_dim=64, n_blocks=2, num_harmonics=32, flags=15)
+        gen31 = Vocos48kV3(dim=32, hidden_dim=64, n_blocks=2, num_harmonics=32, flags=31)
+        gen31.load_state_dict(gen15.state_dict(), strict=True)
+
+        T = 40
+        mel = (torch.randn(1, 128, T) * 1.5 - 3.5).detach().requires_grad_(True)
+        f0 = torch.cat([torch.full((1, 30), 261.63), torch.zeros((1, 10))], dim=1)
+        noise = torch.randn(1, T * HOP_LENGTH)
+
+        # Exact bit-exactness of flags=15 repeated call
+        with torch.no_grad():
+            y15_a = gen15(mel.detach(), f0, noise_override=noise)
+            y15_b = gen15(mel.detach(), f0, noise_override=noise)
+            self.assertTrue(torch.equal(y15_a, y15_b))
+
+            # Pitch flutter produces measurable phase difference in carrier harmonic phasor
+            uh15, un15 = gen15.carrier(f0, noise_override=noise)
+            uh31, un31 = gen31.carrier(f0, noise_override=noise)
+            harm_phase_diff = float((uh31 - uh15).abs().mean().item())
+            noise_diff = float((un31 - un15).abs().mean().item())
+            self.assertGreater(harm_phase_diff, 1e-2)
+            self.assertGreater(noise_diff, 1e-2)
+
+            # Verify flags=23 (FLAG_MICRO_JITTER without FLAG_PHASE_MOD_NOISE) matches vocos.rs:
+            # soft-clip only, distinct from flags=31 post-GCI burst modulation!
+            gen23 = Vocos48kV3(dim=32, hidden_dim=64, n_blocks=2, num_harmonics=32, flags=15 & ~FLAG_PHASE_MOD_NOISE | FLAG_MICRO_JITTER)
+            uh23, un23 = gen23.carrier(f0, noise_override=noise)
+            self.assertTrue(torch.allclose(uh23, uh31, atol=1e-6))
+            self.assertGreater(float((un23 - un31).abs().mean().item()), 1e-2)
+
+        y31 = gen31(mel, f0, noise_override=noise)
+        self.assertEqual(tuple(y31.shape), (1, T * HOP_LENGTH))
+        self.assertTrue(torch.isfinite(y31).all())
+        y31.pow(2).mean().backward()
+        self.assertIsNotNone(mel.grad)
+        self.assertTrue(torch.isfinite(mel.grad).all())
+        self.assertGreater(float(mel.grad.abs().sum().item()), 0.0)
+        for name, p in gen31.named_parameters():
+            if p.grad is not None:
+                self.assertTrue(torch.isfinite(p.grad).all(), f"Non-finite grad for {name}")
+
+        # 3. VOXVOC02 roundtrip + --export-fp16 CLI flag + exact Rust parity for flags=31!
+        cli_args = build_arg_parser().parse_args(
+            ["--wav-dirs", "/tmp", "--flags", "31", "--export-fp16"]
+        )
+        self.assertEqual(cli_args.flags, 31)
+        self.assertTrue(cli_args.export_fp16)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            bin_path = td_p / "voxvoc03_flags31.bin"
+            rt_path = td_p / "voxvoc03_flags31_rt.bin"
+            meta = export_voxvoc02_bin(gen31, bin_path, magic=VOXVOC02_MAGIC, write_sha256=True)
+            expected_sz = compute_expected_voxvoc_bytes(
+                n_mels=128, dim=32, hidden_dim=64, n_blocks=2, dw_kernel=7, embed_kernel=7, n_fft=2048
+            )
+            self.assertEqual(meta["file_size_bytes"], expected_sz)
+            self.assertEqual(meta["flags"], 31)
+            self.assertEqual(meta["weight_dtype"], "f16")
+            self.assertEqual(meta["norm_bias_dtype"], "f32")
+            rt = verify_voxvoc02_roundtrip(bin_path, rt_path)
+            self.assertTrue(rt["passed"], f"flags=31 VOXVOC02 roundtrip failed: {rt}")
+
+            # Verify compiled Rust binary loads & matches flags=31 bit-accurately!
+            self.assertTrue(RUST_URSULA_BIN.is_file(), f"Missing Rust binary at {RUST_URSULA_BIN}")
+            mel_np = mel.detach().cpu().numpy()[0].astype(np.float32)
+            f0_np = f0.detach().cpu().numpy()[0].astype(np.float32)
+            noise_np = noise.detach().cpu().numpy()[0].astype(np.float32)
+            mel_bin = td_p / "mel31.f32"
+            f0_bin = td_p / "f0_31.f32"
+            noise_bin = td_p / "noise31.f32"
+            rust_wav_path = td_p / "rust31.wav"
+            mel_np.astype("<f4").tofile(mel_bin)
+            f0_np.astype("<f4").tofile(f0_bin)
+            noise_np.astype("<f4").tofile(noise_bin)
+
+            proc = subprocess.run(
+                [
+                    str(RUST_URSULA_BIN),
+                    "vocode-vocos",
+                    str(bin_path),
+                    str(mel_bin),
+                    str(f0_bin),
+                    str(T),
+                    str(rust_wav_path),
+                    "--noise-f32",
+                    str(noise_bin),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Rust vocode-vocos flags=31 failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}",
+            )
+            rust_wav, rust_sr = sf.read(str(rust_wav_path), dtype="float32")
+            self.assertEqual(rust_sr, SAMPLE_RATE)
+            self.assertEqual(len(rust_wav), T * HOP_LENGTH)
+            self.assertTrue(np.all(np.isfinite(rust_wav)))
+
+            py_model = load_voxvoc02_bin(bin_path).cpu().eval()
+            with torch.no_grad():
+                py_wav = (
+                    py_model(
+                        torch.from_numpy(mel_np)[None, :, :],
+                        torch.from_numpy(f0_np)[None, :],
+                        noise_override=torch.from_numpy(noise_np)[None, :],
+                    )[0]
+                    .cpu()
+                    .numpy()
+                )
+            diff = np.abs(py_wav - rust_wav)
+            max_diff = float(diff.max())
+            rms_diff = float(np.sqrt(np.mean(diff * diff)))
+            print(
+                f"[RUST PARITY flags=31] max_abs_diff={max_diff:.2e}, rms_diff={rms_diff:.2e}",
+                flush=True,
+            )
+            self.assertLess(max_diff, 5e-3, f"flags=31 Python vs Rust max_abs_diff too high: {max_diff}")
+            self.assertLess(rms_diff, 1e-3, f"flags=31 Python vs Rust rms_diff too high: {rms_diff}")
+
+        # 4. --oof-mel-dir glob/stem safety & real_oof_128 > 0 verification
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            wav_dir = td_p / "wavs"
+            oof_dir = td_p / "oof_mels"
+            cache_dir = td_p / "cache"
+            wav_dir.mkdir()
+            oof_dir.mkdir()
+
+            w_ok = _make_synthetic_singing_wav(0.85, 261.63, seed=301)
+            w_nan = _make_synthetic_singing_wav(0.85, 293.66, seed=302)
+            p_ok = wav_dir / "natalie_2-[take1].wav"
+            p_nan = wav_dir / "solaria-corrupt.wav"
+            sf.write(str(p_ok), w_ok, SAMPLE_RATE, subtype="PCM_16")
+            sf.write(str(p_nan), w_nan, SAMPLE_RATE, subtype="PCM_16")
+
+            import hashlib
+
+            sha_ok = hashlib.sha256(p_ok.read_bytes()).hexdigest()
+            sha_nan = hashlib.sha256(p_nan.read_bytes()).hexdigest()
+
+            # Valid [128, T] OOF mel with glob metacharacters `[take1]` in stem
+            mel_ok = extract_mel_128(w_ok).astype(np.float32) + 0.03
+            np.save(oof_dir / f"flow_{p_ok.stem}_{sha_ok[:8]}.npy", mel_ok)
+
+            # Corrupt NaN OOF mel -> must be rejected cleanly
+            mel_nan = extract_mel_128(w_nan).astype(np.float32)
+            mel_nan[10, 5] = np.nan
+            np.save(oof_dir / f"{p_nan.stem}.npy", mel_nan)
+
+            # Ambiguous duplicate short-hash fallback -> must be rejected cleanly
+            w_amb = _make_synthetic_singing_wav(0.85, 329.63, seed=303)
+            p_amb = wav_dir / "hayden_2-amb.wav"
+            sf.write(str(p_amb), w_amb, SAMPLE_RATE, subtype="PCM_16")
+            sha_amb = hashlib.sha256(p_amb.read_bytes()).hexdigest()
+            mel_amb = extract_mel_128(w_amb).astype(np.float32)
+            np.save(oof_dir / f"a_{sha_amb[:8]}.npy", mel_amb)
+            np.save(oof_dir / f"b_{sha_amb[:8]}.npy", mel_amb)
+
+            recs = [
+                WavClipRecord(path=p_ok, name=p_ok.stem, sha256=sha_ok, duration_s=0.85, sample_rate=SAMPLE_RATE),
+                WavClipRecord(path=p_nan, name=p_nan.stem, sha256=sha_nan, duration_s=0.85, sample_rate=SAMPLE_RATE),
+                WavClipRecord(path=p_amb, name=p_amb.stem, sha256=sha_amb, duration_s=0.85, sample_rate=SAMPLE_RATE),
+            ]
+            mel_fn = MelSpectrogram48k128()
+            items, real_oof_128 = load_voxvoc03_items(
+                recs, cache_dir=cache_dir, mel_fn=mel_fn, device=torch.device("cpu"),
+                oof_mel_dir=oof_dir, crop_frames=48,
+            )
+            self.assertEqual(len(items), 3)
+            self.assertEqual(real_oof_128, 1)
+            self.assertGreater(real_oof_128, 0)
+            by_name = {it["name"]: it for it in items}
+            self.assertIsNotNone(by_name[p_ok.stem]["oof_mel"])
+            self.assertTrue(np.all(np.isfinite(by_name[p_ok.stem]["oof_mel"])))
+            self.assertIsNone(by_name[p_nan.stem]["oof_mel"])
+            self.assertIsNone(by_name[p_amb.stem]["oof_mel"])
+            # Also confirm direct helper returns None on nonexistent directory
+            self.assertIsNone(_find_oof_mel_npy(td_p / "does_not_exist", recs[0], 100))
 
 
 if __name__ == "__main__":

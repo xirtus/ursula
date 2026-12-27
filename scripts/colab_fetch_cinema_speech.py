@@ -62,10 +62,42 @@ MANIFEST_REQUIRED_FIELDS: tuple[str, ...] = (
     "duration_s",
     "snr_db",
     "hf_ratio",
+    "native_sr_hz",
     "license_tier",
     "acoustic_role",
     "split",
 )
+
+# Priority order for upstream transcript extraction across HF datasets.
+TEXT_FIELD_CANDIDATES: tuple[str, ...] = (
+    "text",
+    "text_normalized",
+    "text_original",
+    "normalized_text",
+    "spoken_text",
+    "transcription",
+    "transcript",
+    "sentence",
+    "utterance",
+    "caption",
+    "statement",
+)
+
+# Exact RAVDESS standard statement text mapping (statement codes 01 / 02).
+RAVDESS_STATEMENT_MAP: dict[str, str] = {
+    "1": "Kids are talking by the door.",
+    "01": "Kids are talking by the door.",
+    "2": "Dogs are sitting by the door.",
+    "02": "Dogs are sitting by the door.",
+}
+
+_NUMERIC_OR_PUNCT_ONLY_RE = re.compile(r"^[^a-zA-Z]+$")
+_SHOW_TITLE_SEP_RE = re.compile(r"\s+[—–]\s+|\s+--\s+")
+_PLACEHOLDER_STEM_RE = re.compile(
+    r"^(?:track|clip|seg|segment|ep|episode|part|file|audio|sample|take|row|utt|utterance|wav|item)[\s_-]*\d+(?:[\s_-]+\d+)*$",
+    re.IGNORECASE,
+)
+_ARCHIVE_SHOW_SOURCES: frozenset[str] = frozenset({"archive_otr", "archive_noir"})
 
 # Acoustic firewall thresholds
 MIN_SEG_S = 2.0
@@ -141,6 +173,7 @@ class SourceSpec:
     archive_query: str = ""
     fallback_repos: tuple[str, ...] = ()
     notes: str = ""
+    default_native_sr_hz: int = TARGET_SAMPLE_RATE
 
     def cap_for_profile(self, profile: str) -> int:
         if profile == "quick":
@@ -185,6 +218,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         quick_cap=400,
         cinema_cap=1600,
         full_cap=6000,
+        default_native_sr_hz=48000,
         notes="48 kHz dry multi-speaker studio speech (110 speakers, accents).",
     ),
     "expresso": SourceSpec(
@@ -199,6 +233,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         quick_cap=400,
         cinema_cap=1500,
         full_cap=4000,
+        default_native_sr_hz=48000,
         notes="48 kHz dry read + improvised expressive acting.",
     ),
     "libritts_r": SourceSpec(
@@ -216,6 +251,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         full_cap=8000,
         split_hint="train.clean.100",
         fallback_repos=("mythicinmemory/libritts_r_filtered",),
+        default_native_sr_hz=24000,
         notes="Restored LibriTTS-R clean-100 audiobook speech (7.6 GB) first; use 24kHz high-band mask >12kHz.",
     ),
     "ravdess": SourceSpec(
@@ -230,6 +266,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         quick_cap=300,
         cinema_cap=1200,
         full_cap=2500,
+        default_native_sr_hz=48000,
         notes="48 kHz studio emotional speech (24 actors, 8 emotions).",
     ),
     "lj_speech": SourceSpec(
@@ -245,6 +282,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         cinema_cap=1200,
         full_cap=4000,
         split_hint="full",
+        default_native_sr_hz=22050,
         notes=(
             "Public-domain crisp single-speaker audiobook narration via non-script parquet mirror "
             "(keithito/lj_speech ships lj_speech.py rejected by datasets>=4; "
@@ -265,6 +303,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         full_cap=3000,
         subdir_filter="english",
         fallback_repos=("AaronZ345/GTSinger",),
+        default_native_sr_hz=48000,
         notes="48 kHz dry singing technique corpus (English subset).",
     ),
     # ------------------------------------------------------------------
@@ -282,6 +321,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         quick_cap=350,
         cinema_cap=1400,
         full_cap=4000,
+        default_native_sr_hz=24000,
         notes="Non-verbal vocalizations (laughs, sighs, coughs, gasps, breaths).",
     ),
     "emovdb": SourceSpec(
@@ -297,6 +337,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         cinema_cap=1200,
         full_cap=3500,
         subdir_filter="emov_db/",
+        default_native_sr_hz=16000,
         notes=(
             "Emotional voice acting (amused, angry, disgusted, sleepy, neutral) via raw WAVs in "
             "niobures/EmoV-DB (Abhinay45/EmovDB only contains alignment scripts, no audio files; "
@@ -316,6 +357,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         cinema_cap=0,
         full_cap=0,
         subdir_filter="emotion",
+        default_native_sr_hz=24000,
         notes="SYNTHETIC (echo-tts/chatterbox-vc) — excluded from real-human default profiles! Pass --sources voice_acting_pipeline explicitly only for synthetic tests. Set HF_TOKEN for faster shard downloads.",
     ),
     "story_tts": SourceSpec(
@@ -330,6 +372,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         quick_cap=0,
         cinema_cap=0,
         full_cap=0,
+        default_native_sr_hz=24000,
         notes=(
             "Mandarin StoryTTS (non-English) — excluded from default English profiles; pass --sources story_tts explicitly for Mandarin. "
             "Ships StoryTTS.zip (5.47 GB) + transcript (hf_zip backend with zip-slip protection)."
@@ -348,6 +391,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         cinema_cap=600,
         full_cap=2000,
         subdir_filter="movie-en1",
+        default_native_sr_hz=24000,
         notes="ISCSLP 2026 CoT-TTS movie-en1 dramatic cinema dialogue sample.",
     ),
     "expressive_speech": SourceSpec(
@@ -362,6 +406,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         quick_cap=250,
         cinema_cap=1200,
         full_cap=4000,
+        default_native_sr_hz=24000,
         notes="Annotated expressive speech with rich acting prosody.",
     ),
     "archive_otr": SourceSpec(
@@ -377,6 +422,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         cinema_cap=600,
         full_cap=2500,
         archive_query='collection:(oldtimeradio) AND mediatype:(audio) AND language:(eng OR English)',
+        default_native_sr_hz=16000,
         notes="Archive.org classic Old Time Radio dramas (Suspense, X Minus One, Shadow) — requires per-recording public-domain verification.",
     ),
     "archive_noir": SourceSpec(
@@ -392,6 +438,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         cinema_cap=400,
         full_cap=1500,
         archive_query='(subject:"film noir" OR title:"film noir" OR subject:"radio noir") AND mediatype:(audio OR movies) AND licenseurl:(*publicdomain* OR *zero*)',
+        default_native_sr_hz=16000,
         notes="Archive.org film noir dialogue audio tracks — requires per-recording public-domain verification.",
     ),
     "archive_librivox": SourceSpec(
@@ -407,6 +454,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         cinema_cap=600,
         full_cap=2500,
         archive_query='collection:(librivoxaudio) AND (subject:"dramatic" OR title:"dramatic reading") AND mediatype:(audio)',
+        default_native_sr_hz=22050,
         notes="Archive.org LibriVox public-domain dramatic readings & plays.",
     ),
 }
@@ -527,6 +575,63 @@ def infer_emotion_and_nonverbals(text: str, relpath: str = "") -> tuple[str, lis
     return emotion, tags
 
 
+def _coerce_positive_sr(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        sr = int(val)
+    except (TypeError, ValueError):
+        return None
+    return sr if sr > 0 else None
+
+
+def _extract_row_text(row: dict[str, Any]) -> str:
+    """Extract the first non-empty transcript string from a dataset row.
+
+    Checks ``TEXT_FIELD_CANDIDATES`` in order, ignoring empty/whitespace values,
+    and maps RAVDESS numeric ``statement`` codes (``01``/``1``, ``02``/``2``) to
+    their exact standard spoken sentences.
+    """
+    for field in TEXT_FIELD_CANDIDATES:
+        if field not in row:
+            continue
+        val = row[field]
+        if val is None or isinstance(val, bool):
+            continue
+        raw = " ".join(str(val).split())
+        if not raw:
+            continue
+        if field == "statement":
+            mapped = RAVDESS_STATEMENT_MAP.get(raw)
+            if mapped is not None:
+                return mapped
+        return raw
+    return ""
+
+
+def needs_whisper_transcript(
+    text: str,
+    source_dataset: str = "",
+    *,
+    transcript_source: str = "",
+) -> bool:
+    """Return True when a manifest transcript is missing, numeric, or a placeholder."""
+    if transcript_source == "whisper":
+        return False
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return True
+    if _NUMERIC_OR_PUNCT_ONLY_RE.match(cleaned):
+        return True
+    if _SHOW_TITLE_SEP_RE.search(cleaned):
+        return True
+    if _PLACEHOLDER_STEM_RE.match(cleaned):
+        return True
+    if source_dataset.strip().lower() in _ARCHIVE_SHOW_SOURCES:
+        return True
+    return False
+
+
 def build_manifest_record(
     *,
     path: str | Path,
@@ -542,6 +647,8 @@ def build_manifest_record(
     license_tier: str,
     acoustic_role: str,
     split: str,
+    native_sr_hz: int | None = None,
+    transcript_source: str | None = None,
 ) -> dict[str, Any]:
     """Construct and validate a single JSONL manifest record."""
     if channel_tag not in VALID_CHANNEL_TAGS:
@@ -555,10 +662,18 @@ def build_manifest_record(
     path_str = str(path)
     if is_excluded_path(path_str):
         raise ValueError(f"Excluded path refused from manifest: {path_str}")
-    return {
+    clean_source = sanitize_token(source_dataset, "unknown")
+    if native_sr_hz is not None:
+        if isinstance(native_sr_hz, bool) or not isinstance(native_sr_hz, int) or native_sr_hz <= 0:
+            raise ValueError(f"Invalid native_sr_hz: {native_sr_hz!r}")
+        resolved_sr = native_sr_hz
+    else:
+        spec = SOURCE_REGISTRY.get(clean_source)
+        resolved_sr = spec.default_native_sr_hz if spec is not None else TARGET_SAMPLE_RATE
+    rec: dict[str, Any] = {
         "path": path_str,
         "speaker_id": sanitize_token(speaker_id, "spk_unk"),
-        "source_dataset": sanitize_token(source_dataset, "unknown"),
+        "source_dataset": clean_source,
         "channel_tag": channel_tag,
         "emotion": sanitize_token(emotion, "neutral").lower(),
         "nonverbal_tags": [sanitize_token(t, "tag").lower() for t in nonverbal_tags if str(t).strip()],
@@ -566,10 +681,14 @@ def build_manifest_record(
         "duration_s": round(float(duration_s), 4),
         "snr_db": round(float(snr_db), 3),
         "hf_ratio": round(float(hf_ratio), 6),
+        "native_sr_hz": int(resolved_sr),
         "license_tier": license_tier,
         "acoustic_role": acoustic_role,
         "split": split,
     }
+    if transcript_source and str(transcript_source).strip():
+        rec["transcript_source"] = sanitize_token(str(transcript_source), "upstream").lower()
+    return rec
 
 
 def validate_manifest_record(rec: dict[str, Any]) -> list[str]:
@@ -592,6 +711,9 @@ def validate_manifest_record(rec: dict[str, Any]) -> list[str]:
         errors.append(f"invalid split: {rec['split']!r}")
     if not isinstance(rec["nonverbal_tags"], list):
         errors.append("nonverbal_tags must be a list")
+    sr = rec["native_sr_hz"]
+    if isinstance(sr, bool) or not isinstance(sr, int) or sr <= 0:
+        errors.append(f"invalid native_sr_hz: {sr!r}")
     if rec["acoustic_role"] == "clean" and float(rec["snr_db"]) < MIN_SNR_CLEAN_DB:
         errors.append(f"clean firewall breach: snr_db={rec['snr_db']} < {MIN_SNR_CLEAN_DB}")
     if rec["acoustic_role"] == "acting" and float(rec["snr_db"]) < MIN_SNR_ACTING_DB:
@@ -952,6 +1074,51 @@ def segment_by_rms_vad(
     return out
 
 
+def _probe_audio_native_sr_hz(src_path: Path, default_sr: int = 0) -> int:
+    """Best-effort native sample rate probe before resampling to 48 kHz."""
+    if src_path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(src_path), "rb") as wf:
+                sr = int(wf.getframerate())
+                if sr > 0:
+                    return sr
+        except Exception:
+            try:
+                _samples, sr = read_wav_mono_f32(src_path)
+                if sr > 0:
+                    return int(sr)
+            except Exception:
+                pass
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin and src_path.is_file():
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a:0",
+                    "-show_entries",
+                    "stream=sample_rate",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(src_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0:
+                lines = proc.stdout.strip().splitlines()
+                if lines and lines[0].strip().isdigit() and int(lines[0].strip()) > 0:
+                    return int(lines[0].strip())
+        except Exception:
+            pass
+    return int(default_sr) if default_sr and default_sr > 0 else 0
+
+
 def decode_to_48k_mono_wav(
     src_path: Path,
     dst_wav: Path,
@@ -1305,6 +1472,7 @@ def fetch_archive_org_source(
                         timed_out = True
                         break
                     continue
+                native_sr = _probe_audio_native_sr_hz(local_src, default_sr=spec.default_native_sr_hz) or spec.default_native_sr_hz
                 segs, rej = clean_and_segment_audio(
                     local_src,
                     out_dir / spec.key,
@@ -1331,6 +1499,7 @@ def fetch_archive_org_source(
                         duration_s=seg["duration_s"],
                         snr_db=seg["snr_db"],
                         hf_ratio=seg["hf_ratio"],
+                        native_sr_hz=native_sr,
                         license_tier=spec.license_tier,
                         acoustic_role=spec.acoustic_role,
                         split=assign_split(seg["path"]),
@@ -1395,7 +1564,13 @@ def _save_and_record_source_file(
     seen_paths: set[str],
     remaining: int,
     min_hf_ratio: float | None = None,
+    native_sr_hz: int | None = None,
 ) -> tuple[int, dict[str, int]]:
+    resolved_sr = (
+        _coerce_positive_sr(native_sr_hz)
+        or _probe_audio_native_sr_hz(src_path, default_sr=spec.default_native_sr_hz)
+        or spec.default_native_sr_hz
+    )
     segs, rejects = clean_and_segment_audio(
         src_path,
         out_dir / spec.key,
@@ -1421,6 +1596,7 @@ def _save_and_record_source_file(
             duration_s=seg["duration_s"],
             snr_db=seg["snr_db"],
             hf_ratio=seg["hf_ratio"],
+            native_sr_hz=resolved_sr,
             license_tier=spec.license_tier,
             acoustic_role=spec.acoustic_role,
             split=assign_split(seg["path"]),
@@ -1513,8 +1689,9 @@ def fetch_hf_datasets_source(
             if not _extract_hf_row_audio(audio_obj, tmp_src):
                 rejects["missing_audio"] = rejects.get("missing_audio", 0) + 1
                 continue
+            row_sr = _coerce_positive_sr(audio_obj.get("sampling_rate")) if isinstance(audio_obj, dict) else None
             spk = str(row.get("speaker_id") or row.get("speaker") or row.get("actor") or f"{spec.key}_spk")
-            text = str(row.get("text") or row.get("transcript") or row.get("normalized_text") or "")
+            text = _extract_row_text(row)
             n_add, rej = _save_and_record_source_file(
                 src_path=tmp_src,
                 out_dir=out_dir,
@@ -1527,6 +1704,7 @@ def fetch_hf_datasets_source(
                 seen_paths=seen_paths,
                 remaining=need - added,
                 min_hf_ratio=min_hf_ratio,
+                native_sr_hz=row_sr,
             )
             added += n_add
             for k, v in rej.items():
@@ -1845,6 +2023,176 @@ def fetch_hf_repo_files_source(
 
 
 # ---------------------------------------------------------------------------
+# Lazy Whisper Transcription Pass (fills empty/numeric/placeholder transcripts)
+# ---------------------------------------------------------------------------
+def _load_whisper_transcriber(model_name: str) -> tuple[str | None, Callable[[str], str] | None]:
+    """Lazy-load ``faster_whisper`` or ``transformers`` Whisper ASR pipeline.
+
+    Returns ``(backend_name, transcribe_fn)``, or ``(None, None)`` with a clear
+    warning if neither library is installed.
+    """
+    english_only = model_name.endswith(".en")
+    cuda_available = False
+    try:
+        import torch  # type: ignore
+
+        cuda_available = bool(torch.cuda.is_available())
+    except Exception:
+        cuda_available = False
+
+    try:
+        from faster_whisper import WhisperModel  # type: ignore
+
+        device = "cuda" if cuda_available else "cpu"
+        compute_type = "float16" if cuda_available else "int8"
+        try:
+            model = WhisperModel(model_name, device=device, compute_type=compute_type)
+        except Exception:
+            model = WhisperModel(model_name, device="cpu", compute_type="int8")
+
+        def _tx_faster(audio_path: str) -> str:
+            kwargs: dict[str, Any] = {"beam_size": 1, "vad_filter": False}
+            if english_only:
+                kwargs["language"] = "en"
+            segments, _info = model.transcribe(audio_path, **kwargs)
+            return " ".join(str(seg.text or "").strip() for seg in segments if str(seg.text or "").strip())
+
+        return "faster_whisper", _tx_faster
+    except ImportError:
+        pass
+    except Exception as exc:
+        print(f"[WHISPER][WARN] faster_whisper failed to load ({model_name}): {exc}", file=sys.stderr)
+
+    try:
+        from transformers import pipeline  # type: ignore
+
+        hf_model = model_name if "/" in model_name else f"openai/whisper-{model_name}"
+        device_idx = 0 if cuda_available else -1
+        pipe = pipeline("automatic-speech-recognition", model=hf_model, device=device_idx)
+
+        def _tx_transformers(audio_path: str) -> str:
+            out = pipe(audio_path)
+            if isinstance(out, dict):
+                return " ".join(str(out.get("text") or "").split())
+            return " ".join(str(out or "").split())
+
+        return "transformers", _tx_transformers
+    except ImportError:
+        pass
+    except Exception as exc:
+        print(f"[WHISPER][WARN] transformers ASR pipeline failed to load ({model_name}): {exc}", file=sys.stderr)
+
+    print(
+        "[WHISPER][WARN] Neither faster_whisper nor transformers is installed; "
+        "skipping --transcribe-missing pass. Install one with: pip install faster-whisper",
+        file=sys.stderr,
+    )
+    return None, None
+
+
+def transcribe_missing_manifest(
+    manifest_path: str | Path,
+    *,
+    model_name: str = "small.en",
+    transcriber: Callable[[str], str] | None = None,
+) -> dict[str, Any]:
+    """Fill missing/numeric/placeholder transcripts in a manifest JSONL with Whisper."""
+    mpath = Path(manifest_path)
+    if not mpath.is_file():
+        print(f"[WHISPER][WARN] Manifest not found: {mpath}", file=sys.stderr)
+        return {"backend": None, "model": model_name, "needed": 0, "updated": 0, "skipped_missing": 0, "failed": 0}
+
+    records: list[dict[str, Any]] = []
+    for raw in mpath.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict):
+            records.append(rec)
+
+    pending_indices = [
+        i
+        for i, rec in enumerate(records)
+        if needs_whisper_transcript(
+            str(rec.get("text", "")),
+            str(rec.get("source_dataset", "")),
+            transcript_source=str(rec.get("transcript_source", "")),
+        )
+    ]
+    if not pending_indices:
+        print(f"[WHISPER] No rows require transcription in {mpath} ({len(records)} rows checked).")
+        return {"backend": None, "model": model_name, "needed": 0, "updated": 0, "skipped_missing": 0, "failed": 0}
+
+    if transcriber is not None:
+        backend, tx_fn = "injected", transcriber
+    else:
+        backend, tx_fn = _load_whisper_transcriber(model_name)
+    if tx_fn is None:
+        return {
+            "backend": None,
+            "model": model_name,
+            "needed": len(pending_indices),
+            "updated": 0,
+            "skipped_missing": 0,
+            "failed": 0,
+        }
+
+    updated = 0
+    skipped_missing = 0
+    failed = 0
+    for idx in pending_indices:
+        rec = records[idx]
+        audio_path = str(rec.get("path", ""))
+        if not audio_path or not Path(audio_path).is_file():
+            skipped_missing += 1
+            continue
+        try:
+            tx = " ".join(str(tx_fn(audio_path) or "").split())
+        except Exception:
+            failed += 1
+            continue
+        if not tx:
+            failed += 1
+            continue
+        rec["text"] = tx
+        rec["transcript_source"] = "whisper"
+        emo, nvt = infer_emotion_and_nonverbals(tx, audio_path)
+        if str(rec.get("emotion", "neutral")) == "neutral" and emo != "neutral":
+            rec["emotion"] = emo
+        if nvt:
+            existing_tags = list(rec.get("nonverbal_tags") or [])
+            for tag in nvt:
+                if tag not in existing_tags:
+                    existing_tags.append(tag)
+            rec["nonverbal_tags"] = existing_tags
+        updated += 1
+
+    if updated > 0:
+        tmp = mpath.with_suffix(mpath.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            for rec in records:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        tmp.replace(mpath)
+
+    print(
+        f"[WHISPER] backend={backend} model={model_name} needed={len(pending_indices)} "
+        f"updated={updated} skipped_missing={skipped_missing} failed={failed}"
+    )
+    return {
+        "backend": backend,
+        "model": model_name,
+        "needed": len(pending_indices),
+        "updated": updated,
+        "skipped_missing": skipped_missing,
+        "failed": failed,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Planning & Public-Only Guard
 # ---------------------------------------------------------------------------
 def resolve_selected_sources(
@@ -2033,6 +2381,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Optional per-source wall-clock deadline in seconds (0 = unlimited)",
     )
+    ap.add_argument(
+        "--whisper-model",
+        type=str,
+        default="small.en",
+        help="Whisper model name for --transcribe-missing (e.g. small.en, base.en, openai/whisper-small.en)",
+    )
+    ap.add_argument(
+        "--transcribe-missing",
+        action="store_true",
+        help="Fill empty, numeric-only, or placeholder transcripts via lazy Whisper pass",
+    )
+    ap.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional explicit manifest JSONL path (with --transcribe-missing, runs transcription pass only)",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Print planned corpus firewall & caps; zero downloads")
     ap.add_argument("--self-test", action="store_true", help="Run offline synthetic VAD & acoustic firewall test")
     return ap
@@ -2044,6 +2409,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.self_test:
         return run_self_test()
+
+    if args.transcribe_missing and args.manifest is not None and not args.dry_run:
+        transcribe_missing_manifest(args.manifest.resolve(), model_name=args.whisper_model)
+        return 0
 
     try:
         selected, skipped = resolve_selected_sources(
@@ -2061,7 +2430,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     out_root = args.out_root.resolve()
     clean_dir = out_root / "raw_wavs_clean"
     acting_dir = out_root / "raw_wavs_acting"
-    manifest_path = out_root / "speech_manifest.jsonl"
+    manifest_path = args.manifest.resolve() if args.manifest is not None else out_root / "speech_manifest.jsonl"
     min_hf_override = args.min_hf_ratio if args.min_hf_ratio >= 0.0 else None
 
     plan = [s.to_plan_dict(args.profile, args.max_clips_per_source) for s in selected]
@@ -2076,6 +2445,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"[FETCH][DRY-RUN] Per-source timeout: "
             f"{f'{args.per_source_timeout:.1f}s' if args.per_source_timeout > 0 else 'unlimited'}"
+        )
+        print(
+            f"[FETCH][DRY-RUN] Whisper transcribe-missing: "
+            f"{f'ENABLED (model={args.whisper_model})' if args.transcribe_missing else 'disabled'}"
         )
         print(f"[FETCH][DRY-RUN] Excluded substrings: {', '.join(EXCLUDE_SUBSTRINGS)}")
         print(f"[FETCH][DRY-RUN] Acoustic floors: clean>={MIN_SNR_CLEAN_DB:.1f}dB, acting>={MIN_SNR_ACTING_DB:.1f}dB, clip<={MAX_CLIP_RATIO}, rms>={MIN_RMS}, seg={MIN_SEG_S}-{MAX_SEG_S}s")
@@ -2165,6 +2538,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             added, rej = 0, {"unknown_backend": 1}
         total_added += added
         print(f"[FETCH]   Done {spec.key}: +{added} segments (rejects={rej})")
+
+    if args.transcribe_missing:
+        transcribe_missing_manifest(manifest_path, model_name=args.whisper_model)
 
     print(f"[FETCH] COMPLETE: +{total_added} new segments, manifest={manifest_path}")
     return 0

@@ -288,6 +288,159 @@ class TestCTCViterbiAlignment(unittest.TestCase):
         self.assertEqual(sum(fa.phone_durations_frames), 100)
         self.assertEqual(fa.phones, ["SIL", "HH", "AY1", "SIL", "K", "AE1", "T", "SIL"])
 
+    def test_mms_fa_empty_sep_normalization(self):
+        mms_labels = ("-", "a", "b", "c", "h", "i", "t")
+        words, sep = mod._normalize_text_for_ctc("Hi cat!", mms_labels)
+        self.assertEqual(words, ["hi", "cat"])
+        self.assertEqual(sep, "")
+        w2v_labels = ("-", "|", "A", "B", "C", "H", "I", "T")
+        words2, sep2 = mod._normalize_text_for_ctc("hi cat", w2v_labels)
+        self.assertEqual(words2, ["HI", "CAT"])
+        self.assertEqual(sep2, "|")
+
+    def test_phonetic_class_weights_and_plosives_shorter_than_vowels(self):
+        # Verify class weight bands
+        for p in ("AY", "AW", "OY", "EY", "OW", "AA", "AE", "AO", "EH", "ER", "IY", "UW"):
+            self.assertGreaterEqual(mod.PHONEME_DUR_WEIGHT[p], 1.75)
+            self.assertLessEqual(mod.PHONEME_DUR_WEIGHT[p], 2.05)
+        for p in ("AH", "IH", "UH"):
+            self.assertGreaterEqual(mod.PHONEME_DUR_WEIGHT[p], 1.25)
+            self.assertLessEqual(mod.PHONEME_DUR_WEIGHT[p], 1.35)
+        for p in ("S", "SH", "Z", "ZH", "F", "V", "TH", "DH", "CH", "JH"):
+            self.assertGreaterEqual(mod.PHONEME_DUR_WEIGHT[p], 0.95)
+            self.assertLessEqual(mod.PHONEME_DUR_WEIGHT[p], 1.20)
+        for p in ("M", "N", "NG", "L", "R", "W", "Y"):
+            self.assertGreaterEqual(mod.PHONEME_DUR_WEIGHT[p], 0.80)
+            self.assertLessEqual(mod.PHONEME_DUR_WEIGHT[p], 1.05)
+        self.assertAlmostEqual(mod.PHONEME_DUR_WEIGHT["HH"], 0.70)
+        for p in ("P", "T", "K", "B", "D", "G"):
+            self.assertGreaterEqual(mod.PHONEME_DUR_WEIGHT[p], 0.48)
+            self.assertLessEqual(mod.PHONEME_DUR_WEIGHT[p], 0.62)
+
+        # Verify stress modulation
+        self.assertAlmostEqual(
+            mod.phoneme_duration_weight("AY1", 1),
+            mod.PHONEME_DUR_WEIGHT["AY"] * 1.20,
+        )
+        self.assertAlmostEqual(
+            mod.phoneme_duration_weight("AH0", 0),
+            mod.PHONEME_DUR_WEIGHT["AH"] * 0.85,
+        )
+
+        # Within a single word, plosives must be strictly shorter than stressed vowels
+        fake_g2p = {
+            "cat": [("K", 19, 0), ("AE1", 1, 1), ("T", 30, 0)],
+            "dog": [("D", 8, 0), ("AO1", 3, 1), ("G", 14, 0)],
+            "bat": [("B", 6, 0), ("AE1", 1, 1), ("T", 30, 0)],
+            "pat": [("P", 26, 0), ("AE1", 1, 1), ("T", 30, 0)],
+        }
+        for word, (t0, t1) in (("cat", (0.0, 0.24)), ("dog", (0.0, 0.22)), ("bat", (0.0, 0.18)), ("pat", (0.0, 0.20))):
+            ivs = mod.word_spans_to_phone_intervals([word], [(t0, t1)], word_to_phones_fn=lambda w: fake_g2p[w])
+            self.assertAlmostEqual(sum(iv.duration_s for iv in ivs), t1 - t0, places=9)
+            for iv in ivs:
+                self.assertGreaterEqual(iv.duration_s, 0.008 - 1e-12)
+            stop_l, vowel, stop_r = ivs
+            self.assertLess(stop_l.duration_s, vowel.duration_s)
+            self.assertLess(stop_r.duration_s, vowel.duration_s)
+            # Even split would be (t1 - t0) / 3; stressed vowel must exceed even split
+            self.assertGreater(vowel.duration_s, (t1 - t0) / 3.0)
+            self.assertLess(stop_l.duration_s, (t1 - t0) / 3.0)
+            self.assertLess(stop_r.duration_s, (t1 - t0) / 3.0)
+
+        # Short word that still allows >= 8 ms per phone enforces floor & exact sum
+        ivs_floor = mod.word_spans_to_phone_intervals(["cat"], [(0.0, 0.030)], word_to_phones_fn=lambda w: fake_g2p[w])
+        self.assertAlmostEqual(sum(iv.duration_s for iv in ivs_floor), 0.030, places=9)
+        for iv in ivs_floor:
+            self.assertGreaterEqual(iv.duration_s, 0.008 - 1e-12)
+
+        # Ultra-tiny word (< n * 8 ms) still stays strictly monotonic & exact sum
+        ivs_tiny = mod.word_spans_to_phone_intervals(["cat"], [(0.0, 0.015)], word_to_phones_fn=lambda w: fake_g2p[w])
+        self.assertAlmostEqual(sum(iv.duration_s for iv in ivs_tiny), 0.015, places=9)
+        for iv in ivs_tiny:
+            self.assertGreater(iv.duration_s, 0.0)
+
+    def test_energy_boundary_snapping_synthetic_stop_vowel_step(self):
+        sr = mod.SAMPLE_RATE
+        dur_s = 0.300
+        n_samples = int(round(dur_s * sr))
+        fake_g2p = {"cat": [("K", 19, 0), ("AE1", 1, 1), ("T", 30, 0)]}
+        prior_ivs = mod.word_spans_to_phone_intervals(["cat"], [(0.0, dur_s)], word_to_phones_fn=lambda w: fake_g2p[w])
+        b1_prior = prior_ivs[0].xmax
+        b2_prior = prior_ivs[1].xmax
+
+        # Place true acoustic steps shifted +10 ms and -10 ms from prior boundaries
+        true_b1 = b1_prior + 0.010
+        true_b2 = b2_prior - 0.010
+        wav = [
+            0.50 * math.sin(2.0 * math.pi * 220.0 * i / sr)
+            if (true_b1 <= (i / float(sr)) < true_b2)
+            else 0.005 * math.sin(2.0 * math.pi * 1200.0 * i / sr)
+            for i in range(n_samples)
+        ]
+
+        # Test via standalone refine_phone_boundaries_energy (pure Python list)
+        snapped = mod.refine_phone_boundaries_energy(prior_ivs, wav, sr=sr)
+        self.assertEqual(len(snapped), 3)
+        self.assertAlmostEqual(snapped[0].xmin, 0.0, places=9)
+        self.assertAlmostEqual(snapped[2].xmax, dur_s, places=9)
+        self.assertAlmostEqual(snapped[0].xmax, snapped[1].xmin, places=9)
+        self.assertAlmostEqual(snapped[1].xmax, snapped[2].xmin, places=9)
+        self.assertAlmostEqual(snapped[0].xmax, true_b1, delta=0.002)
+        self.assertAlmostEqual(snapped[1].xmax, true_b2, delta=0.002)
+        for iv in snapped:
+            self.assertGreaterEqual(iv.duration_s, 0.008 - 1e-12)
+
+        # Test integrated path inside word_spans_to_phone_intervals (default snap_boundaries=True)
+        snapped_via_word = mod.word_spans_to_phone_intervals(
+            ["cat"],
+            [(0.0, dur_s)],
+            word_to_phones_fn=lambda w: fake_g2p[w],
+            wav_48k=wav,
+            sr=sr,
+        )
+        self.assertAlmostEqual(snapped_via_word[0].xmax, true_b1, delta=0.002)
+        self.assertAlmostEqual(snapped_via_word[1].xmax, true_b2, delta=0.002)
+
+        # Max shift clamp: a step +30 ms away must move at most +-15 ms
+        far_b1 = b1_prior + 0.030
+        wav_far = [
+            0.50 * math.sin(2.0 * math.pi * 220.0 * i / sr)
+            if (far_b1 <= (i / float(sr)) < true_b2)
+            else 0.005 * math.sin(2.0 * math.pi * 1200.0 * i / sr)
+            for i in range(n_samples)
+        ]
+        snapped_far = mod.refine_phone_boundaries_energy(prior_ivs, wav_far, sr=sr)
+        self.assertLessEqual(abs(snapped_far[0].xmax - b1_prior), 0.015 + 1e-9)
+
+        # Flat silent waveform must leave boundaries unchanged
+        snapped_flat = mod.refine_phone_boundaries_energy(prior_ivs, [0.0] * n_samples, sr=sr)
+        self.assertAlmostEqual(snapped_flat[0].xmax, b1_prior, places=9)
+        self.assertAlmostEqual(snapped_flat[1].xmax, b2_prior, places=9)
+
+        # Also validate NumPy array input when NumPy is installed
+        np = mod._try_import_numpy()
+        if np is not None:
+            snapped_np = mod.refine_phone_boundaries_energy(prior_ivs, np.asarray(wav, dtype=np.float32), sr=sr)
+            self.assertAlmostEqual(snapped_np[0].xmax, true_b1, delta=0.002)
+            self.assertAlmostEqual(snapped_np[1].xmax, true_b2, delta=0.002)
+
+    def test_speaking_rate_classification_and_speech_only_metric(self):
+        self.assertEqual(mod.classify_speaking_rate(11.49), "slow")
+        self.assertEqual(mod.classify_speaking_rate(11.50), "normal")
+        self.assertEqual(mod.classify_speaking_rate(15.00), "normal")
+        self.assertEqual(mod.classify_speaking_rate(15.01), "fast")
+
+        # 4 speech phones over 0.30s = 13.333 pps ("normal"); SIL/SP/BR excluded
+        pids = [39, 15, 2, 20, 24, 40, 41]
+        durs = [0.50, 0.05, 0.07, 0.06, 0.12, 0.25, 0.30]
+        pps, cls = mod.compute_speaking_rate(pids, durs)
+        self.assertAlmostEqual(pps, 4.0 / 0.30, places=3)
+        self.assertEqual(cls, "normal")
+
+        # All silence -> 0.0, "slow"
+        pps0, cls0 = mod.compute_speaking_rate([39, 40], [0.2, 0.3])
+        self.assertEqual((pps0, cls0), (0.0, "slow"))
+
 
 class TestSpeakerBinAndEndToEndPipeline(unittest.TestCase):
     def test_missing_speaker_bin_fails_honestly(self):
@@ -443,6 +596,12 @@ class TestSpeakerBinAndEndToEndPipeline(unittest.TestCase):
             self.assertEqual(out["phoneme_ids"], [39, 15, 2, 20, 24, 39])
             self.assertEqual(out["word_stress"], [0, 0, 0, 0, 1, 0])
             self.assertEqual(sum(out["phone_durations_frames"]), 100)
+            # Speaking rate metrics populated on both record and report summary
+            self.assertAlmostEqual(out["phones_per_sec"], 4.0 / 0.39, places=2)
+            self.assertEqual(out["speaking_rate_class"], "slow")
+            self.assertAlmostEqual(summary["phones_per_sec_mean"], out["phones_per_sec"], places=3)
+            self.assertEqual(summary["speaking_rate_class"], "slow")
+            self.assertEqual(summary["speaking_rate_counts"], {"slow": 1, "normal": 0, "fast": 0})
             self.assertEqual(len(out["speaker_emb"]), 256)
             self.assertAlmostEqual(math.sqrt(sum(x * x for x in out["speaker_emb"])), 1.0, places=5)
             self.assertEqual(out["n_mels"], 128)

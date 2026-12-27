@@ -75,6 +75,47 @@ _VOWEL_IDS = frozenset({0, 1, 2, 3, 4, 5, 10, 11, 12, 16, 17, 24, 25, 32, 33})
 _SIL_ID = _ARPABET_TO_ID["SIL"]  # 39
 _SP_ID = _ARPABET_TO_ID["SP"]    # 40
 _BR_ID = _ARPABET_TO_ID["BR"]    # 41
+_NON_SPEECH_IDS = frozenset({_SIL_ID, _SP_ID, _BR_ID})
+
+# Articulatory phonetic-class duration priors (relative units) for intra-word phone allocation.
+# Keeps short plosives crisp (0.48-0.62) and vowels/diphthongs full (1.25-2.05) instead of
+# even-splitting CTC word spans (which stretches stops and clips vowels).
+PHONEME_DUR_WEIGHT: Dict[str, float] = {
+    # Diphthongs & tense/full vowels (1.75-2.05)
+    "AY": 2.05, "AW": 2.05, "OY": 2.05,
+    "EY": 1.95, "OW": 1.95,
+    "AA": 1.85, "AE": 1.85, "AO": 1.85,
+    "EH": 1.75, "ER": 1.80, "IY": 1.85, "UW": 1.85,
+    # Lax / reduced vowels (1.25-1.35)
+    "AH": 1.25, "IH": 1.30, "UH": 1.35,
+    # Fricatives & affricates (0.95-1.20)
+    "SH": 1.20, "CH": 1.18, "S": 1.15, "JH": 1.08,
+    "ZH": 1.05, "F": 1.05, "TH": 1.05,
+    "Z": 1.00, "V": 0.95, "DH": 0.95,
+    # Nasals, liquids, glides (0.80-1.05)
+    "NG": 1.00, "M": 0.95, "R": 0.95, "L": 0.92, "N": 0.90, "W": 0.85, "Y": 0.80,
+    # Aspirate
+    "HH": 0.70,
+    # Stops / plosives (0.48-0.62)
+    "K": 0.62, "P": 0.60, "G": 0.56, "T": 0.52, "B": 0.50, "D": 0.48,
+    # Non-speech tokens (fallback)
+    "SIL": 1.00, "SP": 0.80, "BR": 1.20,
+}
+
+_TENSE_DIPHTHONG_VOWELS = frozenset({
+    "AY", "AW", "OY", "EY", "OW", "AA", "AE", "AO", "EH", "ER", "IY", "UW",
+})
+_LAX_VOWELS = frozenset({"AH", "IH", "UH"})
+_VOWEL_BASES = _TENSE_DIPHTHONG_VOWELS | _LAX_VOWELS
+_OBSTRUENT_BASES = frozenset({
+    "P", "T", "K", "B", "D", "G",
+    "S", "SH", "Z", "ZH", "F", "V", "TH", "DH", "CH", "JH",
+})
+
+MIN_PHONE_DUR_S = 0.008
+BOUNDARY_SNAP_MAX_SHIFT_S = 0.015
+SLOW_RATE_THRESHOLD_PPS = 11.5
+FAST_RATE_THRESHOLD_PPS = 15.0
 
 # Standard MFA / Praat silence, pause, noise, and breath aliases
 _SPECIAL_PHONE_ALIASES: Dict[str, str] = {
@@ -156,6 +197,8 @@ class FrameAlignment:
     frame_stress: List[int]
     n_frames: int
     alignment_source: str
+    phones_per_sec: float = 0.0
+    speaking_rate_class: str = "slow"
 
 
 @dataclass(frozen=True)
@@ -497,6 +540,231 @@ def validate_and_map_intervals(
 # ---------------------------------------------------------------------------
 # Exact Frame-Aligned Conversion (48 kHz / hop=240 = 200 fps, Zero Drift)
 # ---------------------------------------------------------------------------
+def classify_speaking_rate(phones_per_sec: float) -> str:
+    """Classify conversational pacing from speech `phones_per_sec`."""
+    if phones_per_sec < SLOW_RATE_THRESHOLD_PPS:
+        return "slow"
+    if phones_per_sec > FAST_RATE_THRESHOLD_PPS:
+        return "fast"
+    return "normal"
+
+
+def compute_speaking_rate(
+    phoneme_ids: Sequence[int],
+    phone_durations_s: Sequence[float],
+) -> Tuple[float, str]:
+    """Compute speech-only `(phones_per_sec, speaking_rate_class)` excluding SIL/SP/BR."""
+    n_speech = 0
+    speech_dur = 0.0
+    for pid, dur in zip(phoneme_ids, phone_durations_s):
+        if int(pid) in _NON_SPEECH_IDS:
+            continue
+        d = float(dur)
+        if d > 0.0:
+            n_speech += 1
+            speech_dur += d
+    if n_speech == 0 or speech_dur <= 0.0:
+        return 0.0, "slow"
+    pps = round(n_speech / speech_dur, 3)
+    return pps, classify_speaking_rate(pps)
+
+
+def _strip_stress_base(label: str) -> str:
+    s = str(label).strip().upper()
+    if s and s[-1] in ("0", "1", "2", "3"):
+        s = s[:-1]
+    return s
+
+
+def phoneme_duration_weight(label: str, stress: int = 0) -> float:
+    """Return articulatory prior duration weight for an ARPAbet phone + stress."""
+    base = _strip_stress_base(label)
+    w = PHONEME_DUR_WEIGHT.get(base, 1.0)
+    if base in _VOWEL_BASES and int(stress) == 1:
+        w *= 1.20
+    elif base in _LAX_VOWELS and int(stress) == 0:
+        w *= 0.85
+    return w
+
+
+def _allocate_weighted_durations(
+    total_dur_s: float,
+    weights: Sequence[float],
+    min_dur_s: float = MIN_PHONE_DUR_S,
+) -> List[float]:
+    """Water-filling proportional allocation preserving `min_dur_s` and exact sum."""
+    n = len(weights)
+    if n == 0:
+        return []
+    if n == 1:
+        return [total_dur_s]
+    eff_min = min(float(min_dur_s), total_dur_s / float(n))
+    w = [max(1e-6, float(x)) for x in weights]
+    durs = [0.0] * n
+    locked = [False] * n
+    remaining = total_dur_s
+    while True:
+        free = [i for i in range(n) if not locked[i]]
+        if not free:
+            break
+        w_sum = sum(w[i] for i in free)
+        newly_locked = False
+        for i in free:
+            share = remaining * (w[i] / w_sum)
+            if share < eff_min:
+                durs[i] = eff_min
+                locked[i] = True
+                remaining -= eff_min
+                newly_locked = True
+        if not newly_locked:
+            for i in free:
+                durs[i] = remaining * (w[i] / w_sum)
+            break
+    diff = total_dur_s - sum(durs)
+    if diff != 0.0:
+        longest = max(range(n), key=lambda i: durs[i])
+        durs[longest] += diff
+    return durs
+
+
+def _window_rms(wav: Any, center: int, half_win: int, np_mod: Any) -> float:
+    n = len(wav)
+    lo = max(0, center - half_win)
+    hi = min(n, center + half_win)
+    if hi <= lo:
+        return 0.0
+    seg = wav[lo:hi]
+    if np_mod is not None and hasattr(seg, "dtype"):
+        arr = np_mod.asarray(seg, dtype=np_mod.float64)
+        return float(np_mod.sqrt(np_mod.mean(arr * arr)))
+    sq = 0.0
+    for x in seg:
+        xf = float(x)
+        sq += xf * xf
+    return math.sqrt(sq / float(hi - lo))
+
+
+def refine_phone_boundaries_energy(
+    intervals: Sequence[PhoneInterval],
+    wav_48k: Any,
+    sr: int = SAMPLE_RATE,
+    max_shift_s: float = BOUNDARY_SNAP_MAX_SHIFT_S,
+    min_dur_s: float = MIN_PHONE_DUR_S,
+    win_ms: float = 4.0,
+    hop_ms: float = 1.0,
+) -> List[PhoneInterval]:
+    """Gently snap interior vowel<->stop/fricative boundaries to local RMS transitions.
+
+    Searches within `+-max_shift_s` (default `+-15 ms`) around each touching
+    vowel<->obstruent boundary using a short-window RMS gradient, keeping all
+    boundaries strictly monotonic, outer endpoints fixed, and every phone
+    at least `min_dur_s` (default `8 ms`) whenever the surrounding span permits.
+    Pure-Python and NumPy compatible.
+    """
+    n_iv = len(intervals)
+    if n_iv < 2 or wav_48k is None:
+        return list(intervals)
+    n_samples = len(wav_48k)
+    if n_samples == 0 or sr <= 0:
+        return list(intervals)
+
+    np_mod = _try_import_numpy()
+    win_samples = max(4, int(round(sr * (win_ms * 1e-3))))
+    half_win = max(2, win_samples // 2)
+    hop_samples = max(1, int(round(sr * (hop_ms * 1e-3))))
+    grad_offset_s = 0.5 * (win_ms * 1e-3)
+    grad_offset_samples = max(1, int(round(sr * grad_offset_s)))
+
+    # Keep exact copy of mutable boundary endpoints
+    xmins = [iv.xmin for iv in intervals]
+    xmaxs = [iv.xmax for iv in intervals]
+
+    for i in range(n_iv - 1):
+        left = intervals[i]
+        right = intervals[i + 1]
+        # Only refine touching interior boundaries
+        if abs(xmaxs[i] - xmins[i + 1]) > 1e-6:
+            continue
+        if left.phoneme_id in _NON_SPEECH_IDS or right.phoneme_id in _NON_SPEECH_IDS:
+            continue
+        l_base = _strip_stress_base(left.arpabet)
+        r_base = _strip_stress_base(right.arpabet)
+        l_vowel = l_base in _VOWEL_BASES
+        r_vowel = r_base in _VOWEL_BASES
+        l_obstr = l_base in _OBSTRUENT_BASES
+        r_obstr = r_base in _OBSTRUENT_BASES
+
+        if l_obstr and r_vowel:
+            direction = 1.0   # rising energy: consonant release -> vowel
+        elif l_vowel and r_obstr:
+            direction = -1.0  # falling energy: vowel -> consonant closure/frication
+        else:
+            continue
+
+        b0 = xmaxs[i]
+        # Respect strict monotonicity and min_dur_s on both adjacent phones
+        lo_t = max(b0 - max_shift_s, xmins[i] + min_dur_s)
+        hi_t = min(b0 + max_shift_s, xmaxs[i + 1] - min_dur_s)
+        if lo_t >= hi_t:
+            continue
+
+        lo_c = max(0, int(round(lo_t * sr)))
+        hi_c = min(n_samples - 1, int(round(hi_t * sr)))
+        if hi_c <= lo_c:
+            continue
+
+        candidates = list(range(lo_c, hi_c + 1, hop_samples))
+        if candidates[-1] != hi_c:
+            candidates.append(hi_c)
+
+        max_rms = 0.0
+        min_rms = float("inf")
+        grads: List[Tuple[int, float]] = []
+        for c in candidates:
+            rms_l = _window_rms(wav_48k, c - grad_offset_samples, half_win, np_mod)
+            rms_r = _window_rms(wav_48k, c + grad_offset_samples, half_win, np_mod)
+            max_rms = max(max_rms, rms_l, rms_r)
+            min_rms = min(min_rms, rms_l, rms_r)
+            grads.append((c, direction * (rms_r - rms_l)))
+
+        # Skip flat / silent windows so boundaries never drift on noise
+        if (max_rms - min_rms) < 1e-4:
+            continue
+
+        best_c = int(round(b0 * sr))
+        best_score = float("-inf")
+        max_shift_denom = max(max_shift_s, 1e-6)
+        grad_norm = max(max_rms - min_rms, 1e-6)
+        best_raw_grad = 0.0
+        for c, raw_g in grads:
+            t_c = c / float(sr)
+            prox_penalty = 0.02 * (((t_c - b0) / max_shift_denom) ** 2)
+            score = (raw_g / grad_norm) - prox_penalty
+            if score > best_score:
+                best_score = score
+                best_c = c
+                best_raw_grad = raw_g
+
+        # Only apply if there is a genuine directional transition
+        if best_raw_grad > max(1e-4, 0.05 * max_rms):
+            new_b = best_c / float(sr)
+            new_b = max(lo_t, min(hi_t, new_b))
+            xmaxs[i] = new_b
+            xmins[i + 1] = new_b
+
+    return [
+        PhoneInterval(
+            xmin=xmins[k],
+            xmax=xmaxs[k],
+            label=iv.label,
+            arpabet=iv.arpabet,
+            phoneme_id=iv.phoneme_id,
+            stress=iv.stress,
+        )
+        for k, iv in enumerate(intervals)
+    ]
+
+
 def build_frame_alignment(
     intervals: Sequence[PhoneInterval],
     alignment_source: str,
@@ -602,6 +870,8 @@ def build_frame_alignment(
     assert len(frame_phoneme_ids) == total_frames
     assert len(frame_stress) == total_frames
 
+    pps, rate_class = compute_speaking_rate(phoneme_ids, phone_durations_s)
+
     return FrameAlignment(
         phones=phones,
         phoneme_ids=phoneme_ids,
@@ -612,6 +882,8 @@ def build_frame_alignment(
         frame_stress=frame_stress,
         n_frames=total_frames,
         alignment_source=alignment_source,
+        phones_per_sec=pps,
+        speaking_rate_class=rate_class,
     )
 
 
@@ -887,11 +1159,19 @@ def word_spans_to_phone_intervals(
     words: Sequence[str],
     word_times_s: Sequence[Tuple[float, float]],
     word_to_phones_fn: Optional[Callable[[str], List[Tuple[str, int, int]]]] = None,
+    wav_48k: Any = None,
+    sr: int = SAMPLE_RATE,
+    snap_boundaries: bool = True,
 ) -> List[PhoneInterval]:
     """Convert real CTC-aligned word spans `(start_s, end_s)` into `PhoneInterval`s.
 
-    Each word's exact acoustic CTC span `[start_s, end_s]` is partitioned evenly across
-    its ARPAbet phones (never loudness-weighted!). Inter-word gaps are preserved as `SIL`.
+    Each word's exact acoustic CTC span `[start_s, end_s]` is partitioned using
+    articulatory phonetic-class duration weights (`PHONEME_DUR_WEIGHT` with stress
+    modulation, floor `>= 8 ms` when word length permits, exact span sum). When
+    `wav_48k` is provided and `snap_boundaries=True`, interior vowel<->stop/fricative
+    boundaries are gently snapped (within `+-15 ms`) to local RMS transitions while
+    preserving strict monotonicity and outer word span endpoints. Inter-word gaps
+    are preserved as `SIL`.
     """
     if len(words) != len(word_times_s):
         raise AlignmentError(f"Word count {len(words)} != word span count {len(word_times_s)}")
@@ -920,11 +1200,13 @@ def word_spans_to_phone_intervals(
                     stress=0,
                 )
             )
-        dt = (s1 - s0) / float(len(phones))
+        weights = [phoneme_duration_weight(canon, st) for canon, _pid, st in phones]
+        durs = _allocate_weighted_durations(s1 - s0, weights, min_dur_s=MIN_PHONE_DUR_S)
+        word_ivs: List[PhoneInterval] = []
         cur = s0
-        for pi, (canon, pid, st) in enumerate(phones):
-            nxt = s1 if pi == len(phones) - 1 else (cur + dt)
-            raw.append(
+        for pi, ((canon, pid, st), dur) in enumerate(zip(phones, durs)):
+            nxt = s1 if pi == len(phones) - 1 else (cur + dur)
+            word_ivs.append(
                 PhoneInterval(
                     xmin=cur,
                     xmax=nxt,
@@ -935,6 +1217,9 @@ def word_spans_to_phone_intervals(
                 )
             )
             cur = nxt
+        if snap_boundaries and wav_48k is not None and len(word_ivs) >= 2:
+            word_ivs = refine_phone_boundaries_energy(word_ivs, wav_48k, sr=sr)
+        raw.extend(word_ivs)
         prev_end = s1
     return raw
 
@@ -1063,7 +1348,7 @@ class TorchaudioCTCAligner:
 
         char_spans = ctc_viterbi_align(log_probs, target_ids, blank_id=blank_id)
         word_times = _char_spans_to_word_times_s(words, char_spans, bool(sep), frame_dur_s)
-        return word_spans_to_phone_intervals(words, word_times)
+        return word_spans_to_phone_intervals(words, word_times, wav_48k=wav_48k, sr=SAMPLE_RATE)
 
 
 # ---------------------------------------------------------------------------
@@ -1530,6 +1815,8 @@ def align_and_embed_corpus(
                     "sample_rate": SAMPLE_RATE,
                     "hop_length": HOP_LENGTH,
                     "n_mels": N_MELS_ACOUSTIC,
+                    "phones_per_sec": fa.phones_per_sec,
+                    "speaking_rate_class": fa.speaking_rate_class,
                     "frame_phoneme_ids_path": str(npz_path),
                     "speaker_emb": spk_emb,
                     "alignment_source": fa.alignment_source,
@@ -1543,6 +1830,15 @@ def align_and_embed_corpus(
 
     _atomic_write_jsonl(out_path, aligned_records)
 
+    pps_values = [float(r["phones_per_sec"]) for r in aligned_records]
+    rate_counts = {"slow": 0, "normal": 0, "fast": 0}
+    for r in aligned_records:
+        rc = str(r.get("speaking_rate_class") or "slow")
+        rate_counts[rc] = rate_counts.get(rc, 0) + 1
+    pps_mean = round(sum(pps_values) / float(len(pps_values)), 3) if pps_values else 0.0
+    pps_min = round(min(pps_values), 3) if pps_values else 0.0
+    pps_max = round(max(pps_values), 3) if pps_values else 0.0
+
     summary = {
         "in_manifest": str(in_path),
         "out_manifest": str(out_path),
@@ -1550,6 +1846,12 @@ def align_and_embed_corpus(
         "aligner": aligner,
         "aligned_count": len(aligned_records),
         "failed_count": len(failed),
+        "phones_per_sec": pps_mean,
+        "phones_per_sec_mean": pps_mean,
+        "phones_per_sec_min": pps_min,
+        "phones_per_sec_max": pps_max,
+        "speaking_rate_class": classify_speaking_rate(pps_mean),
+        "speaking_rate_counts": rate_counts,
         "failed": failed,
     }
     return summary

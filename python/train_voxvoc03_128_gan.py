@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import fnmatch
 import hashlib
 import json
 import math
@@ -108,12 +109,14 @@ FLAG_CARRIER_COVERAGE_MASK = 1 << 0   # 1
 FLAG_NOISE_RESIDUAL_WEIGHT = 1 << 1   # 2
 FLAG_LF_CARRIER = 1 << 2              # 4
 FLAG_PHASE_MOD_NOISE = 1 << 3         # 8
+FLAG_MICRO_JITTER = 1 << 4            # 16
 DEFAULT_FLAGS = (
     FLAG_CARRIER_COVERAGE_MASK
     | FLAG_NOISE_RESIDUAL_WEIGHT
     | FLAG_LF_CARRIER
     | FLAG_PHASE_MOD_NOISE
 )  # 15
+FLAGS_V3_STUDIO_GLASS = DEFAULT_FLAGS | FLAG_MICRO_JITTER  # 31
 
 VOCOS3_N_MELS = N_MELS                # 128
 VOCOS3_DIM = 512
@@ -144,6 +147,18 @@ LF_CARRIER_H_KNEE = 4.0
 PHASE_MOD_BASE = 0.35
 PHASE_MOD_DEPTH = 0.65
 PHASE_MOD_RMS_NORM = 1.4024301
+
+# Exact `FLAG_MICRO_JITTER` constants matching `crates/ursula-engine/src/vocos.rs`
+MICRO_JITTER_RMS_CENTS = 4.5
+MICRO_JITTER_N_COMPONENTS = 16
+MICRO_JITTER_F_MIN_HZ = 6.0
+MICRO_JITTER_F_SPAN_HZ = 10.0
+MICRO_JITTER_PHASE_STEP = 2.3999632
+MICRO_JITTER_PHASE_OFFSET = 0.7
+MICRO_JITTER_RAW_RMS = 2.8284271
+GCI_PHI_SHIFT = 0.25
+ENV_GCI_RMS_NORM = 0.64328857
+NOISE_SOFT_CLIP_SIGMA = 2.8
 
 VOCOS3_CROP_FRAMES = 128
 VOCOS3_CROP_SAMPLES = VOCOS3_CROP_FRAMES * VOCOS3_HOP_LENGTH  # 30,720 = 0.64 s
@@ -371,8 +386,74 @@ def raised_cosine_coverage_mask(
     return mask
 
 
+def micro_jitter_cents_f32(
+    n_frames: int,
+    hop_length: int = VOCOS3_HOP_LENGTH,
+    sample_rate: int = VOCOS3_SAMPLE_RATE,
+) -> np.ndarray:
+    """Analytical 16-cosine `6-16 Hz` `4.5c` RMS micro-flutter matching `vocos.rs::micro_jitter_cents`."""
+    if n_frames <= 0 or hop_length <= 0 or sample_rate <= 0:
+        return np.zeros(max(0, int(n_frames)), dtype=np.float32)
+    idx = np.arange(int(n_frames), dtype=np.float64)
+    # Match Rust: `let t_sec = ((frame_idx as f64) * (hop as f64) / (sr as f64)) as f32;`
+    t_sec = (idx * float(hop_length) / float(sample_rate)).astype(np.float32).astype(np.float64)
+    step_hz = float(MICRO_JITTER_F_SPAN_HZ) / float(MICRO_JITTER_N_COMPONENTS - 1)
+    m = np.arange(MICRO_JITTER_N_COMPONENTS, dtype=np.float64)
+    f_m = float(MICRO_JITTER_F_MIN_HZ) + m * step_hz
+    phi_m = (
+        m.astype(np.float32) * np.float32(MICRO_JITTER_PHASE_STEP)
+        + np.float32(MICRO_JITTER_PHASE_OFFSET)
+    ).astype(np.float64)
+    cycles = np.remainder(t_sec[:, None] * f_m[None, :], 1.0)
+    angle = (2.0 * math.pi) * cycles + phi_m[None, :]
+    raw = np.sum(np.cos(angle), axis=1)
+    return (float(MICRO_JITTER_RMS_CENTS) * raw / float(MICRO_JITTER_RAW_RMS)).astype(np.float32)
+
+
+def apply_micro_jitter_f0_torch(
+    f0_hz: torch.Tensor,
+    hop_length: int = VOCOS3_HOP_LENGTH,
+    sample_rate: int = VOCOS3_SAMPLE_RATE,
+    jit_cache: Optional[Dict[Tuple[int, int, int], np.ndarray]] = None,
+) -> torch.Tensor:
+    """Exact match to `resolve_carrier_f0(..., use_micro_jitter=true)` in `vocos.rs`."""
+    T = int(f0_hz.shape[-1])
+    if T == 0 or hop_length <= 0 or sample_rate <= 0:
+        return f0_hz
+    key = (T, int(hop_length), int(sample_rate))
+    jit_np: Optional[np.ndarray] = None
+    if jit_cache is not None:
+        jit_np = jit_cache.get(key)
+    if jit_np is None:
+        jit_np = micro_jitter_cents_f32(T, hop_length=hop_length, sample_rate=sample_rate)
+        if jit_cache is not None:
+            jit_cache[key] = jit_np
+    jit = torch.from_numpy(jit_np).to(device=f0_hz.device, dtype=torch.float32)
+    mult = torch.pow(2.0, jit / 1200.0).view(1, -1)
+    f0_f = f0_hz.float()
+    voiced = torch.isfinite(f0_f) & (f0_f > 40.0)
+    warped = (f0_f * mult).clamp(min=40.001)
+    return torch.where(voiced & torch.isfinite(warped), warped, f0_f)
+
+
+def soft_clip_noise_torch(w: torch.Tensor) -> torch.Tensor:
+    """Soft-clip Gaussian noise `2.8 * tanh(w / 2.8)` matching `vocos.rs::soft_clip_noise`."""
+    sigma = float(NOISE_SOFT_CLIP_SIGMA)
+    return torch.where(torch.isfinite(w), sigma * torch.tanh(w / sigma), torch.zeros_like(w))
+
+
+def gci_burst_envelope_from_phase01_torch(phi_01_raw: torch.Tensor) -> torch.Tensor:
+    """C1-smooth post-GCI turbulent burst envelope matching `vocos.rs::gci_burst_envelope_from_phase01`."""
+    phi_01 = torch.remainder(phi_01_raw, 1.0)
+    rise = 0.5 - 0.5 * torch.cos(math.pi * (phi_01 / 0.08).clamp(0.0, 1.0))
+    tail = 0.5 - 0.5 * torch.cos(math.pi * ((1.0 - phi_01) / 0.10).clamp(0.0, 1.0))
+    decay = torch.exp(-(phi_01 - 0.04).clamp(min=0.0) / 0.14)
+    env = (0.15 + 2.20 * rise * tail * decay) / float(ENV_GCI_RMS_NORM)
+    return torch.where(torch.isfinite(env), env, torch.ones_like(env))
+
+
 class CarrierGenV3(nn.Module):
-    """Exact 48 kHz HNM carrier matching Rust `vocos.rs` for `flags=15` (MPS + CUDA fp32-safe)."""
+    """Exact 48 kHz HNM carrier matching Rust `vocos.rs` for `flags=15` AND `flags=31` (MPS + CUDA fp32-safe)."""
 
     def __init__(
         self,
@@ -398,6 +479,7 @@ class CarrierGenV3(nn.Module):
         )
         freqs = torch.linspace(0.0, self.sample_rate / 2.0, self.n_bins, dtype=torch.float32)
         self.register_buffer("bin_freqs", freqs, persistent=False)
+        self._jit_cache: Dict[Tuple[int, int, int], np.ndarray] = {}
         self._rebuild_harmonic_buffers()
 
     def _rebuild_harmonic_buffers(self) -> None:
@@ -420,7 +502,9 @@ class CarrierGenV3(nn.Module):
             self._rebuild_harmonic_buffers()
 
     @torch.no_grad()
-    def _upsample_f0_and_phase(self, f0_hz: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _upsample_f0_and_phase_with_cycles(
+        self, f0_hz: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Exact `eval_f0_and_base_phasor` upsampling & float64 phase accumulation (MPS-safe)."""
         B, T = f0_hz.shape
         L = T * self.hop_length
@@ -433,10 +517,18 @@ class CarrierGenV3(nn.Module):
             cycles_cpu = torch.cumsum(
                 f0_up.detach().cpu().to(torch.float64) / float(self.sample_rate), dim=1
             )
-            phi = (2.0 * math.pi * torch.remainder(cycles_cpu, 1.0)).to(torch.float32).to(device)
-        else:
-            cycles = torch.cumsum(f0_up.to(torch.float64) / float(self.sample_rate), dim=1)
-            phi = (2.0 * math.pi * torch.remainder(cycles, 1.0)).to(torch.float32)
+            cycles_mod1 = torch.remainder(cycles_cpu, 1.0)
+            phi = (2.0 * math.pi * cycles_mod1).to(torch.float32).to(device)
+            return f0_up, phi, cycles_mod1
+        cycles = torch.cumsum(f0_up.to(torch.float64) / float(self.sample_rate), dim=1)
+        cycles_mod1 = torch.remainder(cycles, 1.0)
+        phi = (2.0 * math.pi * cycles_mod1).to(torch.float32)
+        return f0_up, phi, cycles_mod1
+
+    @torch.no_grad()
+    def _upsample_f0_and_phase(self, f0_hz: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Exact `eval_f0_and_base_phasor` upsampling & float64 phase accumulation (MPS-safe)."""
+        f0_up, phi, _ = self._upsample_f0_and_phase_with_cycles(f0_hz)
         return f0_up, phi
 
     @torch.no_grad()
@@ -512,7 +604,21 @@ class CarrierGenV3(nn.Module):
         L = T * self.hop_length
         device = f0_hz.device
 
-        f0_up, phi = self._upsample_f0_and_phase(f0_hz)
+        use_micro_jitter = (self.flags & FLAG_MICRO_JITTER) != 0
+        use_phase_mod = (self.flags & FLAG_PHASE_MOD_NOISE) != 0
+        if use_micro_jitter:
+            f0_eff = apply_micro_jitter_f0_torch(
+                f0_hz,
+                hop_length=self.hop_length,
+                sample_rate=self.sample_rate,
+                jit_cache=self._jit_cache,
+            )
+            f0_up, phi, cycles_mod1 = self._upsample_f0_and_phase_with_cycles(f0_eff)
+        else:
+            f0_eff = f0_hz
+            f0_up, phi = self._upsample_f0_and_phase(f0_eff)
+            cycles_mod1 = None
+
         s_harm = self._harmonic_wave_exact(f0_up, phi)
 
         if noise_override is not None:
@@ -526,8 +632,21 @@ class CarrierGenV3(nn.Module):
         else:
             s_noise = torch.randn((B, L), device=device, dtype=torch.float32)
 
-        if (self.flags & FLAG_PHASE_MOD_NOISE) != 0:
-            s_noise = self._apply_phase_mod_noise(f0_hz, f0_up, phi, s_noise)
+        if not use_micro_jitter:
+            if use_phase_mod:
+                s_noise = self._apply_phase_mod_noise(f0_eff, f0_up, phi, s_noise)
+        else:
+            # Match `vocos.rs::apply_noise_carrier_modulation`:
+            # soft-clip always; post-GCI burst modulation only when combined with FLAG_PHASE_MOD_NOISE.
+            s_noise = soft_clip_noise_torch(s_noise)
+            if use_phase_mod and cycles_mod1 is not None:
+                f0_frame_up = f0_eff.float().repeat_interleave(self.hop_length, dim=1)
+                voiced_mask = (f0_frame_up > 40.0) & (f0_up > 40.0)
+                phi_01 = torch.remainder(cycles_mod1 - float(GCI_PHI_SHIFT), 1.0).to(
+                    device=device, dtype=torch.float32
+                )
+                env = gci_burst_envelope_from_phase01_torch(phi_01)
+                s_noise = torch.where(voiced_mask, s_noise * env, s_noise)
 
         use_leak_floor = (self.flags & FLAG_CARRIER_COVERAGE_MASK) != 0
         u_harm = self._stft_unit_phasor(
@@ -973,6 +1092,8 @@ def export_voxvoc02_bin(
         "in_channels": int(m.in_channels),
         "head_out_dim": int(m.head_out_dim),
         "flags": int(m.flags),
+        "weight_dtype": "f16",
+        "norm_bias_dtype": "f32",
         "file_size_bytes": int(file_size),
     }
     if write_sha256:
@@ -2565,7 +2686,32 @@ def _load_oof_manifest_index(
         wp = str(ent.get("wav_path", "")).strip()
         if wp:
             by_stem[Path(wp).stem] = mp
+        for field in ("stem", "name"):
+            sv = str(ent.get(field, "")).strip()
+            if sv:
+                by_stem.setdefault(Path(sv).stem, mp)
     return by_sha, by_stem
+
+
+def _validate_and_load_oof_npy(path: Path, n_frames: int) -> Optional[np.ndarray]:
+    """Safely load a `[128, T]` OOF mel `.npy` (no pickle, finite check, length alignment)."""
+    try:
+        arr = np.load(path, allow_pickle=False)
+    except Exception:
+        return None
+    if not isinstance(arr, np.ndarray) or arr.ndim != 2:
+        return None
+    arr = np.asarray(arr, dtype=np.float32)
+    if arr.shape[0] != N_MELS and arr.shape[1] == N_MELS:
+        arr = arr.T
+    if arr.shape[0] != N_MELS or arr.shape[1] <= 0:
+        return None
+    if not np.all(np.isfinite(arr)):
+        return None
+    if arr.shape[1] != n_frames:
+        t_m = torch.from_numpy(arr)[None, :, :]
+        arr = F.interpolate(t_m, size=n_frames, mode="linear", align_corners=False)[0].numpy()
+    return np.clip(arr.astype(np.float32), math.log(LOG_CLAMP_MIN), 5.0)
 
 
 def _find_oof_mel_npy(
@@ -2573,8 +2719,13 @@ def _find_oof_mel_npy(
     rec: WavClipRecord,
     n_frames: int,
     oof_index: Optional[Tuple[Dict[str, Path], Dict[str, Path]]] = None,
+    npy_files_cache: Optional[List[Path]] = None,
 ) -> Optional[np.ndarray]:
-    """Match precomputed `VOXFLOW3-128` `[128, T]` OOF mel `.npy` via manifest, stem, or SHA-256."""
+    """Match precomputed `VOXFLOW3-128` `[128, T]` OOF mel `.npy` via manifest, stem, or SHA-256.
+
+    Guards against glob metacharacters in filenames (`fnmatch.translate` / escaped matching),
+    ambiguous multi-matches on short hashes, corrupt/non-finite `.npy` files, and zero-length arrays.
+    """
     if oof_mel_dir is None or not oof_mel_dir.is_dir():
         return None
     found: Optional[Path] = None
@@ -2595,27 +2746,36 @@ def _find_oof_mel_npy(
                 found = c
                 break
     if found is None:
-        for pat in (
-            f"*_{rec.name}_{rec.sha256[:8]}.npy",
-            f"{rec.sha256[:16]}*.npy",
-            f"*_{rec.sha256[:8]}.npy",
-        ):
-            matches = sorted(oof_mel_dir.glob(pat))
-            if matches:
+        # Use direct iterdir + fnmatch.fnmatchcase on escaped stems so clips containing `[` / `]`
+        # never break Path.glob(), and require unambiguous single-file matches for fallback globs.
+        npy_files = (
+            npy_files_cache
+            if npy_files_cache is not None
+            else sorted(p for p in oof_mel_dir.iterdir() if p.is_file() and p.suffix == ".npy")
+        )
+        esc_name = "".join(
+            f"[{ch}]" if ch in "*?[]" else ch for ch in rec.name
+        )
+        sha8 = rec.sha256[:8].lower()
+        sha16 = rec.sha256[:16].lower()
+        patterns = (
+            f"*_{esc_name}_{sha8}.npy",
+            f"{sha16}*.npy",
+            f"*_{sha8}.npy",
+            f"{esc_name}_oof.npy",
+            f"svp_{esc_name}.npy",
+        )
+        for pat in patterns:
+            matches = [p for p in npy_files if fnmatch.fnmatchcase(p.name.lower(), pat.lower())]
+            if len(matches) == 1:
                 found = matches[0]
                 break
+            if len(matches) > 1:
+                # Reject ambiguous matches to prevent cross-clip OOF leakage
+                continue
     if found is None:
         return None
-
-    arr = np.load(found).astype(np.float32)
-    if arr.ndim == 2 and arr.shape[0] != N_MELS and arr.shape[1] == N_MELS:
-        arr = arr.T
-    if arr.ndim != 2 or arr.shape[0] != N_MELS:
-        return None
-    if arr.shape[1] != n_frames:
-        t_m = torch.from_numpy(arr)[None, :, :]
-        arr = F.interpolate(t_m, size=n_frames, mode="linear", align_corners=False)[0].numpy()
-    return np.clip(arr.astype(np.float32), math.log(LOG_CLAMP_MIN), 5.0)
+    return _validate_and_load_oof_npy(found, n_frames)
 
 
 def load_voxvoc03_items(
@@ -2632,6 +2792,11 @@ def load_voxvoc03_items(
     f0_cache_dir = cache_dir / "f0_yin_v3"
     f0_cache_dir.mkdir(parents=True, exist_ok=True)
     oof_index = _load_oof_manifest_index(oof_mel_dir)
+    npy_files_cache: Optional[List[Path]] = (
+        sorted(p for p in oof_mel_dir.iterdir() if p.is_file() and p.suffix == ".npy")
+        if (oof_mel_dir is not None and oof_mel_dir.is_dir())
+        else None
+    )
 
     use_records = list(records[:max_items]) if max_items > 0 else list(records)
     crop_samples = crop_frames * HOP_LENGTH
@@ -2660,7 +2825,13 @@ def load_voxvoc03_items(
             wav_t = torch.from_numpy(wav)[None, :].to(device)
             gt_mel = mel_fn(wav_t, safe_grad=False)[0].cpu().numpy().astype(np.float32)
 
-        oof_mel = _find_oof_mel_npy(oof_mel_dir, rec, n_frames, oof_index=oof_index)
+        oof_mel = _find_oof_mel_npy(
+            oof_mel_dir,
+            rec,
+            n_frames,
+            oof_index=oof_index,
+            npy_files_cache=npy_files_cache,
+        )
         if oof_mel is not None:
             real_oof_count += 1
 
@@ -2687,6 +2858,19 @@ def load_voxvoc03_items(
 
     if not items:
         raise RuntimeError(f"No clips >= {crop_samples + HOP_LENGTH} samples available!")
+    if oof_mel_dir is not None:
+        if not oof_mel_dir.is_dir():
+            print(
+                f"[OOF WARNING] --oof-mel-dir does not exist or is not a directory: {oof_mel_dir}",
+                flush=True,
+            )
+        elif real_oof_count == 0:
+            n_npy = sum(1 for p in oof_mel_dir.iterdir() if p.is_file() and p.suffix == ".npy")
+            print(
+                f"[OOF WARNING] --oof-mel-dir={oof_mel_dir} has {n_npy} .npy files but matched "
+                f"0/{len(items)} clips (real_oof_128=0); falling back to calibrated smoothing",
+                flush=True,
+            )
     return items, real_oof_count
 
 
@@ -3186,7 +3370,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--hidden-dim", type=int, default=VOCOS3_HIDDEN_DIM)
     ap.add_argument("--n-blocks", type=int, default=VOCOS3_N_BLOCKS)
     ap.add_argument("--n-harmonics", type=int, default=VOCOS3_N_HARMONICS)
-    ap.add_argument("--flags", type=int, default=DEFAULT_FLAGS)
+    ap.add_argument(
+        "--flags",
+        type=int,
+        default=DEFAULT_FLAGS,
+        help="VOXVOC02 feature bitmask: 15 (V2 standard) or 31 (V3 Studio-Glass + FLAG_MICRO_JITTER=1<<4)",
+    )
+    ap.add_argument(
+        "--export-fp16",
+        action="store_true",
+        help=(
+            "Explicitly confirm FP16-weight / FP32-norm-bias VOXVOC02 export matching Rust "
+            "crates/ursula-engine/src/vocos.rs (read_f16_vec weights, read_f32_vec biases/LN/stats; "
+            "VOXVOC02 always uses this layout for native zero-dep Rust loading)."
+        ),
+    )
 
     # Training & GAN schedule
     ap.add_argument("--steps", type=int, default=30000)
@@ -3477,6 +3675,7 @@ def train_voxvoc03_128_gan(args: argparse.Namespace) -> Dict[str, Any]:
             "sample_rate": VOCOS3_SAMPLE_RATE,
             "n_harmonics": int(args.n_harmonics),
             "flags": int(args.flags),
+            "export_fp16": True,
             "steps": int(args.steps),
             "gan_start_step": int(args.gan_start_step),
             "gan_loss": args.gan_loss,
