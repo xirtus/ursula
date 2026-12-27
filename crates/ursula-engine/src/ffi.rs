@@ -28,6 +28,8 @@ use crate::flow2::{
     build_play_note_score, parse_phonemes_score, Flow2Params, MorphControl, VoxFlow2Model,
 };
 use crate::json::{self, Value as JsonValue};
+use crate::melody_composer::{compose_melody, fnv1a_seed, MelodyRequest, VocalRange};
+use crate::npc_markup::{parse_npc_script, NpcSegmentKind, NpcTelemetry};
 use crate::osing::sha256_hex;
 use crate::physics::{self, PhysicsSculptParams};
 use crate::presets::{self, PresetVault, SliderState};
@@ -38,6 +40,7 @@ use crate::vocos::{
     StreamingVocosConfig, StreamingVocosOwned, VocoderCarrierMode, VoxVocosModel,
     FLAG_PHASE_MOD_NOISE,
 };
+use crate::voice_dna::{arpabet_to_foreplay_viseme_id, extract_voice_dna_from_pcm};
 use crate::wav::{write_wav_mono_format, write_wav_stereo_format, WavFormat};
 
 /// Success status code.
@@ -2571,6 +2574,202 @@ pub extern "C" fn ursula_prompt_to_sliders_json(
     }
 }
 
+/// Parses a Skyrim-style NPC markup script (hard-locked `Mode::Speak` default) into a compact
+/// UTF-8 JSON payload including composed melodies for explicit `♪...♪` / `<sing>...</sing>`
+/// segments, writing into `out_buf` (capacity `out_cap`).
+///
+/// Returns the number of UTF-8 JSON bytes written (excluding the trailing NUL byte) on success,
+/// or a negative `URSULA_ERR_*` status code on failure.
+#[no_mangle]
+pub extern "C" fn ursula_npc_parse_json(
+    script_utf8: *const c_char,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<i32, i32> {
+        if script_utf8.is_null() || out_buf.is_null() {
+            clear_c_string(out_buf, out_cap);
+            return Err(URSULA_ERR_NULL_PTR);
+        }
+        if out_cap == 0 {
+            return Err(URSULA_ERR_BUFFER_TOO_SMALL);
+        }
+        let script = match read_required_cstr(script_utf8, "script_utf8") {
+            Ok(s) => s,
+            Err((code, _)) => {
+                clear_c_string(out_buf, out_cap);
+                return Err(code);
+            }
+        };
+
+        let parsed = parse_npc_script(script, &NpcTelemetry::default());
+        let range = VocalRange::from_median_f0_hz(185.0);
+        let mut segs_json = Vec::with_capacity(parsed.segments.len());
+
+        for seg in &parsed.segments {
+            let tel_val = json::parse(&seg.telemetry.to_json()).unwrap_or(JsonValue::Null);
+            match &seg.kind {
+                NpcSegmentKind::Speak { text } => {
+                    segs_json.push(JsonValue::Object(vec![
+                        ("index".to_string(), JsonValue::Number(seg.index as f64)),
+                        ("kind".to_string(), JsonValue::String("speak".to_string())),
+                        ("text".to_string(), JsonValue::String(text.clone())),
+                        ("telemetry".to_string(), tel_val),
+                    ]));
+                }
+                NpcSegmentKind::Sing { text, directive } => {
+                    let mood = directive.mood.map(|m| m.as_str()).unwrap_or("tavern");
+                    let bpm = directive.bpm.unwrap_or(96.0);
+                    let seed = fnv1a_seed(directive.seed_key.as_deref().unwrap_or("npc"), text);
+                    let req = MelodyRequest {
+                        text,
+                        mood,
+                        scale_override: directive.scale.as_deref(),
+                        bpm,
+                        range,
+                        authored_midi: &directive.notes_midi,
+                        seed,
+                    };
+                    let melody = compose_melody(&req, &[]);
+                    let mel_val = json::parse(&melody.to_summary_json()).unwrap_or(JsonValue::Null);
+                    segs_json.push(JsonValue::Object(vec![
+                        ("index".to_string(), JsonValue::Number(seg.index as f64)),
+                        ("kind".to_string(), JsonValue::String("sing".to_string())),
+                        ("text".to_string(), JsonValue::String(text.clone())),
+                        ("mood".to_string(), JsonValue::String(mood.to_string())),
+                        ("bpm".to_string(), JsonValue::Number(bpm as f64)),
+                        (
+                            "phonemes_score".to_string(),
+                            JsonValue::String(melody.to_phonemes_score()),
+                        ),
+                        ("melody".to_string(), mel_val),
+                        ("telemetry".to_string(), tel_val),
+                    ]));
+                }
+                NpcSegmentKind::NonVerbal { cue, intensity } => {
+                    segs_json.push(JsonValue::Object(vec![
+                        ("index".to_string(), JsonValue::Number(seg.index as f64)),
+                        ("kind".to_string(), JsonValue::String("nonverbal".to_string())),
+                        ("cue".to_string(), JsonValue::String(cue.as_str().to_string())),
+                        ("intensity".to_string(), JsonValue::Number(*intensity as f64)),
+                        ("telemetry".to_string(), tel_val),
+                    ]));
+                }
+                NpcSegmentKind::Pause { seconds } => {
+                    segs_json.push(JsonValue::Object(vec![
+                        ("index".to_string(), JsonValue::Number(seg.index as f64)),
+                        ("kind".to_string(), JsonValue::String("pause".to_string())),
+                        ("seconds".to_string(), JsonValue::Number(*seconds as f64)),
+                        ("telemetry".to_string(), tel_val),
+                    ]));
+                }
+            }
+        }
+
+        let payload = JsonValue::Object(vec![
+            ("ok".to_string(), JsonValue::Bool(true)),
+            ("has_singing".to_string(), JsonValue::Bool(parsed.has_singing())),
+            (
+                "speak_count".to_string(),
+                JsonValue::Number(parsed.speak_segment_count() as f64),
+            ),
+            (
+                "sing_count".to_string(),
+                JsonValue::Number(parsed.sing_segment_count() as f64),
+            ),
+            ("segments".to_string(), JsonValue::Array(segs_json)),
+            (
+                "warnings".to_string(),
+                JsonValue::Array(
+                    parsed
+                        .warnings
+                        .iter()
+                        .map(|w| JsonValue::String(w.clone()))
+                        .collect(),
+                ),
+            ),
+        ]);
+        let json_str = json::to_string_compact(&payload);
+        if write_c_string(out_buf, out_cap, &json_str) {
+            i32::try_from(json_str.len()).map_err(|_| URSULA_ERR_BUFFER_TOO_SMALL)
+        } else {
+            Err(URSULA_ERR_BUFFER_TOO_SMALL)
+        }
+    }));
+
+    match result {
+        Ok(Ok(n)) | Ok(Err(n)) => n,
+        Err(_) => {
+            clear_c_string(out_buf, out_cap);
+            URSULA_ERR_PANIC
+        }
+    }
+}
+
+/// Extracts a SHA-256-sealed `URSDNA1` binary VoiceDNA descriptor directly from an in-memory
+/// mono `f32` PCM buffer into `out_dna_buf` (zero disk I/O for games).
+///
+/// Returns the number of `URSDNA1` bytes written on success, or a negative `URSULA_ERR_*` code.
+#[no_mangle]
+pub extern "C" fn ursula_voice_dna_extract_from_pcm(
+    name_utf8: *const c_char,
+    pcm_ptr: *const f32,
+    pcm_len: usize,
+    sample_rate: u32,
+    out_dna_buf: *mut u8,
+    out_dna_cap: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<i32, i32> {
+        if pcm_ptr.is_null() || out_dna_buf.is_null() {
+            return Err(URSULA_ERR_NULL_PTR);
+        }
+        if pcm_len == 0 || sample_rate == 0 {
+            return Err(URSULA_ERR_INVALID_ARG);
+        }
+        let name = if name_utf8.is_null() {
+            "npc"
+        } else {
+            read_required_cstr(name_utf8, "name_utf8").map_err(|(code, _)| code)?
+        };
+        // SAFETY: `pcm_ptr` is non-null and caller guarantees `pcm_len` readable `f32` samples.
+        let pcm = unsafe { std::slice::from_raw_parts(pcm_ptr, pcm_len) };
+        let dna = extract_voice_dna_from_pcm(name, pcm, sample_rate)
+            .map_err(|_| URSULA_ERR_INVALID_ARG)?;
+        let bytes = dna.to_bytes();
+        if bytes.len() > out_dna_cap {
+            return Err(URSULA_ERR_BUFFER_TOO_SMALL);
+        }
+        // SAFETY: `out_dna_buf` is non-null and `bytes.len() <= out_dna_cap`.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), out_dna_buf, bytes.len());
+        }
+        i32::try_from(bytes.len()).map_err(|_| URSULA_ERR_BUFFER_TOO_SMALL)
+    }));
+
+    match result {
+        Ok(Ok(n)) | Ok(Err(n)) => n,
+        Err(_) => URSULA_ERR_PANIC,
+    }
+}
+
+/// Maps an ARPAbet phoneme UTF-8 C string (case-insensitive, optional stress digit) to the
+/// exact Foreplay `0..=14` `PhonemeToken` viseme ID. Returns `0` (`Sil`) on NULL/invalid input.
+#[no_mangle]
+pub extern "C" fn ursula_arpabet_to_viseme_id(ph_utf8: *const c_char) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if ph_utf8.is_null() {
+            return 0u8;
+        }
+        // SAFETY: Checked non-null; caller guarantees a valid NUL-terminated C string.
+        let cstr = unsafe { CStr::from_ptr(ph_utf8) };
+        match cstr.to_str() {
+            Ok(s) => arpabet_to_foreplay_viseme_id(s),
+            Err(_) => 0u8,
+        }
+    }))
+    .unwrap_or(0u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5031,5 +5230,120 @@ mod tests {
             wav_buf, ref_bytes,
             "ursula_pcm_to_wav16 must match wav.rs PCM16 output byte-for-byte"
         );
+    }
+
+    #[test]
+    fn test_ffi_npc_parse_voice_dna_and_viseme_exports() {
+        // 1. ursula_npc_parse_json null guards + buffer-too-small + valid roundtrip
+        let mut out_buf = vec![0 as c_char; 4096];
+        assert_eq!(
+            ursula_npc_parse_json(ptr::null(), out_buf.as_mut_ptr(), out_buf.len()),
+            URSULA_ERR_NULL_PTR
+        );
+        let script = CString::new(
+            "Greetings! [sigh] ♪[mood=tavern bpm=96] Pour the ale ♪",
+        )
+        .unwrap();
+        assert_eq!(
+            ursula_npc_parse_json(script.as_ptr(), ptr::null_mut(), 0),
+            URSULA_ERR_NULL_PTR
+        );
+        let mut tiny_buf = vec![0 as c_char; 16];
+        assert_eq!(
+            ursula_npc_parse_json(script.as_ptr(), tiny_buf.as_mut_ptr(), tiny_buf.len()),
+            URSULA_ERR_BUFFER_TOO_SMALL
+        );
+        let n_written = ursula_npc_parse_json(script.as_ptr(), out_buf.as_mut_ptr(), out_buf.len());
+        assert!(n_written > 0, "expected positive JSON length, got {n_written}");
+        let json_str = buf_to_string(&out_buf);
+        assert_eq!(json_str.len(), n_written as usize);
+        let parsed = json::parse(&json_str).expect("valid JSON from ursula_npc_parse_json");
+        assert_eq!(parsed.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(parsed.get("has_singing").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(parsed.get("speak_count").and_then(JsonValue::as_u64), Some(1));
+        assert_eq!(parsed.get("sing_count").and_then(JsonValue::as_u64), Some(1));
+
+        // 2. ursula_voice_dna_extract_from_pcm null guards + undersized + valid URSDNA1 roundtrip
+        let sr = 48_000u32;
+        let pcm: Vec<f32> = (0..sr as usize)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.4 * (std::f32::consts::TAU * 196.0 * t).sin()
+                    + 0.15 * (std::f32::consts::TAU * 392.0 * t).sin()
+            })
+            .collect();
+        let name = CString::new("ffi_npc").unwrap();
+        let mut dna_buf = vec![0u8; 4096];
+        assert_eq!(
+            ursula_voice_dna_extract_from_pcm(
+                name.as_ptr(),
+                ptr::null(),
+                pcm.len(),
+                sr,
+                dna_buf.as_mut_ptr(),
+                dna_buf.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        assert_eq!(
+            ursula_voice_dna_extract_from_pcm(
+                name.as_ptr(),
+                pcm.as_ptr(),
+                pcm.len(),
+                sr,
+                ptr::null_mut(),
+                dna_buf.len(),
+            ),
+            URSULA_ERR_NULL_PTR
+        );
+        let mut too_small_dna = vec![0u8; 16];
+        assert_eq!(
+            ursula_voice_dna_extract_from_pcm(
+                name.as_ptr(),
+                pcm.as_ptr(),
+                pcm.len(),
+                sr,
+                too_small_dna.as_mut_ptr(),
+                too_small_dna.len(),
+            ),
+            URSULA_ERR_BUFFER_TOO_SMALL
+        );
+        let dna_len = ursula_voice_dna_extract_from_pcm(
+            name.as_ptr(),
+            pcm.as_ptr(),
+            pcm.len(),
+            sr,
+            dna_buf.as_mut_ptr(),
+            dna_buf.len(),
+        );
+        assert!(dna_len > 0, "expected positive URSDNA1 len, got {dna_len}");
+        let dna = crate::voice_dna::VoiceDNA::from_bytes(&dna_buf[..dna_len as usize])
+            .expect("URSDNA1 buffer must verify cleanly");
+        assert_eq!(dna.name, "ffi_npc");
+
+        // 3. ursula_arpabet_to_viseme_id null safety + exact 0..=14 IDs
+        assert_eq!(ursula_arpabet_to_viseme_id(ptr::null()), 0);
+        for (ph, expected) in [
+            ("sil", 0u8),
+            ("p", 1u8),
+            ("f", 2u8),
+            ("th", 3u8),
+            ("t", 4u8),
+            ("k", 5u8),
+            ("sh", 6u8),
+            ("s", 7u8),
+            ("n", 8u8),
+            ("r", 9u8),
+            ("AA1", 10u8),
+            ("iy", 11u8),
+            ("eh", 12u8),
+            ("ow", 13u8),
+            ("uw", 14u8),
+        ] {
+            let c_ph = CString::new(ph).unwrap();
+            let got = ursula_arpabet_to_viseme_id(c_ph.as_ptr());
+            assert_eq!(got, expected, "viseme mismatch for {ph}");
+            assert!(got <= 14);
+        }
     }
 }

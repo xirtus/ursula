@@ -49,20 +49,20 @@ pub type PresetSliders = SliderState;
 
 /// Acoustic anchor descriptor for each of Ursula's 22 core singers (`0..=21`).
 #[derive(Debug, Clone, Copy)]
-struct VoiceAnchor {
-    singer_id: usize,
+pub(crate) struct VoiceAnchor {
+    pub(crate) singer_id: usize,
     /// Typical center singing register in MIDI note number (`51..69`).
-    register_midi: f64,
+    pub(crate) register_midi: f64,
     /// Warmth (`-1.0`) to brightness (`+1.0`).
-    brightness: f64,
+    pub(crate) brightness: f64,
     /// Clean modal (`0.0`) to airy/breathy (`1.0`).
-    breathiness: f64,
+    pub(crate) breathiness: f64,
     /// Light head/fluty (`-1.0`) to heavy chest (`+1.0`).
-    weight: f64,
+    pub(crate) weight: f64,
 }
 
 /// Ursula's 22-singer core acoustic anchor manifold (`0..7` Ref Synth, `8..19` NUS-48E, `20..21` GTSinger).
-const VOICE_ANCHORS_22: [VoiceAnchor; NUM_SHELL_ANCHORS] = [
+pub(crate) const VOICE_ANCHORS_22: [VoiceAnchor; NUM_SHELL_ANCHORS] = [
     // 0: laura (pop mezzo/soprano)
     VoiceAnchor { singer_id: 0, register_midi: 64.0, brightness: 0.18, breathiness: 0.22, weight: -0.05 },
     // 1: owen (warm soul baritone/tenor)
