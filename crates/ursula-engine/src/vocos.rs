@@ -3535,7 +3535,7 @@ impl VoxVocosModel {
                 for (frame, &f0) in head_out[..thead].chunks_exact_mut(head_out_dim).zip(f0_hz) {
                     if f0 > 40.0 {
                         let (log_mag, rest) = frame.split_at_mut(n_bins);
-                        bins.apply(log_mag, &mut rest[..n_bins]);
+                        bins.apply(f0, log_mag, &mut rest[..n_bins]);
                     }
                 }
             }
@@ -4798,7 +4798,7 @@ impl<M: Borrow<VoxVocosModel>> StreamingVocosGen<M> {
             let f0_t = self.f0_buf[t - self.buf_start_frame];
             if let Some(bins) = self.finish_bins.as_ref().filter(|_| f0_t > 40.0) {
                 let (log_mag, rest) = self.head_out[h_base..].split_at_mut(n_bins);
-                bins.apply(log_mag, &mut rest[..n_bins]);
+                bins.apply(f0_t, log_mag, &mut rest[..n_bins]);
             }
             let log_mag = &self.head_out[h_base..h_base + n_bins];
             let mix_logit = &self.head_out[h_base + n_bins..h_base + 2 * n_bins];

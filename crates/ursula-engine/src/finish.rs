@@ -21,6 +21,7 @@ use crate::nn::Rng;
 pub const FULL_BAND_HARMONICS: usize = 256;
 
 const BIAS_HZ: [f32; 4] = [1500.0, 3000.0, 6000.0, 11000.0];
+const MIDDLE_C_HZ: f32 = 261.63;
 const EQ_HZ: [f32; 5] = [400.0, 1400.0, 3000.0, 6000.0, 11000.0];
 /// Notes shorter than this are held straight by the reference singers.
 const SWAY_MIN_NOTE_S: f32 = 0.45;
@@ -30,6 +31,9 @@ const SWAY_MIN_NOTE_S: f32 = 0.45;
 pub struct VoiceFinish {
     /// Harmonic/noise mix offset (logit) at 3, 6 and 11 kHz; zero below 1.5 kHz.
     pub mix_bias: [f32; 3],
+    /// Change of `mix_bias` per octave above middle C: singers get clearer as they go up and
+    /// breathier as they go down, more than the networks predict.
+    pub mix_tilt: [f32; 3],
     /// Brightness correction in dB at 0.4, 1.4, 3, 6 and 11 kHz.
     pub eq_db: [f32; 5],
     /// Vibrato depth on long notes, in cents.
@@ -43,6 +47,7 @@ const VOICES: [VoiceFinish; 8] = [
     // laura
     VoiceFinish {
         mix_bias: [-0.13, 4.5, 4.26],
+        mix_tilt: [0.0, 0.0, 0.0],
         eq_db: [0.0, 0.24, 1.02, 2.46, 1.62],
         sway_cents: 0.0,
         sway_hz: 0.0,
@@ -50,6 +55,7 @@ const VOICES: [VoiceFinish; 8] = [
     // owen
     VoiceFinish {
         mix_bias: [0.48, 4.79, 5.06],
+        mix_tilt: [0.0, 0.0, 0.0],
         eq_db: [0.0, -0.03, 1.66, 4.18, 3.92],
         sway_cents: 0.0,
         sway_hz: 0.0,
@@ -57,6 +63,7 @@ const VOICES: [VoiceFinish; 8] = [
     // marcus
     VoiceFinish {
         mix_bias: [-0.32, 4.84, 4.82],
+        mix_tilt: [0.0, 0.0, 0.0],
         eq_db: [0.0, 0.28, 1.35, 4.45, 3.19],
         sway_cents: 11.0,
         sway_hz: 5.3,
@@ -64,6 +71,7 @@ const VOICES: [VoiceFinish; 8] = [
     // nina
     VoiceFinish {
         mix_bias: [0.49, 4.85, 6.44],
+        mix_tilt: [0.0, 0.0, 0.0],
         eq_db: [0.0, 0.06, 1.23, 4.11, 5.66],
         sway_cents: 0.0,
         sway_hz: 0.0,
@@ -71,6 +79,7 @@ const VOICES: [VoiceFinish; 8] = [
     // theo
     VoiceFinish {
         mix_bias: [-0.34, 5.38, 0.5],
+        mix_tilt: [0.0, 0.0, 0.0],
         eq_db: [0.0, 0.14, 1.22, 1.51, 0.44],
         sway_cents: 12.0,
         sway_hz: 6.6,
@@ -78,6 +87,7 @@ const VOICES: [VoiceFinish; 8] = [
     // henry
     VoiceFinish {
         mix_bias: [0.54, 4.93, 7.0],
+        mix_tilt: [0.0, 0.0, 0.0],
         eq_db: [0.0, 0.15, 1.66, 5.09, 5.88],
         sway_cents: 34.0,
         sway_hz: 5.4,
@@ -85,6 +95,7 @@ const VOICES: [VoiceFinish; 8] = [
     // ivy
     VoiceFinish {
         mix_bias: [0.53, 4.81, 5.82],
+        mix_tilt: [0.0, 0.0, 0.0],
         eq_db: [0.0, 0.31, 1.49, 5.47, 5.13],
         sway_cents: 0.0,
         sway_hz: 0.0,
@@ -92,6 +103,7 @@ const VOICES: [VoiceFinish; 8] = [
     // grace
     VoiceFinish {
         mix_bias: [0.72, 4.49, 7.65],
+        mix_tilt: [0.0, 0.0, 0.0],
         eq_db: [0.0, 0.53, 1.81, 3.67, 2.84],
         sway_cents: 30.0,
         sway_hz: 5.9,
@@ -114,6 +126,9 @@ impl VoiceFinish {
             let w = weight.max(0.0) / total;
             known |= w > 0.0;
             for (o, x) in out.mix_bias.iter_mut().zip(v.mix_bias) {
+                *o += w * x;
+            }
+            for (o, x) in out.mix_tilt.iter_mut().zip(v.mix_tilt) {
                 *o += w * x;
             }
             for (o, x) in out.eq_db.iter_mut().zip(v.eq_db) {
@@ -170,16 +185,20 @@ impl VoiceFinish {
 /// `VoiceFinish` spread over the bins of one vocoder.
 pub(crate) struct FinishBins {
     mix: Vec<f32>,
+    mix_tilt: Vec<f32>,
     log_gain: Vec<f32>,
     bin_hz: f32,
 }
 
 impl FinishBins {
     pub(crate) fn new(finish: &VoiceFinish, n_bins: usize, bin_hz: f32) -> Self {
-        let [b3, b6, b11] = finish.mix_bias;
         let at = |k: usize| k as f32 * bin_hz;
+        let mix_curve = |[a, b, c]: [f32; 3]| -> Vec<f32> {
+            (0..n_bins).map(|k| interp(&BIAS_HZ, &[0.0, a, b, c], at(k))).collect()
+        };
         Self {
-            mix: (0..n_bins).map(|k| interp(&BIAS_HZ, &[0.0, b3, b6, b11], at(k))).collect(),
+            mix: mix_curve(finish.mix_bias),
+            mix_tilt: mix_curve(finish.mix_tilt),
             // dB of amplitude to natural log.
             log_gain: (0..n_bins)
                 .map(|k| interp(&EQ_HZ, &finish.eq_db, at(k)) * std::f32::consts::LN_10 / 20.0)
@@ -188,8 +207,8 @@ impl FinishBins {
         }
     }
 
-    /// Adjust one voiced frame of the vocoder head in place.
-    pub(crate) fn apply(&self, log_mag: &mut [f32], mix_logit: &mut [f32]) {
+    /// Adjust one voiced frame of the vocoder head, sung at `f0_hz`, in place.
+    pub(crate) fn apply(&self, f0_hz: f32, log_mag: &mut [f32], mix_logit: &mut [f32]) {
         let level_db = |lo: f32, hi: f32| {
             let n = log_mag.len();
             let (a, b) = ((lo / self.bin_hz) as usize, (hi / self.bin_hz) as usize);
@@ -208,8 +227,10 @@ impl FinishBins {
         for (v, g) in log_mag.iter_mut().zip(&self.log_gain) {
             *v += w * g;
         }
-        for (v, b) in mix_logit.iter_mut().zip(&self.mix) {
-            *v += w * b;
+        // One octave either way is as far as the measurements reach.
+        let octaves = (f0_hz / MIDDLE_C_HZ).log2().clamp(-1.0, 1.0);
+        for ((v, b), t) in mix_logit.iter_mut().zip(&self.mix).zip(&self.mix_tilt) {
+            *v += w * (b + octaves * t);
         }
     }
 }
@@ -251,13 +272,13 @@ mod tests {
         let k6 = (6000.0 / bin_hz) as usize;
 
         let (mut mag, mut mix) = (vowel.clone(), vec![0.0; n]);
-        bins.apply(&mut mag, &mut mix);
+        bins.apply(MIDDLE_C_HZ, &mut mag, &mut mix);
         assert_eq!(mix[10], 0.0, "nothing changes below 1.5 kHz");
         assert!((mix[k6] - VOICES[5].mix_bias[1]).abs() < 0.1);
         assert!(mag[k6] > vowel[k6]);
 
         let (mut mag, mut mix) = (hiss.clone(), vec![0.0; n]);
-        bins.apply(&mut mag, &mut mix);
+        bins.apply(MIDDLE_C_HZ, &mut mag, &mut mix);
         assert_eq!(mag, hiss);
         assert!(mix.iter().all(|&m| m == 0.0));
     }
