@@ -97,6 +97,11 @@ _PLACEHOLDER_STEM_RE = re.compile(
     r"^(?:track|clip|seg|segment|ep|episode|part|file|audio|sample|take|row|utt|utterance|wav|item)[\s_-]*\d+(?:[\s_-]+\d+)*$",
     re.IGNORECASE,
 )
+_EMOTION_STEM_RE = re.compile(
+    r"^(?:neutral|amused|anger|angry|disgust|disgusted|sleepy|sleepiness|happy|sad|fear|fearful|surprised|surprise|calm|whisper|laugh)"
+    r"[\s_-]+\d+(?:[\s_-]+\d+)*$",
+    re.IGNORECASE,
+)
 _ARCHIVE_SHOW_SOURCES: frozenset[str] = frozenset({"archive_otr", "archive_noir"})
 
 # Acoustic firewall thresholds
@@ -697,6 +702,8 @@ def needs_whisper_transcript(
     if _SHOW_TITLE_SEP_RE.search(cleaned):
         return True
     if _PLACEHOLDER_STEM_RE.match(cleaned):
+        return True
+    if _EMOTION_STEM_RE.match(cleaned):
         return True
     if source_dataset.strip().lower() in _ARCHIVE_SHOW_SOURCES:
         return True
@@ -1671,10 +1678,14 @@ def _save_and_record_source_file(
         max_segments=min(8, remaining),
     )
     added = 0
+    is_multi_seg = len(segs) > 1
     for seg in segs:
         if seg["path"] in seen_paths:
             continue
         emotion, nvt = infer_emotion_and_nonverbals(text, stem)
+        # Never copy a full-utterance transcript onto VAD sub-segments; clear so
+        # `--transcribe-missing` fills accurate per-slice text instead of misaligning CTC.
+        seg_text = "" if is_multi_seg else text
         rec = build_manifest_record(
             path=seg["path"],
             speaker_id=speaker_id,
@@ -1682,7 +1693,7 @@ def _save_and_record_source_file(
             channel_tag=spec.channel_tag,
             emotion=emotion,
             nonverbal_tags=nvt,
-            text=text,
+            text=seg_text,
             duration_s=seg["duration_s"],
             snr_db=seg["snr_db"],
             hf_ratio=seg["hf_ratio"],

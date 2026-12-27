@@ -704,6 +704,15 @@ class TestColabFetchCinemaSpeech(unittest.TestCase):
         self.assertTrue(fetcher.needs_whisper_transcript("0000"))
         self.assertTrue(fetcher.needs_whisper_transcript("Show — 09 Episode"))
         self.assertTrue(fetcher.needs_whisper_transcript("track 01", source_dataset="gtsinger"))
+        self.assertTrue(fetcher.needs_whisper_transcript("Neutral 1-28 0001", source_dataset="emovdb"))
+        self.assertTrue(fetcher.needs_whisper_transcript("Disgust 113-140 0133", source_dataset="emovdb"))
+        self.assertTrue(fetcher.needs_whisper_transcript("amused 141 168 0159", source_dataset="emovdb"))
+        self.assertFalse(
+            fetcher.needs_whisper_transcript("Neutral 1-28 0001", source_dataset="emovdb", transcript_source="whisper")
+        )
+        self.assertFalse(
+            fetcher.needs_whisper_transcript("Happy birthday to everyone here tonight.", source_dataset="emovdb")
+        )
         self.assertTrue(fetcher.needs_whisper_transcript("Suspense", source_dataset="archive_otr"))
         self.assertFalse(
             fetcher.needs_whisper_transcript("Suspense", source_dataset="archive_otr", transcript_source="whisper")
@@ -872,6 +881,61 @@ class TestColabFetchCinemaSpeech(unittest.TestCase):
             # 5. Resume counts honor existing speaker counts from disk.
             loaded_spks = fetcher.load_existing_speaker_counts(manifest)
             self.assertEqual(loaded_spks, {"vctk_p225": 2, "vctk_p226": 2})
+
+    def test_multi_segment_vad_clears_inherited_transcript(self) -> None:
+        sr = fetcher.TARGET_SAMPLE_RATE
+        # Two distinct speech bursts separated by 1.2s silence -> 2 VAD segments.
+        sig_multi = fetcher._synth_speech_like_signal(
+            sr, [(0.3, 2.3), (3.5, 5.5)], total_s=6.0, amp=0.45, noise_amp=0.001, hf_amp=0.10
+        )
+        sig_single = fetcher._synth_speech_like_signal(
+            sr, [(0.3, 2.3)], total_s=2.8, amp=0.45, noise_amp=0.001, hf_amp=0.10
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wav_multi = root / "multi.wav"
+            wav_single = root / "single.wav"
+            fetcher.write_wav_pcm16(wav_multi, sig_multi, sr)
+            fetcher.write_wav_pcm16(wav_single, sig_single, sr)
+            manifest = root / "speech_manifest.jsonl"
+            out_dir = root / "raw_wavs_clean"
+            spec = fetcher.SOURCE_REGISTRY["libritts_r"]
+            seen: set[str] = set()
+
+            n_multi, rej_multi = fetcher._save_and_record_source_file(
+                src_path=wav_multi,
+                out_dir=out_dir,
+                manifest_path=manifest,
+                spec=spec,
+                stem="multi_utt",
+                speaker_id="libritts_r_1",
+                text="Full sentence covering both halves.",
+                highpass_hz=0.0,
+                seen_paths=seen,
+                remaining=8,
+            )
+            self.assertGreaterEqual(n_multi, 2, msg=f"rejects={rej_multi}")
+
+            n_single, rej_single = fetcher._save_and_record_source_file(
+                src_path=wav_single,
+                out_dir=out_dir,
+                manifest_path=manifest,
+                spec=spec,
+                stem="single_utt",
+                speaker_id="libritts_r_1",
+                text="One short sentence.",
+                highpass_hz=0.0,
+                seen_paths=seen,
+                remaining=8,
+            )
+            self.assertEqual(n_single, 1, msg=f"rejects={rej_single}")
+
+            recs = [json.loads(ln) for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            multi_recs = [r for r in recs if "multi_utt" in r["path"]]
+            single_recs = [r for r in recs if "single_utt" in r["path"]]
+            self.assertTrue(all(r["text"] == "" for r in multi_recs), msg=multi_recs)
+            self.assertTrue(all(fetcher.needs_whisper_transcript(r["text"]) for r in multi_recs))
+            self.assertEqual([r["text"] for r in single_recs], ["One short sentence."])
 
 
 if __name__ == "__main__":
