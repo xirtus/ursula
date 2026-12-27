@@ -48,7 +48,9 @@ jobs:
             scripts/colab_fetch_cinema_speech.py \
             scripts/test_colab_fetch_cinema_speech.py \
             scripts/train_speech_flow_128_overfit.py \
-            scripts/test_train_speech_flow_128_overfit.py
+            scripts/test_train_speech_flow_128_overfit.py \
+            scripts/export_spkflow1.py \
+            scripts/test_export_spkflow1.py
 
       - name: Run stdlib Stage C3 unit tests
         run: |
@@ -61,4 +63,5 @@ jobs:
           pip install --quiet numpy torch --extra-index-url https://download.pytorch.org/whl/cpu
           python3 -m unittest \
             python/test_ursula_uni_speech_cuda.py \
-            scripts/test_train_speech_flow_128_overfit.py
+            scripts/test_train_speech_flow_128_overfit.py \
+            scripts/test_export_spkflow1.py

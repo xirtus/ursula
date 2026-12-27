@@ -1789,7 +1789,11 @@ impl SpeechFlow128ModelFile {
         let ph_dim = self.layout.ph_dim;
         let st_dim = self.layout.st_dim;
         let cond_dim = self.header.cond_dim(self.layout)?;
-        let e_std = self.energy_std.max(1e-4);
+        let e_std = if self.energy_std < 1e-3 {
+            1.0
+        } else {
+            self.energy_std
+        };
         let mut cond = vec![0.0f32; t_frames * cond_dim];
 
         for t in 0..t_frames {
@@ -2460,5 +2464,53 @@ mod tests {
             max_abs_diff < 1e-4,
             "SPKFLOW1 parity failed: max_abs_diff={max_abs_diff:.3e} >= 1e-4 (rms_diff={rms_diff:.3e})"
         );
+    }
+
+    #[test]
+    fn spkflow1_zero_variance_energy_std_uses_unit_scale() {
+        let hdr = SpeechFlow128Header {
+            vocab_size: 4,
+            n_stress: 2,
+            speaker_dim: 4,
+            d_model: 8,
+            n_heads: 2,
+            ff_dim: 16,
+            conv_k: 3,
+            n_layers: 1,
+            n_mels: 4,
+            sample_rate: 48_000,
+            hop_length: 240,
+            flags: SPKFLOW1_FLAGS_NONE,
+        };
+        let layout = TensorLayoutSpec::default();
+        let in_dim = hdr.in_dim(layout).unwrap();
+        let zero_lin = |i: usize, o: usize| Linear {
+            in_features: i,
+            out_features: o,
+            weight: vec![0.0; o * i],
+            bias: vec![0.0; o],
+        };
+        let model = SpeechFlow128ModelFile {
+            header: hdr,
+            layout,
+            payload_sha256: [0u8; 32],
+            mel_mean: vec![0.0; 4],
+            mel_std: vec![1.0; 4],
+            energy_mean: 1.5,
+            energy_std: 0.0,
+            phoneme_emb: vec![0.0; 4 * layout.ph_dim],
+            stress_emb: vec![0.0; 2 * layout.st_dim],
+            speaker_proj: zero_lin(4, layout.spk_proj_dim),
+            in_proj: zero_lin(in_dim, 8),
+            in_norm: LayerNorm::identity(8, SPKFLOW1_LN_EPS),
+            blocks: Vec::new(),
+            enc_norm: LayerNorm::identity(8, SPKFLOW1_LN_EPS),
+            out_proj: zero_lin(8, 4),
+        };
+        let cond = model
+            .build_cond(&[0], &[0], &[1.0, 0.0, 0.0, 0.0], &[220.0], &[1.0], &[2.5])
+            .expect("build_cond");
+        // Last element is (energy - energy_mean) / 1.0 == 1.0 (not (2.5 - 1.5) / 1e-4 == 10000.0)
+        assert!((*cond.last().unwrap() - 1.0).abs() < 1e-6);
     }
 }
