@@ -441,6 +441,39 @@ class TestCTCViterbiAlignment(unittest.TestCase):
         pps0, cls0 = mod.compute_speaking_rate([39, 40], [0.2, 0.3])
         self.assertEqual((pps0, cls0), (0.0, "slow"))
 
+    def test_speech_span_rate_corrects_ctc_interword_gaps(self):
+        # Leading/trailing SIL trimmed; interior CTC gap kept inside speech span.
+        # 4 speech phones, active sum = 0.20s (20.0 p/s "fast"), span = 0.32s (12.5 p/s "normal").
+        pids = [39, 15, 2, 39, 20, 24, 39]
+        durs = [0.40, 0.05, 0.05, 0.12, 0.05, 0.05, 0.50]
+        pps_active, cls_active = mod.compute_speaking_rate(pids, durs)
+        pps_span, cls_span = mod.compute_speech_span_speaking_rate(pids, durs)
+        self.assertAlmostEqual(pps_active, 20.0, places=3)
+        self.assertEqual(cls_active, "fast")
+        self.assertAlmostEqual(pps_span, 12.5, places=3)
+        self.assertEqual(cls_span, "normal")
+
+        # build_frame_alignment uses speech_span_ctc for torchaudio_ctc while keeping speech_only for mfa_textgrid.
+        ivs = [
+            mod.PhoneInterval(0.00, 0.40, "sil", "SIL", 39, 0),
+            mod.PhoneInterval(0.40, 0.45, "HH", "HH", 15, 0),
+            mod.PhoneInterval(0.45, 0.50, "AH0", "AH", 2, 0),
+            mod.PhoneInterval(0.50, 0.62, "sil", "SIL", 39, 0),
+            mod.PhoneInterval(0.62, 0.67, "L", "L", 20, 0),
+            mod.PhoneInterval(0.67, 0.72, "OW1", "OW", 24, 1),
+            mod.PhoneInterval(0.72, 1.22, "sil", "SIL", 39, 0),
+        ]
+        fa_ctc = mod.build_frame_alignment(ivs, alignment_source="torchaudio_ctc")
+        self.assertEqual(fa_ctc.rate_metric_basis, "speech_span_ctc")
+        self.assertAlmostEqual(fa_ctc.phones_per_sec, 12.5, places=2)
+        self.assertAlmostEqual(fa_ctc.phones_per_sec_active, 20.0, places=2)
+        self.assertEqual(fa_ctc.speaking_rate_class, "normal")
+
+        fa_mfa = mod.build_frame_alignment(ivs, alignment_source="mfa_textgrid")
+        self.assertEqual(fa_mfa.rate_metric_basis, "speech_only")
+        self.assertAlmostEqual(fa_mfa.phones_per_sec, 20.0, places=2)
+        self.assertAlmostEqual(fa_mfa.phones_per_sec_span, 12.5, places=2)
+
 
 class TestSpeakerBinAndEndToEndPipeline(unittest.TestCase):
     def test_missing_speaker_bin_fails_honestly(self):
