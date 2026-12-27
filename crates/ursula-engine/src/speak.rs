@@ -208,7 +208,8 @@ pub fn is_spk_unvoiced_id(id: u32) -> bool {
 /// Convert raw English text into `(phoneme_ids, stress_ids)` in the exact
 /// `VOXSPK01`/`SPKFLOW1` token space, reusing `g2p::word_to_phonemes`.
 pub fn text_to_spk_tokens(text: &str) -> (Vec<u32>, Vec<u32>) {
-    let trimmed = text.trim();
+    let normalized = crate::text_norm::normalize_for_speech(text);
+    let trimmed = normalized.trim();
     if trimmed.is_empty() {
         return (vec![SPK_SIL_ID], vec![0]);
     }
