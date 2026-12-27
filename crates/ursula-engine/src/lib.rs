@@ -2,6 +2,7 @@
 //! 48 kHz Neural Singing Voice Inference Engine.
 
 pub mod bench;
+pub mod causal_wavehax;
 pub mod expression;
 pub mod f16;
 pub mod ffi;
@@ -10,18 +11,23 @@ pub mod flow2;
 pub mod g2p;
 pub mod json;
 pub mod mcp;
+pub mod melody_composer;
 pub mod midi;
 pub mod nn;
+pub mod npc_markup;
 pub mod nsf;
 pub mod oscore;
 pub mod osing;
 pub mod physics;
 pub mod presets;
 pub mod shell;
+pub mod speech_flow;
+pub mod speech_prosody;
 pub mod svc;
 pub mod synth_dsp;
 pub mod verify;
 pub mod vocos;
+pub mod voice_dna;
 pub mod wav;
 
 #[cfg(test)]

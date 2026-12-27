@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import torch
@@ -433,6 +435,295 @@ class TestSpeechFlow128Trainer(unittest.TestCase):
         np.testing.assert_allclose(m_std, np.maximum(cat_m.std(axis=1), 0.1), atol=1e-5, rtol=1e-5)
         self.assertAlmostEqual(e_mean, float(cat_e.mean()), places=5)
         self.assertAlmostEqual(e_std, max(float(cat_e.std()), 0.1), places=5)
+
+    def test_speaker_balanced_sampling_uniform_across_speakers(self) -> None:
+        utts = [_make_synthetic_utt(f"pro_{i:02d}", n_frames=24, seed=100 + i, speaker_id="spk_prolific") for i in range(20)]
+        utts.append(_make_synthetic_utt("rare_a", n_frames=24, seed=200, speaker_id="spk_rare_a"))
+        utts.append(_make_synthetic_utt("rare_b", n_frames=24, seed=201, speaker_id="spk_rare_b"))
+        emb_to_spk = {tuple(np.round(u["speaker_emb"][:4], 5)): u["speaker_id"] for u in utts}
+        buckets = sf.build_speaker_buckets(utts)
+        self.assertEqual(len(buckets), 3)
+
+        rng = np.random.default_rng(123)
+        batch_bal = sf.sample_matched_batch(
+            utts, batch_size=600, max_crop_frames=24, rng=rng,
+            speaker_balanced=True, speaker_buckets=buckets,
+        )
+        counts_bal = {"spk_prolific": 0, "spk_rare_a": 0, "spk_rare_b": 0}
+        for row in batch_bal["speaker_emb"].numpy():
+            counts_bal[emb_to_spk[tuple(np.round(row[:4], 5))]] += 1
+        # Expected ~200 per speaker (1/3 of 600)
+        for spk, cnt in counts_bal.items():
+            self.assertGreater(cnt, 150, f"Balanced count too low for {spk}: {counts_bal}")
+            self.assertLess(cnt, 250, f"Balanced count too high for {spk}: {counts_bal}")
+
+        # Unbalanced baseline should be dominated by spk_prolific (20/22 ~= 91%)
+        batch_raw = sf.sample_matched_batch(
+            utts, batch_size=600, max_crop_frames=24, rng=np.random.default_rng(123),
+            speaker_balanced=False,
+        )
+        pro_raw = sum(
+            1 for row in batch_raw["speaker_emb"].numpy()
+            if emb_to_spk[tuple(np.round(row[:4], 5))] == "spk_prolific"
+        )
+        self.assertGreater(pro_raw, 480)
+
+    def test_mel_norm_clip_clamps_targets_and_ode_outputs(self) -> None:
+        model = _make_tiny_model(seed=9)
+        with torch.no_grad():
+            model.mel_mean.fill_(-4.0)
+            model.mel_std.fill_(1.5)
+            # Force explosive velocity prediction so ODE tries to blow up
+            model.out_proj.bias.fill_(100.0)
+
+        extreme = torch.zeros((2, 128, 12), dtype=torch.float32)
+        extreme[0, 0, :] = 100.0
+        extreme[1, 5, :] = -120.0
+        z_default = model.normalize_mel(extreme)
+        self.assertLessEqual(float(z_default.max()), 5.0)
+        self.assertGreaterEqual(float(z_default.min()), -5.0)
+        z_tight = model.normalize_mel(extreme, clip=2.5)
+        self.assertLessEqual(float(z_tight.max()), 2.5)
+        self.assertGreaterEqual(float(z_tight.min()), -2.5)
+        z_unclamped = model.normalize_mel(extreme, clip=0.0)
+        self.assertGreater(float(z_unclamped.max()), 50.0)
+        self.assertLess(float(z_unclamped.min()), -50.0)
+
+        u = _make_synthetic_utt("clip_u", n_frames=16, seed=31)
+        for solver in ("euler", "rk2"):
+            pred = model.sample_sway(
+                torch.from_numpy(u["frame_ph"])[None],
+                torch.from_numpy(u["frame_st"])[None],
+                torch.from_numpy(u["speaker_emb"])[None],
+                torch.from_numpy(u["f0_hz"])[None],
+                torch.from_numpy(u["vuv"])[None],
+                torch.from_numpy(u["energy"])[None],
+                steps=4, solver=solver, seed=55, mel_norm_clip=3.5,
+            )
+            pred_norm = (pred - model.mel_mean[None, :, None]) / model.mel_std[None, :, None]
+            self.assertLessEqual(float(pred_norm.max()), 3.5 + 1e-5)
+            self.assertGreaterEqual(float(pred_norm.min()), -3.5 - 1e-5)
+
+        with self.assertRaises(ValueError):
+            sf.SpeechFlow128Conformer(n_mels=128, d_model=32, n_heads=4, ff_dim=64, conv_k=5, n_layers=1, mel_norm_clip=-1.0)
+
+    def test_amp_mode_resolution_and_autocast_ctx(self) -> None:
+        cpu = torch.device("cpu")
+        self.assertEqual(sf.resolve_amp_mode(cpu, amp="auto", bf16=False), "none")
+        self.assertEqual(sf.resolve_amp_mode(cpu, amp="none", bf16=True), "none")
+        self.assertEqual(sf.resolve_amp_mode(cpu, amp="fp16", bf16=False), "none")
+        self.assertEqual(sf.resolve_amp_mode(cpu, amp="bf16", bf16=False), "bf16")
+        self.assertEqual(sf.resolve_amp_mode(cpu, amp="auto", bf16=True), "bf16")
+        self.assertIsNone(sf.make_grad_scaler(cpu, "fp16"))
+        with self.assertRaises(ValueError):
+            sf.resolve_amp_mode(cpu, amp="bogus")
+
+        # Autocast contexts enter/exit safely on CPU without crashing
+        m = _make_tiny_model(seed=10)
+        u = _make_synthetic_utt("amp_u", n_frames=12, seed=41)
+        for mode in ("none", "fp16", "bf16"):
+            with sf.make_amp_autocast_ctx(cpu, mode):
+                loss, _ = m.flow_loss(
+                    torch.from_numpy(u["mel"])[None],
+                    torch.from_numpy(u["frame_ph"])[None],
+                    torch.from_numpy(u["frame_st"])[None],
+                    torch.from_numpy(u["speaker_emb"])[None],
+                    torch.from_numpy(u["f0_hz"])[None],
+                    torch.from_numpy(u["vuv"])[None],
+                    torch.from_numpy(u["energy"])[None],
+                    torch.ones((1, 12), dtype=torch.bool),
+                )
+            self.assertTrue(torch.isfinite(loss))
+
+        # Mock CUDA Ampere+ (bf16 supported) vs T4 (bf16 not supported -> fp16)
+        cuda = torch.device("cuda", 0)
+        with mock.patch("torch.cuda.is_available", return_value=True), \
+             mock.patch("torch.cuda.is_bf16_supported", return_value=True):
+            self.assertEqual(sf.resolve_amp_mode(cuda, amp="auto"), "bf16")
+            self.assertEqual(sf.resolve_amp_mode(cuda, amp="fp16"), "fp16")
+            self.assertEqual(sf.resolve_amp_mode(cuda, amp="bf16"), "bf16")
+            self.assertEqual(sf.resolve_amp_mode(cuda, amp="none"), "none")
+        with mock.patch("torch.cuda.is_available", return_value=True), \
+             mock.patch("torch.cuda.is_bf16_supported", return_value=False):
+            self.assertEqual(sf.resolve_amp_mode(cuda, amp="auto"), "fp16")
+            self.assertEqual(sf.resolve_amp_mode(cuda, amp="bf16"), "none")
+            self.assertEqual(sf.resolve_amp_mode(cuda, amp="fp16"), "fp16")
+
+    def test_spkflow1_export_reload_roundtrip_and_tamper_detection(self) -> None:
+        torch.manual_seed(77)
+        model = sf.SpeechFlow128Conformer(
+            n_mels=128,
+            vocab_size=42,
+            n_stress=4,
+            speaker_dim=256,
+            d_model=32,
+            n_heads=4,
+            ff_dim=64,
+            conv_k=5,
+            n_layers=2,
+        ).eval()
+        with torch.no_grad():
+            model.mel_mean.copy_(torch.randn(128) * 0.5 - 4.0)
+            model.mel_std.copy_(torch.rand(128) * 0.7 + 0.5)
+            model.energy_mean.fill_(-3.2)
+            model.energy_std.fill_(1.1)
+            model.out_proj.weight.copy_(torch.randn_like(model.out_proj.weight) * 0.05)
+            model.out_proj.bias.copy_(torch.randn_like(model.out_proj.bias) * 0.05)
+
+        with tempfile.TemporaryDirectory() as td:
+            bin_path = Path(td) / "model.spkflow1.bin"
+            meta = sf.export_spkflow1_bin(model, bin_path, write_sha256=True)
+            expected_bytes = sf.compute_expected_spkflow1_bytes(
+                vocab_size=42, n_stress=4, speaker_dim=256,
+                d_model=32, ff_dim=64, conv_k=5, n_layers=2, n_mels=128,
+            )
+            self.assertEqual(meta["file_size_bytes"], expected_bytes)
+            self.assertEqual(bin_path.stat().st_size, expected_bytes)
+            self.assertTrue((Path(td) / "model.spkflow1.bin.sha256").is_file())
+            self.assertEqual(meta["tensor_count"], 16 + 22 * 2)
+
+            raw = bin_path.read_bytes()
+            self.assertEqual(sf.SPKFLOW1_HEADER_BYTES, 56)
+            hdr = struct.unpack_from(sf.SPKFLOW1_HEADER_FMT, raw, 0)
+            self.assertEqual(hdr[0], b"SPKFLOW1")
+            self.assertEqual(hdr[1:], (42, 4, 256, 32, 4, 64, 5, 2, 128, SAMPLE_RATE, HOP_LENGTH, 0))
+
+            reloaded = sf.load_spkflow1_bin(bin_path, verify_sidecar=True, device="cpu")
+            # Confirm norm buffers & biases are exact fp32, weights match fp16 quantization bit-for-bit
+            torch.testing.assert_close(reloaded.mel_mean, model.mel_mean, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(reloaded.mel_std, model.mel_std, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(reloaded.energy_mean, model.energy_mean, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(reloaded.energy_std, model.energy_std, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(reloaded.out_proj.bias, model.out_proj.bias, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(
+                reloaded.out_proj.weight,
+                model.out_proj.weight.to(torch.float16).to(torch.float32),
+                atol=0.0,
+                rtol=0.0,
+            )
+
+            u = _make_synthetic_utt("rt_u", n_frames=9, seed=99)
+            with torch.no_grad():
+                def _run_v(m: sf.SpeechFlow128Conformer) -> torch.Tensor:
+                    cond = m.build_cond(
+                        torch.from_numpy(u["frame_ph"])[None],
+                        torch.from_numpy(u["frame_st"])[None],
+                        torch.from_numpy(u["speaker_emb"])[None],
+                        torch.from_numpy(u["f0_hz"])[None],
+                        torch.from_numpy(u["vuv"])[None],
+                        torch.from_numpy(u["energy"])[None],
+                    )
+                    return m.predict_velocity(torch.zeros((1, 128, 9)), torch.tensor([0.4]), cond)
+                v_orig = _run_v(model)
+                v_rel = _run_v(reloaded)
+            max_diff = float((v_orig - v_rel).abs().max().item())
+            self.assertLess(max_diff, 1e-3)
+
+            # Tamper checks: payload byte, header byte, footer byte, and sidecar file
+            for pos in (12, 100, len(raw) - 1):
+                tampered = bytearray(raw)
+                tampered[pos] ^= 0x01
+                bad = Path(td) / f"bad_{pos}.bin"
+                bad.write_bytes(bytes(tampered))
+                with self.assertRaises(ValueError):
+                    sf.load_spkflow1_bin(bad, verify_sidecar=False)
+
+            sidecar = Path(td) / "model.spkflow1.bin.sha256"
+            sidecar.write_text("0" * 64 + "  model.spkflow1.bin\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                sf.load_spkflow1_bin(bin_path, verify_sidecar=True)
+
+    def test_export_parity_fixture_standalone_cli_and_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fix_dir = root / "fixture"
+            rc = sf.main(["--export-parity-fixture", str(fix_dir), "--seed", "2026"])
+            self.assertEqual(rc, 0)
+
+            bin_p = fix_dir / "spkflow1_fixture.bin"
+            sha_p = fix_dir / "spkflow1_fixture.bin.sha256"
+            json_p = fix_dir / "spkflow1_fixture.json"
+            self.assertTrue(bin_p.is_file())
+            self.assertTrue(sha_p.is_file())
+            self.assertTrue(json_p.is_file())
+
+            doc = json.loads(json_p.read_text(encoding="utf-8"))
+            self.assertEqual(doc["schema"], "spkflow1_parity_fixture_v1")
+            self.assertEqual(doc["magic"], "SPKFLOW1")
+            self.assertEqual(doc["bin_file"], "spkflow1_fixture.bin")
+            self.assertEqual(doc["file_size_bytes"], bin_p.stat().st_size)
+            self.assertEqual(doc["sha256"], sf._file_sha256(bin_p))
+
+            inp = doc["inputs"]
+            T = len(inp["frame_ph"])
+            self.assertEqual(T, 7)
+            self.assertEqual(len(inp["frame_st"]), T)
+            self.assertEqual(len(inp["speaker_emb"]), doc["header"]["speaker_dim"])
+            self.assertEqual(len(inp["f0_hz"]), T)
+            self.assertEqual(len(inp["vuv"]), T)
+            self.assertEqual(len(inp["energy"]), T)
+            self.assertIn(0.0, inp["vuv"])
+            self.assertIn(1.0, inp["vuv"])
+            x_t = np.asarray(inp["x_t"], dtype=np.float32)
+            v_exp = np.asarray(doc["expected"]["v_pred"], dtype=np.float32)
+            self.assertEqual(x_t.shape, (128, T))
+            self.assertEqual(v_exp.shape, (128, T))
+            self.assertGreater(float(np.abs(v_exp).max()), 1e-3)
+
+            reloaded = sf.load_spkflow1_bin(bin_p, verify_sidecar=True, device="cpu")
+            with torch.no_grad():
+                cond = reloaded.build_cond(
+                    torch.tensor([inp["frame_ph"]], dtype=torch.long),
+                    torch.tensor([inp["frame_st"]], dtype=torch.long),
+                    torch.tensor([inp["speaker_emb"]], dtype=torch.float32),
+                    torch.tensor([inp["f0_hz"]], dtype=torch.float32),
+                    torch.tensor([inp["vuv"]], dtype=torch.float32),
+                    torch.tensor([inp["energy"]], dtype=torch.float32),
+                )
+                v_got = reloaded.predict_velocity(
+                    torch.from_numpy(x_t)[None],
+                    torch.tensor([inp["t_scalar"]], dtype=torch.float32),
+                    cond,
+                )[0].numpy()
+            np.testing.assert_allclose(v_got, v_exp, atol=1e-6, rtol=1e-6)
+
+            # Also test CLI --speaker-balanced --mel-norm-clip --amp auto --export-bin end-to-end
+            man = _write_synthetic_manifest(
+                root,
+                [
+                    ("b1", "spk_a", "train", 0.20),
+                    ("b2", "spk_a", "train", 0.20),
+                    ("b3", "spk_b", "train", 0.20),
+                ],
+                manifest_name="bal.jsonl",
+            )
+            out_dir = root / "cli_out"
+            out_bin = root / "cli_out" / "exported.spkflow1.bin"
+            rc2 = sf.main([
+                "--aligned-manifest", str(man),
+                "--steps", "2",
+                "--batch-size", "2",
+                "--d-model", "32",
+                "--n-heads", "4",
+                "--ff-dim", "64",
+                "--conv-k", "5",
+                "--n-layers", "1",
+                "--mel-norm-clip", "4.5",
+                "--speaker-balanced",
+                "--amp", "auto",
+                "--ode-steps", "4",
+                "--export-bin", str(out_bin),
+                "--device", "cpu",
+                "--out-dir", str(out_dir),
+            ])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(out_bin.is_file())
+            rep = json.loads((out_dir / "overfit_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["amp_mode"], "none")
+            self.assertEqual(rep["mel_norm_clip"], 4.5)
+            self.assertTrue(rep["speaker_balanced"])
+            self.assertEqual(rep["bin_export"]["magic"], "SPKFLOW1")
+            sf.load_spkflow1_bin(out_bin, verify_sidecar=True)
 
 
 if __name__ == "__main__":

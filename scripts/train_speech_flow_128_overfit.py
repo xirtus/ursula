@@ -35,8 +35,10 @@ import copy
 import hashlib
 import json
 import math
+import struct
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -57,16 +59,20 @@ from train_ursula_uni_speech_cuda import (  # noqa: E402
     DEFAULT_VOCAB_SIZE,
     HOP_LENGTH,
     SAMPLE_RATE,
+    SHA256_FOOTER_BYTES,
     MelSpectrogramTorch,
+    _atomic_write_bytes_with_footer,
     _load_aligned_frame_targets,
     _read_entry_wav_f32,
     _resolve_speaker_emb,
+    _verify_and_strip_sha256_footer,
     atomic_write_text,
     extract_f0_yin_fast,
     make_autocast_ctx,
     resample_to_48k_np,
     resolve_device,
     scan_manifest_guard,
+    verify_sha256_sidecar,
     write_wav_pcm16,
 )
 
@@ -74,10 +80,17 @@ from train_ursula_uni_speech_cuda import (  # noqa: E402
 N_MELS_128 = 128
 ROPE_THETA = 10000.0
 DEFAULT_SWAY_COEF = -1.0
+DEFAULT_MEL_NORM_CLIP = 5.0
 DEFAULT_T_EMB_DIM = 32
 DEFAULT_PH_DIM = 32
 DEFAULT_ST_DIM = 8
 DEFAULT_SPK_PROJ_DIM = 64
+
+# Locked SPKFLOW1 self-verifying binary format (matching URSSPK01/VOXSPK01 convention)
+SPKFLOW1_MAGIC = b"SPKFLOW1"
+SPKFLOW1_HEADER_FMT = "<8s12I"
+SPKFLOW1_HEADER_BYTES = struct.calcsize(SPKFLOW1_HEADER_FMT)  # 56 bytes
+SPKFLOW1_FLAGS_NONE = 0
 
 
 # ---------------------------------------------------------------------------
@@ -262,15 +275,27 @@ class SpeechFlow128Conformer(nn.Module):
         ph_dim: int = DEFAULT_PH_DIM,
         st_dim: int = DEFAULT_ST_DIM,
         spk_proj_dim: int = DEFAULT_SPK_PROJ_DIM,
+        mel_norm_clip: float = DEFAULT_MEL_NORM_CLIP,
     ) -> None:
         super().__init__()
         self.n_mels = int(n_mels)
+        self.vocab_size = int(vocab_size)
+        self.n_stress = int(n_stress)
         self.speaker_dim = int(speaker_dim)
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
+        self.ff_dim = int(ff_dim)
+        self.conv_k = int(conv_k)
         self.head_dim = self.d_model // self.n_heads
         self.n_layers = int(n_layers)
         self.t_emb_dim = int(t_emb_dim)
+        self.ph_dim = int(ph_dim)
+        self.st_dim = int(st_dim)
+        self.spk_proj_dim = int(spk_proj_dim)
+        clip_v = float(mel_norm_clip)
+        if not math.isfinite(clip_v) or clip_v < 0.0:
+            raise ValueError(f"mel_norm_clip must be finite and >= 0, got {mel_norm_clip}")
+        self.mel_norm_clip = clip_v
 
         # Normalization stats persisted inside checkpoint
         self.register_buffer("mel_mean", torch.zeros(self.n_mels, dtype=torch.float32))
@@ -278,16 +303,17 @@ class SpeechFlow128Conformer(nn.Module):
         self.register_buffer("energy_mean", torch.zeros(1, dtype=torch.float32))
         self.register_buffer("energy_std", torch.ones(1, dtype=torch.float32))
 
-        self.phoneme_emb = nn.Embedding(int(vocab_size), int(ph_dim))
-        self.stress_emb = nn.Embedding(int(n_stress), int(st_dim))
-        self.speaker_proj = nn.Linear(self.speaker_dim, int(spk_proj_dim))
+        self.phoneme_emb = nn.Embedding(self.vocab_size, self.ph_dim)
+        self.stress_emb = nn.Embedding(self.n_stress, self.st_dim)
+        self.speaker_proj = nn.Linear(self.speaker_dim, self.spk_proj_dim)
 
         # Per-frame input: [x_t(128), t_emb(32), ph_emb(32), st_emb(8), spk_proj(64), log2_f0, vuv, energy_norm]
-        in_dim = self.n_mels + self.t_emb_dim + int(ph_dim) + int(st_dim) + int(spk_proj_dim) + 3
-        self.in_proj = nn.Linear(in_dim, self.d_model)
+        in_dim = self.n_mels + self.t_emb_dim + self.ph_dim + self.st_dim + self.spk_proj_dim + 3
+        self.in_dim = int(in_dim)
+        self.in_proj = nn.Linear(self.in_dim, self.d_model)
         self.in_norm = nn.LayerNorm(self.d_model, eps=1e-5)
         self.blocks = nn.ModuleList(
-            [FlowConformerBlock(self.d_model, self.n_heads, int(ff_dim), int(conv_k)) for _ in range(self.n_layers)]
+            [FlowConformerBlock(self.d_model, self.n_heads, self.ff_dim, self.conv_k) for _ in range(self.n_layers)]
         )
         self.enc_norm = nn.LayerNorm(self.d_model, eps=1e-5)
         self.out_proj = nn.Linear(self.d_model, self.n_mels)
@@ -317,8 +343,12 @@ class SpeechFlow128Conformer(nn.Module):
         nn.init.normal_(self.out_proj.weight, std=0.005)
         nn.init.zeros_(self.out_proj.bias)
 
-    def normalize_mel(self, mel_raw: torch.Tensor) -> torch.Tensor:
-        return (mel_raw - self.mel_mean[None, :, None]) / self.mel_std[None, :, None].clamp(min=1e-4)
+    def normalize_mel(self, mel_raw: torch.Tensor, clip: Optional[float] = None) -> torch.Tensor:
+        z = (mel_raw - self.mel_mean[None, :, None]) / self.mel_std[None, :, None].clamp(min=1e-4)
+        eff_clip = self.mel_norm_clip if clip is None else float(clip)
+        if eff_clip > 0.0:
+            z = z.clamp(-eff_clip, eff_clip)
+        return z
 
     def denormalize_mel(self, mel_norm: torch.Tensor) -> torch.Tensor:
         return mel_norm * self.mel_std[None, :, None] + self.mel_mean[None, :, None]
@@ -387,10 +417,11 @@ class SpeechFlow128Conformer(nn.Module):
         valid_mask: torch.Tensor,
         sway_coef: float = DEFAULT_SWAY_COEF,
         cfg_dropout: float = 0.0,
+        mel_norm_clip: Optional[float] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Rectified Flow Matching velocity loss (`x_t = (1-t)*x_0 + t*x_1`, `v_tgt = x_1 - x_0`)."""
         B = mel_raw.shape[0]
-        x1 = self.normalize_mel(mel_raw.float())
+        x1 = self.normalize_mel(mel_raw.float(), clip=mel_norm_clip)
         x0 = torch.randn_like(x1)
         t = sample_sway_times(B, device=x1.device, sway_coef=sway_coef)
         t3 = t.view(B, 1, 1)
@@ -445,10 +476,12 @@ class SpeechFlow128Conformer(nn.Module):
         sway_coef: float = DEFAULT_SWAY_COEF,
         seed: int = 1234,
         cfg_scale: float = 1.0,
+        mel_norm_clip: Optional[float] = None,
     ) -> torch.Tensor:
         """Synthesize unnormalized 128-mel `[B, 128, T]` via Sway-sampled Euler or RK2 ODE."""
         B, T = frame_ph.shape
         device = frame_ph.device
+        eff_clip = self.mel_norm_clip if mel_norm_clip is None else float(mel_norm_clip)
         cond = self.build_cond(frame_ph, frame_st, speaker_emb, f0_hz, vuv, energy)
         g = torch.Generator(device=device)
         g.manual_seed(int(seed))
@@ -463,10 +496,14 @@ class SpeechFlow128Conformer(nn.Module):
             if solver == "rk2":
                 tm_t = torch.full((B,), 0.5 * (t0 + t1), device=device, dtype=torch.float32)
                 x_mid = x + (0.5 * dt) * v1
+                if eff_clip > 0.0:
+                    x_mid = x_mid.clamp(-eff_clip, eff_clip)
                 v2 = self._predict_velocity_cfg(x_mid, tm_t, cond, cfg_scale=cfg_scale)
                 x = x + dt * v2
             else:
                 x = x + dt * v1
+            if eff_clip > 0.0:
+                x = x.clamp(-eff_clip, eff_clip)
         return self.denormalize_mel(x)
 
 
@@ -593,6 +630,63 @@ def _sync_device(device: torch.device) -> None:
         torch.mps.synchronize()
 
 
+def resolve_amp_mode(
+    device: torch.device,
+    amp: str = "auto",
+    bf16: bool = False,
+) -> str:
+    """Resolve effective mixed-precision mode: `'none' | 'fp16' | 'bf16'`.
+
+    - CUDA `auto`: `bf16` on Ampere+ (A100/L4/H100), `fp16` + GradScaler on T4/V100.
+    - Legacy `--bf16` promotes `amp='auto'` to `bf16`.
+    - CPU/MPS `auto` and `fp16` stay `'none'` to avoid slow/broken autocast kernels.
+    """
+    req = str(amp or "auto").strip().lower()
+    if req not in ("auto", "none", "fp16", "bf16"):
+        raise ValueError(f"Unsupported --amp mode {amp!r}; expected auto|none|fp16|bf16")
+    if bf16 and req == "auto":
+        req = "bf16"
+    if req == "none":
+        return "none"
+    if device.type == "cuda":
+        bf16_ok = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+        if req == "auto":
+            return "bf16" if bf16_ok else "fp16"
+        if req == "bf16":
+            return "bf16" if bf16_ok else "none"
+        return "fp16"
+    if device.type == "cpu":
+        return "bf16" if req == "bf16" else "none"
+    if device.type == "mps":
+        if req == "bf16":
+            try:
+                with torch.amp.autocast(device_type="mps", dtype=torch.bfloat16):
+                    pass
+                return "bf16"
+            except (TypeError, RuntimeError):
+                return "none"
+        return "none"
+    return "none"
+
+
+def make_amp_autocast_ctx(device: torch.device, amp_mode: str):
+    """Return an autocast context manager matching `resolve_amp_mode`."""
+    if amp_mode == "bf16":
+        return make_autocast_ctx(device, True)
+    if amp_mode == "fp16" and device.type == "cuda":
+        return torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+    return nullcontext()
+
+
+def make_grad_scaler(device: torch.device, amp_mode: str):
+    """Return a CUDA FP16 GradScaler when `amp_mode == 'fp16'` on CUDA, else None."""
+    if device.type != "cuda" or amp_mode != "fp16":
+        return None
+    if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+        return torch.amp.GradScaler("cuda", enabled=True)
+    return torch.cuda.amp.GradScaler(enabled=True)
+
+
 def _state_dict_for_save(
     state_dict: Dict[str, torch.Tensor],
     fp16: bool = False,
@@ -633,11 +727,15 @@ def save_checkpoint(
     payload: Dict[str, Any] = {
         "schema": "speech_flow_128_v2",
         "n_mels": int(model.n_mels),
+        "vocab_size": int(model.vocab_size),
+        "n_stress": int(model.n_stress),
+        "speaker_dim": int(model.speaker_dim),
         "d_model": int(model.d_model),
         "n_heads": int(model.n_heads),
         "ff_dim": int(first_blk.ffn_w1.out_features),
         "conv_k": int(first_blk.conv_dw.kernel_size[0]),
         "n_layers": int(model.n_layers),
+        "mel_norm_clip": float(model.mel_norm_clip),
         "step": int(step),
         "ema_decay": float(ema_decay),
         "ckpt_fp16": bool(ckpt_fp16),
@@ -850,15 +948,41 @@ def compute_norm_stats(utts: Sequence[Dict[str, Any]], n_mels: int = N_MELS_128)
     return mel_mean, mel_std, eng_mean, eng_std
 
 
+def build_speaker_buckets(utts: Sequence[Dict[str, Any]]) -> List[List[int]]:
+    """Group utterance indices by `speaker_id` in deterministic sorted order."""
+    buckets: Dict[str, List[int]] = {}
+    for i, u in enumerate(utts):
+        key = str(u.get("speaker_id") or "")
+        buckets.setdefault(key, []).append(i)
+    return [buckets[k] for k in sorted(buckets.keys())]
+
+
 def sample_matched_batch(
     utts: Sequence[Dict[str, Any]],
     batch_size: int,
     max_crop_frames: int,
     rng: np.random.Generator,
     n_mels: int = N_MELS_128,
+    speaker_balanced: bool = False,
+    speaker_buckets: Optional[Sequence[Sequence[int]]] = None,
 ) -> Dict[str, torch.Tensor]:
-    """Sample a batch with matched random-window cropping across ALL aligned streams."""
-    chosen = [utts[int(rng.integers(0, len(utts)))] for _ in range(batch_size)]
+    """Sample a batch with matched random-window cropping across ALL aligned streams.
+
+    When `speaker_balanced=True`, draws a speaker uniformly (`1 / num_speakers`)
+    before picking a clip uniformly from that speaker so prolific corpora do not
+    drown out rare speakers.
+    """
+    if speaker_balanced:
+        buckets = speaker_buckets if speaker_buckets is not None else build_speaker_buckets(utts)
+        if not buckets:
+            raise ValueError("Cannot sample from empty speaker buckets")
+        chosen: List[Dict[str, Any]] = []
+        n_spk = len(buckets)
+        for _ in range(batch_size):
+            b = buckets[int(rng.integers(0, n_spk))]
+            chosen.append(utts[int(b[int(rng.integers(0, len(b)))])])
+    else:
+        chosen = [utts[int(rng.integers(0, len(utts)))] for _ in range(batch_size)]
     slices: List[Tuple[Dict[str, Any], int, int]] = []
     max_len = 1
     for u in chosen:
@@ -1210,17 +1334,549 @@ def export_oof_mels(
     return summary
 
 
+# ---------------------------------------------------------------------------
+# SPKFLOW1 Self-Verifying FP16/FP32 Binary Exporter, Loader & Parity Fixture
+# ---------------------------------------------------------------------------
+"""SPKFLOW1 Binary Format Specification (Little-Endian, self-verifying):
+
+Header (56 bytes, struct `<8s12I`):
+  Offset  Size  Field         Type
+  0       8     magic         b"SPKFLOW1"
+  8       4     vocab_size    u32
+  12      4     n_stress      u32
+  16      4     speaker_dim   u32
+  20      4     d_model       u32
+  24      4     n_heads       u32
+  28      4     ff_dim        u32
+  32      4     conv_k        u32  (must be odd)
+  36      4     n_layers      u32
+  40      4     n_mels        u32
+  44      4     sample_rate   u32
+  48      4     hop_length    u32
+  52      4     flags         u32  (0 = default; reserved)
+
+Locked architecture constants (not in header):
+  t_emb_dim    = 32   (sinusoidal flow-time embedding, freqs = 2^k * pi, [sin, cos] interleaved)
+  ph_dim       = 32   (phoneme embedding dim)
+  st_dim       = 8    (stress embedding dim)
+  spk_proj_dim = 64   (speaker projection dim, input speaker_emb L2-normalized with eps=1e-8)
+  in_dim       = n_mels + 32 + 32 + 8 + 64 + 3 = n_mels + 139
+  rope_theta   = 10000.0
+  layernorm_eps = 1e-5
+
+Ordered Payload Tensors (16 + 22 * n_layers tensors, row-major C-contiguous):
+  Rule: all linear/conv/embedding `.weight` tensors are IEEE f16 (`<f2`);
+        all biases, LayerNorm `.weight`/`.bias`, and norm buffers are IEEE f32 (`<f4`).
+
+   #  Name                             Shape                       Dtype
+  --  -------------------------------  --------------------------  -----
+   1  mel_mean                         [n_mels]                    f32
+   2  mel_std                          [n_mels]                    f32
+   3  energy_mean                      [1]                         f32
+   4  energy_std                       [1]                         f32
+   5  phoneme_emb.weight               [vocab_size, 32]            f16
+   6  stress_emb.weight                [n_stress, 8]               f16
+   7  speaker_proj.weight              [64, speaker_dim]           f16
+   8  speaker_proj.bias                [64]                        f32
+   9  in_proj.weight                   [d_model, n_mels + 139]     f16
+  10  in_proj.bias                     [d_model]                   f32
+  11  in_norm.weight                   [d_model]                   f32
+  12  in_norm.bias                     [d_model]                   f32
+  --  For l in 0 .. n_layers - 1 (22 tensors per block):
+  +0  blocks.{l}.attn_norm.weight      [d_model]                   f32
+  +1  blocks.{l}.attn_norm.bias        [d_model]                   f32
+  +2  blocks.{l}.qkv_proj.weight       [3 * d_model, d_model]      f16
+  +3  blocks.{l}.qkv_proj.bias         [3 * d_model]               f32
+  +4  blocks.{l}.out_proj.weight       [d_model, d_model]          f16
+  +5  blocks.{l}.out_proj.bias         [d_model]                   f32
+  +6  blocks.{l}.conv_norm.weight      [d_model]                   f32
+  +7  blocks.{l}.conv_norm.bias        [d_model]                   f32
+  +8  blocks.{l}.conv_pw1.weight       [2 * d_model, d_model]      f16
+  +9  blocks.{l}.conv_pw1.bias         [2 * d_model]               f32
+ +10  blocks.{l}.conv_dw.weight        [d_model, 1, conv_k]        f16
+ +11  blocks.{l}.conv_dw.bias          [d_model]                   f32
+ +12  blocks.{l}.conv_ln.weight        [d_model]                   f32
+ +13  blocks.{l}.conv_ln.bias          [d_model]                   f32
+ +14  blocks.{l}.conv_pw2.weight       [d_model, d_model]          f16
+ +15  blocks.{l}.conv_pw2.bias         [d_model]                   f32
+ +16  blocks.{l}.ffn_norm.weight       [d_model]                   f32
+ +17  blocks.{l}.ffn_norm.bias         [d_model]                   f32
+ +18  blocks.{l}.ffn_w1.weight         [ff_dim, d_model]           f16
+ +19  blocks.{l}.ffn_w1.bias           [ff_dim]                    f32
+ +20  blocks.{l}.ffn_w2.weight         [d_model, ff_dim]           f16
+ +21  blocks.{l}.ffn_w2.bias           [d_model]                   f32
+  --  Final output head:
+  +0  enc_norm.weight                  [d_model]                   f32
+  +1  enc_norm.bias                    [d_model]                   f32
+  +2  out_proj.weight                  [n_mels, d_model]           f16
+  +3  out_proj.bias                    [n_mels]                    f32
+
+Footer (32 bytes):
+  Raw SHA-256 digest of `data[:-32]` (header + ordered tensor bytes).
+  Optional `<path>.sha256` sidecar contains `<hex_sha256_of_entire_file>  <filename>\\n`.
+"""
+
+
+def _spkflow1_tensor_spec(
+    vocab_size: int,
+    n_stress: int,
+    speaker_dim: int,
+    d_model: int,
+    ff_dim: int,
+    conv_k: int,
+    n_layers: int,
+    n_mels: int,
+) -> List[Tuple[str, Tuple[int, ...], str]]:
+    """Return ordered `(state_dict_key, shape, dtype_str)` list for `SPKFLOW1`."""
+    in_dim = n_mels + DEFAULT_T_EMB_DIM + DEFAULT_PH_DIM + DEFAULT_ST_DIM + DEFAULT_SPK_PROJ_DIM + 3
+    spec: List[Tuple[str, Tuple[int, ...], str]] = [
+        ("mel_mean", (n_mels,), "f32"),
+        ("mel_std", (n_mels,), "f32"),
+        ("energy_mean", (1,), "f32"),
+        ("energy_std", (1,), "f32"),
+        ("phoneme_emb.weight", (vocab_size, DEFAULT_PH_DIM), "f16"),
+        ("stress_emb.weight", (n_stress, DEFAULT_ST_DIM), "f16"),
+        ("speaker_proj.weight", (DEFAULT_SPK_PROJ_DIM, speaker_dim), "f16"),
+        ("speaker_proj.bias", (DEFAULT_SPK_PROJ_DIM,), "f32"),
+        ("in_proj.weight", (d_model, in_dim), "f16"),
+        ("in_proj.bias", (d_model,), "f32"),
+        ("in_norm.weight", (d_model,), "f32"),
+        ("in_norm.bias", (d_model,), "f32"),
+    ]
+    for l in range(int(n_layers)):
+        p = f"blocks.{l}"
+        spec.extend([
+            (f"{p}.attn_norm.weight", (d_model,), "f32"),
+            (f"{p}.attn_norm.bias", (d_model,), "f32"),
+            (f"{p}.qkv_proj.weight", (3 * d_model, d_model), "f16"),
+            (f"{p}.qkv_proj.bias", (3 * d_model,), "f32"),
+            (f"{p}.out_proj.weight", (d_model, d_model), "f16"),
+            (f"{p}.out_proj.bias", (d_model,), "f32"),
+            (f"{p}.conv_norm.weight", (d_model,), "f32"),
+            (f"{p}.conv_norm.bias", (d_model,), "f32"),
+            (f"{p}.conv_pw1.weight", (2 * d_model, d_model), "f16"),
+            (f"{p}.conv_pw1.bias", (2 * d_model,), "f32"),
+            (f"{p}.conv_dw.weight", (d_model, 1, conv_k), "f16"),
+            (f"{p}.conv_dw.bias", (d_model,), "f32"),
+            (f"{p}.conv_ln.weight", (d_model,), "f32"),
+            (f"{p}.conv_ln.bias", (d_model,), "f32"),
+            (f"{p}.conv_pw2.weight", (d_model, d_model), "f16"),
+            (f"{p}.conv_pw2.bias", (d_model,), "f32"),
+            (f"{p}.ffn_norm.weight", (d_model,), "f32"),
+            (f"{p}.ffn_norm.bias", (d_model,), "f32"),
+            (f"{p}.ffn_w1.weight", (ff_dim, d_model), "f16"),
+            (f"{p}.ffn_w1.bias", (ff_dim,), "f32"),
+            (f"{p}.ffn_w2.weight", (d_model, ff_dim), "f16"),
+            (f"{p}.ffn_w2.bias", (d_model,), "f32"),
+        ])
+    spec.extend([
+        ("enc_norm.weight", (d_model,), "f32"),
+        ("enc_norm.bias", (d_model,), "f32"),
+        ("out_proj.weight", (n_mels, d_model), "f16"),
+        ("out_proj.bias", (n_mels,), "f32"),
+    ])
+    return spec
+
+
+def compute_expected_spkflow1_bytes(
+    vocab_size: int,
+    n_stress: int,
+    speaker_dim: int,
+    d_model: int,
+    ff_dim: int,
+    conv_k: int,
+    n_layers: int,
+    n_mels: int,
+) -> int:
+    """Compute exact total byte size (header + payload tensors + 32-byte SHA-256 footer)."""
+    spec = _spkflow1_tensor_spec(
+        vocab_size=vocab_size,
+        n_stress=n_stress,
+        speaker_dim=speaker_dim,
+        d_model=d_model,
+        ff_dim=ff_dim,
+        conv_k=conv_k,
+        n_layers=n_layers,
+        n_mels=n_mels,
+    )
+    payload_bytes = SPKFLOW1_HEADER_BYTES
+    for _name, shape, dt in spec:
+        count = 1
+        for d in shape:
+            count *= int(d)
+        payload_bytes += count * (2 if dt == "f16" else 4)
+    return payload_bytes + SHA256_FOOTER_BYTES
+
+
+def export_spkflow1_bin(
+    model: SpeechFlow128Conformer,
+    out_path: str | Path,
+    sample_rate: int = SAMPLE_RATE,
+    hop_length: int = HOP_LENGTH,
+    flags: int = SPKFLOW1_FLAGS_NONE,
+    write_sha256: bool = True,
+) -> Dict[str, Any]:
+    """Export `SpeechFlow128Conformer` to byte-exact `SPKFLOW1` binary + SHA-256 footer/sidecar."""
+    if (
+        model.t_emb_dim != DEFAULT_T_EMB_DIM
+        or model.ph_dim != DEFAULT_PH_DIM
+        or model.st_dim != DEFAULT_ST_DIM
+        or model.spk_proj_dim != DEFAULT_SPK_PROJ_DIM
+    ):
+        raise ValueError(
+            "SPKFLOW1 requires locked dims "
+            f"t_emb={DEFAULT_T_EMB_DIM}, ph={DEFAULT_PH_DIM}, st={DEFAULT_ST_DIM}, spk_proj={DEFAULT_SPK_PROJ_DIM}"
+        )
+    if model.conv_k % 2 != 1:
+        raise ValueError(f"SPKFLOW1 requires odd conv_k, got {model.conv_k}")
+
+    header = struct.pack(
+        SPKFLOW1_HEADER_FMT,
+        SPKFLOW1_MAGIC,
+        int(model.vocab_size),
+        int(model.n_stress),
+        int(model.speaker_dim),
+        int(model.d_model),
+        int(model.n_heads),
+        int(model.ff_dim),
+        int(model.conv_k),
+        int(model.n_layers),
+        int(model.n_mels),
+        int(sample_rate),
+        int(hop_length),
+        int(flags),
+    )
+    spec = _spkflow1_tensor_spec(
+        vocab_size=model.vocab_size,
+        n_stress=model.n_stress,
+        speaker_dim=model.speaker_dim,
+        d_model=model.d_model,
+        ff_dim=model.ff_dim,
+        conv_k=model.conv_k,
+        n_layers=model.n_layers,
+        n_mels=model.n_mels,
+    )
+    sd = model.state_dict()
+    spec_names = {name for name, _shape, _dt in spec}
+    if spec_names != set(sd.keys()):
+        missing = sorted(set(sd.keys()) - spec_names)
+        extra = sorted(spec_names - set(sd.keys()))
+        raise RuntimeError(f"SPKFLOW1 tensor spec drift: missing={missing}, extra={extra}")
+
+    chunks: List[bytes] = [header]
+    n_f16 = 0
+    n_f32 = 0
+    for name, shape, dt in spec:
+        t = sd[name]
+        if tuple(t.shape) != shape:
+            raise ValueError(f"SPKFLOW1 shape mismatch for {name}: got {tuple(t.shape)}, expected {shape}")
+        np_dt = "<f2" if dt == "f16" else "<f4"
+        arr = np.ascontiguousarray(t.detach().float().cpu().numpy(), dtype=np_dt)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Non-finite {dt} value encountered while exporting SPKFLOW1 tensor {name}")
+        chunks.append(arr.tobytes())
+        if dt == "f16":
+            n_f16 += int(arr.size)
+        else:
+            n_f32 += int(arr.size)
+
+    payload = b"".join(chunks)
+    expected = compute_expected_spkflow1_bytes(
+        vocab_size=model.vocab_size,
+        n_stress=model.n_stress,
+        speaker_dim=model.speaker_dim,
+        d_model=model.d_model,
+        ff_dim=model.ff_dim,
+        conv_k=model.conv_k,
+        n_layers=model.n_layers,
+        n_mels=model.n_mels,
+    )
+    if len(payload) + SHA256_FOOTER_BYTES != expected:
+        raise RuntimeError(
+            f"SPKFLOW1 byte mismatch: got {len(payload) + SHA256_FOOTER_BYTES}, expected {expected}"
+        )
+
+    dst = Path(out_path)
+    meta = _atomic_write_bytes_with_footer(dst, payload, write_sidecar=write_sha256)
+    meta.update(
+        {
+            "magic": SPKFLOW1_MAGIC.decode("ascii"),
+            "vocab_size": int(model.vocab_size),
+            "n_stress": int(model.n_stress),
+            "speaker_dim": int(model.speaker_dim),
+            "d_model": int(model.d_model),
+            "n_heads": int(model.n_heads),
+            "ff_dim": int(model.ff_dim),
+            "conv_k": int(model.conv_k),
+            "n_layers": int(model.n_layers),
+            "n_mels": int(model.n_mels),
+            "sample_rate": int(sample_rate),
+            "hop_length": int(hop_length),
+            "flags": int(flags),
+            "n_f16_scalars": n_f16,
+            "n_f32_scalars": n_f32,
+            "tensor_count": len(spec),
+        }
+    )
+    print(
+        f"[export] SPKFLOW1 wrote {dst} ({meta['file_size_bytes']:,} bytes, "
+        f"{len(spec)} tensors, f16={n_f16:,}, f32={n_f32:,}, "
+        f"payload_sha256={meta['payload_sha256'][:12]}...)",
+        flush=True,
+    )
+    return meta
+
+
+def load_spkflow1_bin(
+    bin_path: str | Path,
+    verify_sidecar: bool = False,
+    device: str | torch.device = "cpu",
+    mel_norm_clip: float = DEFAULT_MEL_NORM_CLIP,
+) -> SpeechFlow128Conformer:
+    """Load and SHA-256-verify a `SPKFLOW1` binary into `SpeechFlow128Conformer`."""
+    if verify_sidecar:
+        verify_sha256_sidecar(bin_path)
+    payload = _verify_and_strip_sha256_footer(bin_path, SPKFLOW1_HEADER_BYTES)
+    hdr = struct.unpack_from(SPKFLOW1_HEADER_FMT, payload, 0)
+    magic = hdr[0]
+    if magic != SPKFLOW1_MAGIC:
+        raise ValueError(f"Invalid SPKFLOW1 magic {magic!r} in {bin_path}")
+    (
+        vocab_size, n_stress, speaker_dim, d_model, n_heads,
+        ff_dim, conv_k, n_layers, n_mels, sample_rate, hop_length, flags,
+    ) = (int(v) for v in hdr[1:])
+    if min(vocab_size, n_stress, speaker_dim, d_model, n_heads, ff_dim, conv_k, n_layers, n_mels, sample_rate, hop_length) <= 0:
+        raise ValueError(f"Invalid zero dimension in SPKFLOW1 header: {hdr[1:]}")
+    if d_model % n_heads != 0:
+        raise ValueError(f"SPKFLOW1 d_model ({d_model}) not divisible by n_heads ({n_heads})")
+    if conv_k % 2 != 1:
+        raise ValueError(f"SPKFLOW1 conv_k ({conv_k}) must be odd")
+    if flags != SPKFLOW1_FLAGS_NONE:
+        raise ValueError(f"Unsupported SPKFLOW1 flags={flags} in {bin_path}")
+
+    expected = compute_expected_spkflow1_bytes(
+        vocab_size=vocab_size,
+        n_stress=n_stress,
+        speaker_dim=speaker_dim,
+        d_model=d_model,
+        ff_dim=ff_dim,
+        conv_k=conv_k,
+        n_layers=n_layers,
+        n_mels=n_mels,
+    )
+    if len(payload) + SHA256_FOOTER_BYTES != expected:
+        raise ValueError(
+            f"SPKFLOW1 size mismatch in {bin_path}: got {len(payload) + SHA256_FOOTER_BYTES}, expected {expected}"
+        )
+
+    spec = _spkflow1_tensor_spec(
+        vocab_size=vocab_size,
+        n_stress=n_stress,
+        speaker_dim=speaker_dim,
+        d_model=d_model,
+        ff_dim=ff_dim,
+        conv_k=conv_k,
+        n_layers=n_layers,
+        n_mels=n_mels,
+    )
+    cursor = SPKFLOW1_HEADER_BYTES
+    sd: Dict[str, torch.Tensor] = {}
+    for name, shape, dt in spec:
+        count = 1
+        for d in shape:
+            count *= int(d)
+        elem_bytes = 2 if dt == "f16" else 4
+        n_bytes = count * elem_bytes
+        if cursor + n_bytes > len(payload):
+            raise ValueError(f"SPKFLOW1 truncated while reading {name} in {bin_path}")
+        np_dt = np.dtype("<f2" if dt == "f16" else "<f4")
+        arr = np.frombuffer(payload, dtype=np_dt, count=count, offset=cursor)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Non-finite value in SPKFLOW1 tensor {name} in {bin_path}")
+        sd[name] = torch.from_numpy(np.array(arr, dtype=np.float32, copy=True).reshape(shape))
+        cursor += n_bytes
+    if cursor != len(payload):
+        raise ValueError(f"SPKFLOW1 trailing payload bytes ({len(payload) - cursor}) in {bin_path}")
+
+    model = SpeechFlow128Conformer(
+        n_mels=n_mels,
+        vocab_size=vocab_size,
+        n_stress=n_stress,
+        speaker_dim=speaker_dim,
+        d_model=d_model,
+        n_heads=n_heads,
+        ff_dim=ff_dim,
+        conv_k=conv_k,
+        n_layers=n_layers,
+        mel_norm_clip=mel_norm_clip,
+    )
+    model.load_state_dict(sd, strict=True)
+    return model.to(torch.device(device)).eval()
+
+
+def export_spkflow1_parity_fixture(
+    out_dir: str | Path,
+    model: Optional[SpeechFlow128Conformer] = None,
+    seed: int = 2026,
+    seq_len: int = 7,
+    sample_rate: int = SAMPLE_RATE,
+    hop_length: int = HOP_LENGTH,
+) -> Dict[str, Any]:
+    """Export deterministic `spkflow1_fixture.bin` + `spkflow1_fixture.json` for Rust parity (< 1e-4).
+
+    Expected velocity `v_pred` is computed from the **reloaded** quantized `SPKFLOW1`
+    model in float32 `eval()` mode so Rust compares against the exact stored weights.
+    """
+    dst_dir = Path(out_dir)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    g_cpu = torch.Generator(device="cpu").manual_seed(int(seed))
+    rng = np.random.default_rng(int(seed))
+
+    if model is None:
+        torch.manual_seed(int(seed))
+        fixture_model = SpeechFlow128Conformer(
+            n_mels=N_MELS_128,
+            vocab_size=42,
+            n_stress=DEFAULT_N_STRESS,
+            speaker_dim=DEFAULT_SPEAKER_DIM,
+            d_model=32,
+            n_heads=4,
+            ff_dim=64,
+            conv_k=5,
+            n_layers=2,
+            mel_norm_clip=DEFAULT_MEL_NORM_CLIP,
+        ).eval()
+        with torch.no_grad():
+            fixture_model.mel_mean.copy_(torch.randn(N_MELS_128, generator=g_cpu) * 0.5 - 4.0)
+            fixture_model.mel_std.copy_(torch.rand(N_MELS_128, generator=g_cpu) * 0.8 + 0.6)
+            fixture_model.energy_mean.fill_(-3.5)
+            fixture_model.energy_std.fill_(1.2)
+            # Non-trivial biases & output head so every layer changes v_pred noticeably
+            fixture_model.out_proj.weight.copy_(torch.randn_like(fixture_model.out_proj.weight) * 0.08)
+            fixture_model.out_proj.bias.copy_(torch.randn_like(fixture_model.out_proj.bias) * 0.05)
+            fixture_model.speaker_proj.bias.copy_(torch.randn_like(fixture_model.speaker_proj.bias) * 0.05)
+            fixture_model.in_proj.bias.copy_(torch.randn_like(fixture_model.in_proj.bias) * 0.05)
+            for blk in fixture_model.blocks:
+                blk.qkv_proj.bias.copy_(torch.randn_like(blk.qkv_proj.bias) * 0.03)
+                blk.out_proj.bias.copy_(torch.randn_like(blk.out_proj.bias) * 0.03)
+                blk.conv_pw1.bias.copy_(torch.randn_like(blk.conv_pw1.bias) * 0.03)
+                blk.conv_dw.bias.copy_(torch.randn_like(blk.conv_dw.bias) * 0.03)
+                blk.conv_pw2.bias.copy_(torch.randn_like(blk.conv_pw2.bias) * 0.03)
+                blk.ffn_w1.bias.copy_(torch.randn_like(blk.ffn_w1.bias) * 0.03)
+                blk.ffn_w2.bias.copy_(torch.randn_like(blk.ffn_w2.bias) * 0.03)
+    else:
+        fixture_model = copy.deepcopy(model).cpu().float().eval()
+
+    bin_path = dst_dir / "spkflow1_fixture.bin"
+    json_path = dst_dir / "spkflow1_fixture.json"
+    bin_meta = export_spkflow1_bin(
+        fixture_model,
+        bin_path,
+        sample_rate=sample_rate,
+        hop_length=hop_length,
+        write_sha256=True,
+    )
+    reloaded = load_spkflow1_bin(bin_path, verify_sidecar=True, device="cpu")
+
+    T = int(seq_len)
+    frame_ph = rng.integers(0, fixture_model.vocab_size, size=(T,), dtype=np.int64)
+    frame_st = rng.integers(0, fixture_model.n_stress, size=(T,), dtype=np.int64)
+    speaker_emb = rng.normal(0.0, 1.0, size=(fixture_model.speaker_dim,)).astype(np.float32)
+    # Mix voiced and unvoiced frames explicitly
+    vuv = np.array([1.0 if (i % 3 != 1) else 0.0 for i in range(T)], dtype=np.float32)
+    f0_hz = np.where(vuv > 0.5, 130.0 + 25.0 * np.arange(T, dtype=np.float32), 0.0).astype(np.float32)
+    energy = rng.normal(-3.5, 1.1, size=(T,)).astype(np.float32)
+    x_t = rng.normal(0.0, 0.8, size=(fixture_model.n_mels, T)).astype(np.float32)
+    t_scalar = 0.37
+
+    with torch.no_grad():
+        cond = reloaded.build_cond(
+            torch.from_numpy(frame_ph)[None],
+            torch.from_numpy(frame_st)[None],
+            torch.from_numpy(speaker_emb)[None],
+            torch.from_numpy(f0_hz)[None],
+            torch.from_numpy(vuv)[None],
+            torch.from_numpy(energy)[None],
+        )
+        v_pred = reloaded.predict_velocity(
+            torch.from_numpy(x_t)[None],
+            torch.tensor([t_scalar], dtype=torch.float32),
+            cond,
+        )[0].numpy().astype(np.float32)
+
+    if not np.all(np.isfinite(v_pred)):
+        raise FloatingPointError("Non-finite v_pred in SPKFLOW1 parity fixture")
+
+    fixture = {
+        "schema": "spkflow1_parity_fixture_v1",
+        "magic": SPKFLOW1_MAGIC.decode("ascii"),
+        "bin_file": bin_path.name,
+        "sha256": bin_meta["sha256"],
+        "payload_sha256": bin_meta["payload_sha256"],
+        "file_size_bytes": bin_meta["file_size_bytes"],
+        "header": {
+            "vocab_size": int(reloaded.vocab_size),
+            "n_stress": int(reloaded.n_stress),
+            "speaker_dim": int(reloaded.speaker_dim),
+            "d_model": int(reloaded.d_model),
+            "n_heads": int(reloaded.n_heads),
+            "ff_dim": int(reloaded.ff_dim),
+            "conv_k": int(reloaded.conv_k),
+            "n_layers": int(reloaded.n_layers),
+            "n_mels": int(reloaded.n_mels),
+            "sample_rate": int(sample_rate),
+            "hop_length": int(hop_length),
+            "flags": int(SPKFLOW1_FLAGS_NONE),
+            "t_emb_dim": int(reloaded.t_emb_dim),
+            "ph_dim": int(reloaded.ph_dim),
+            "st_dim": int(reloaded.st_dim),
+            "spk_proj_dim": int(reloaded.spk_proj_dim),
+            "in_dim": int(reloaded.in_dim),
+            "rope_theta": float(ROPE_THETA),
+        },
+        "inputs": {
+            "frame_ph": [int(v) for v in frame_ph.tolist()],
+            "frame_st": [int(v) for v in frame_st.tolist()],
+            "speaker_emb": speaker_emb.tolist(),
+            "f0_hz": f0_hz.tolist(),
+            "vuv": vuv.tolist(),
+            "energy": energy.tolist(),
+            "x_t": x_t.tolist(),
+            "t_scalar": float(t_scalar),
+        },
+        "expected": {
+            "v_pred": v_pred.tolist(),
+        },
+    }
+    atomic_write_text(json_path, json.dumps(fixture, indent=2) + "\n")
+    print(
+        f"[fixture] Wrote {bin_path} ({bin_meta['file_size_bytes']:,} B) + {json_path} "
+        f"(T={T}, v_pred abs_max={float(np.abs(v_pred).max()):.5f})",
+        flush=True,
+    )
+    return {
+        "bin_path": str(bin_path),
+        "json_path": str(json_path),
+        "file_size_bytes": bin_meta["file_size_bytes"],
+        "sha256": bin_meta["sha256"],
+        "payload_sha256": bin_meta["payload_sha256"],
+        "v_pred_abs_max": float(np.abs(v_pred).max()),
+    }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="128-mel Rectified Flow Matching Conformer multi-speaker trainer & gate"
     )
-    p.add_argument("--aligned-manifest", type=str, required=True, help="JSON/JSONL manifest with aligned phoneme IDs")
+    p.add_argument("--aligned-manifest", type=str, default="", help="JSON/JSONL manifest with aligned phoneme IDs")
     p.add_argument("--eval-manifest", type=str, default="", help="Optional held-out eval JSON/JSONL manifest")
     p.add_argument("--vocoder-bin", type=str, default="", help="Optional VOXVOC02 128-mel .bin for WAV synthesis")
     p.add_argument("--out-dir", type=str, default="out/speech_flow_128_overfit")
     p.add_argument("--resume-ckpt", type=str, default="", help="Optional checkpoint to resume training or run --eval-only")
     p.add_argument("--eval-only", action="store_true", help="Skip training and evaluate/export from checkpoint")
     p.add_argument("--export-oof-mels", type=str, default="", help="Directory to export [128, T] .npy OOF mels + manifest.json")
+    p.add_argument("--export-bin", type=str, default="", help="Export EMA model to self-verifying SPKFLOW1 binary + .sha256 sidecar")
+    p.add_argument("--export-parity-fixture", type=str, default="", help="Directory to export spkflow1_fixture.bin + spkflow1_fixture.json")
     p.add_argument("--max-utts", type=int, default=0, help="Max training clips (0 = ALL aligned clips)")
     p.add_argument("--eval-utts", type=int, default=20, help="Max utterances scored/rendered per split (0 = ALL)")
     p.add_argument("--n-mels", type=int, default=N_MELS_128, choices=[128])
@@ -1233,6 +1889,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ema-decay", type=float, default=0.995)
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--grad-clip", type=float, default=5.0)
+    p.add_argument(
+        "--mel-norm-clip",
+        type=float,
+        default=DEFAULT_MEL_NORM_CLIP,
+        help="Clamp normalized (mel - mean) / std targets and ODE states to [-clip, +clip] (0 = disable)",
+    )
+    p.add_argument(
+        "--speaker-balanced",
+        action="store_true",
+        help="Sample speakers uniformly (1 / num_speakers) before picking a clip from that speaker",
+    )
     p.add_argument("--cfg-dropout", type=float, default=0.0, help="Conditioning dropout probability during training for CFG")
     p.add_argument("--cfg-scale", type=float, default=1.0, help="Inference Classifier-Free Guidance scale (1.0 = no extra pass)")
     p.add_argument("--speaking-rate", type=float, default=1.0, help="Inference speaking rate (>1.0 = faster, zero pitch shift)")
@@ -1248,7 +1915,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--pass-mel-l1", type=float, default=0.45)
     p.add_argument("--pass-mel-cos", type=float, default=0.90)
     p.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="auto")
-    p.add_argument("--bf16", action="store_true")
+    p.add_argument(
+        "--amp",
+        choices=["auto", "none", "fp16", "bf16"],
+        default="auto",
+        help="Mixed-precision mode (auto: bf16 on Ampere+/H100/L4, fp16+GradScaler on T4, none on CPU/MPS)",
+    )
+    p.add_argument("--bf16", action="store_true", help="Shortcut promoting --amp auto to bf16")
     p.add_argument("--log-every", type=int, default=50)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument(
@@ -1261,9 +1934,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.export_parity_fixture and not args.aligned_manifest and not args.resume_ckpt:
+        export_spkflow1_parity_fixture(Path(args.export_parity_fixture), seed=int(args.seed))
+        return 0
+    if not args.aligned_manifest:
+        raise ValueError("--aligned-manifest is required unless running --export-parity-fixture standalone")
     if args.eval_only and not args.resume_ckpt:
         raise ValueError("--eval-only requires --resume-ckpt")
+    mel_norm_clip = float(args.mel_norm_clip)
+    if not math.isfinite(mel_norm_clip) or mel_norm_clip < 0.0:
+        raise ValueError(f"--mel-norm-clip must be finite and >= 0, got {args.mel_norm_clip}")
     device = resolve_device(args.device)
+    amp_mode = resolve_amp_mode(device, amp=str(args.amp), bf16=bool(args.bf16))
     torch.manual_seed(int(args.seed))
     np.random.seed(int(args.seed))
     rng = np.random.default_rng(int(args.seed))
@@ -1277,6 +1959,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         resume_ckpt = load_checkpoint(Path(args.resume_ckpt), device=device)
 
     n_mels = int(resume_ckpt.get("n_mels", args.n_mels)) if resume_ckpt else int(args.n_mels)
+    vocab_size = int(resume_ckpt.get("vocab_size", DEFAULT_VOCAB_SIZE)) if resume_ckpt else DEFAULT_VOCAB_SIZE
+    n_stress = int(resume_ckpt.get("n_stress", DEFAULT_N_STRESS)) if resume_ckpt else DEFAULT_N_STRESS
+    speaker_dim = int(resume_ckpt.get("speaker_dim", DEFAULT_SPEAKER_DIM)) if resume_ckpt else DEFAULT_SPEAKER_DIM
     d_model = int(resume_ckpt.get("d_model", args.d_model)) if resume_ckpt else int(args.d_model)
     n_heads = int(resume_ckpt.get("n_heads", args.n_heads)) if resume_ckpt else int(args.n_heads)
     ff_dim = int(resume_ckpt.get("ff_dim", args.ff_dim)) if resume_ckpt else int(args.ff_dim)
@@ -1285,7 +1970,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(
         f"[config] flow128 n_mels={n_mels} n_fft=2048 hop={HOP_LENGTH} sr={SAMPLE_RATE} "
-        f"device={device} bf16={bool(args.bf16)} max_utts={args.max_utts} eval_utts={args.eval_utts} "
+        f"device={device} amp={amp_mode} bf16={bool(args.bf16)} mel_norm_clip={mel_norm_clip} "
+        f"speaker_balanced={bool(args.speaker_balanced)} max_utts={args.max_utts} eval_utts={args.eval_utts} "
         f"steps={args.steps} ema_decay={args.ema_decay} warmup={args.warmup_steps} min_lr={args.min_lr} "
         f"ode_steps={args.ode_steps} solver={args.solver} sway_coef={args.sway_coef} "
         f"speaking_rate={args.speaking_rate} cfg_scale={args.cfg_scale} ckpt_fp16={bool(args.ckpt_fp16)} "
@@ -1305,9 +1991,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     speakers = sorted({str(u.get("speaker_id") or "") for u in utts if u.get("speaker_id")})
     total_frames = sum(u["n_frames"] for u in utts)
+    speaker_buckets = build_speaker_buckets(utts) if args.speaker_balanced else None
     print(
         f"[data] Loaded {len(utts)} aligned train utterances ({total_frames} frames, "
-        f"speakers={len(speakers) if speakers else 'unspecified'})",
+        f"speakers={len(speakers) if speakers else 'unspecified'}, "
+        f"speaker_balanced={bool(args.speaker_balanced)})",
         flush=True,
     )
 
@@ -1325,11 +2013,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     model = SpeechFlow128Conformer(
         n_mels=n_mels,
+        vocab_size=vocab_size,
+        n_stress=n_stress,
+        speaker_dim=speaker_dim,
         d_model=d_model,
         n_heads=n_heads,
         ff_dim=ff_dim,
         conv_k=conv_k,
         n_layers=n_layers,
+        mel_norm_clip=mel_norm_clip,
     ).to(device)
 
     start_step = 0
@@ -1338,6 +2030,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ema = ModelEMA(model, decay=float(args.ema_decay))
         if "ema_model" in resume_ckpt:
             ema.load_state_dict(resume_ckpt["ema_model"])
+        model.mel_norm_clip = mel_norm_clip
+        ema.module.mel_norm_clip = mel_norm_clip
         start_step = int(resume_ckpt.get("step", 0))
         print(
             f"[resume] Loaded {args.resume_ckpt} (step={start_step}, "
@@ -1367,6 +2061,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         if resume_ckpt is not None and "opt" in resume_ckpt:
             opt.load_state_dict(resume_ckpt["opt"])
+        scaler = make_grad_scaler(device, amp_mode)
         model.train()
         for step in range(start_step + 1, total_steps + 1):
             cur_lr = compute_lr(
@@ -1385,11 +2080,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 max_crop_frames=int(args.max_crop_frames),
                 rng=rng,
                 n_mels=n_mels,
+                speaker_balanced=bool(args.speaker_balanced),
+                speaker_buckets=speaker_buckets,
             )
             batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
             t0 = time.perf_counter()
             opt.zero_grad(set_to_none=True)
-            with make_autocast_ctx(device, bool(args.bf16)):
+            with make_amp_autocast_ctx(device, amp_mode):
                 loss, comps = model.flow_loss(
                     mel_raw=batch["mel"],
                     frame_ph=batch["frame_ph"],
@@ -1401,10 +2098,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     valid_mask=batch["valid_mask"],
                     sway_coef=float(args.sway_coef),
                     cfg_dropout=float(args.cfg_dropout),
+                    mel_norm_clip=mel_norm_clip,
                 )
-            loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=float(args.grad_clip))
-            opt.step()
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                gn = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=float(args.grad_clip))
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss.backward()
+                gn = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=float(args.grad_clip))
+                opt.step()
             ema.update(model)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             lv = float(comps["total"])
@@ -1441,8 +2146,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         ckpt_path = Path(args.resume_ckpt)
 
-    # Always evaluate, synthesize WAVs, and export OOF mels from EMA shadow model
+    # Always evaluate, synthesize WAVs, and export OOF mels/bins from EMA shadow model
     eval_model = ema.module
+    bin_export_meta: Optional[Dict[str, Any]] = None
+    if args.export_bin:
+        bin_export_meta = export_spkflow1_bin(eval_model, Path(args.export_bin), write_sha256=True)
+
+    fixture_meta: Optional[Dict[str, Any]] = None
+    if args.export_parity_fixture:
+        fixture_meta = export_spkflow1_parity_fixture(
+            Path(args.export_parity_fixture),
+            model=eval_model,
+            seed=int(args.seed),
+        )
+
     eval_train_utts = select_eval_subset(utts, max_eval=int(args.eval_utts))
     eval_report = evaluate_and_render(
         model=eval_model,
@@ -1509,6 +2226,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "start_step": start_step,
         "n_utts_total": len(utts),
         "n_speakers": len(speakers),
+        "amp_mode": amp_mode,
+        "mel_norm_clip": mel_norm_clip,
+        "speaker_balanced": bool(args.speaker_balanced),
         "ema_decay": float(args.ema_decay),
         "warmup_steps": int(args.warmup_steps),
         "min_lr": float(args.min_lr),
@@ -1532,6 +2252,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         report["heldout_eval"] = heldout_report
     if oof_summary is not None:
         report["oof_export"] = oof_summary
+    if bin_export_meta is not None:
+        report["bin_export"] = bin_export_meta
+    if fixture_meta is not None:
+        report["parity_fixture"] = fixture_meta
     report_path = out_dir / "overfit_report.json"
     atomic_write_text(report_path, json.dumps(report, indent=2) + "\n")
     print(f"[done] Saved ckpt={ckpt_path} report={report_path}", flush=True)

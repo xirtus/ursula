@@ -2025,30 +2025,58 @@ def fetch_hf_repo_files_source(
 # ---------------------------------------------------------------------------
 # Lazy Whisper Transcription Pass (fills empty/numeric/placeholder transcripts)
 # ---------------------------------------------------------------------------
-def _load_whisper_transcriber(model_name: str) -> tuple[str | None, Callable[[str], str] | None]:
-    """Lazy-load ``faster_whisper`` or ``transformers`` Whisper ASR pipeline.
+VALID_WHISPER_BACKENDS: tuple[str, ...] = ("auto", "faster_whisper", "transformers")
 
-    Returns ``(backend_name, transcribe_fn)``, or ``(None, None)`` with a clear
-    warning if neither library is installed.
-    """
-    english_only = model_name.endswith(".en")
-    cuda_available = False
+
+def _detect_cuda_available() -> bool:
     try:
         import torch  # type: ignore
 
-        cuda_available = bool(torch.cuda.is_available())
+        return bool(torch.cuda.is_available())
     except Exception:
-        cuda_available = False
+        return False
 
-    try:
+
+def _whisper_backend_candidates(
+    whisper_backend: str = "auto",
+    *,
+    cuda_available: bool = False,
+) -> list[tuple[str, str]]:
+    """Return ordered ``(backend, device)`` attempts with GPU->CPU fallback."""
+    mode = (whisper_backend or "auto").strip().lower()
+    if mode not in VALID_WHISPER_BACKENDS:
+        raise ValueError(
+            f"Invalid whisper_backend {whisper_backend!r}; expected one of {', '.join(VALID_WHISPER_BACKENDS)}"
+        )
+    if mode == "transformers":
+        return [("transformers", "cuda"), ("transformers", "cpu")] if cuda_available else [("transformers", "cpu")]
+    if mode == "faster_whisper":
+        return [("faster_whisper", "cuda"), ("faster_whisper", "cpu")] if cuda_available else [("faster_whisper", "cpu")]
+    # auto: prefer faster_whisper on GPU, then PyTorch transformers GPU->CPU (avoids cuDNN crashes on CUDA 13),
+    # then faster_whisper CPU as final fallback.
+    if cuda_available:
+        return [
+            ("faster_whisper", "cuda"),
+            ("transformers", "cuda"),
+            ("transformers", "cpu"),
+            ("faster_whisper", "cpu"),
+        ]
+    return [("faster_whisper", "cpu"), ("transformers", "cpu")]
+
+
+def _build_whisper_backend(
+    backend_name: str,
+    model_name: str,
+    *,
+    device: str,
+) -> Callable[[str], str]:
+    """Instantiate one concrete Whisper backend on ``device`` (``'cuda'`` or ``'cpu'``)."""
+    english_only = model_name.endswith(".en")
+    if backend_name == "faster_whisper":
         from faster_whisper import WhisperModel  # type: ignore
 
-        device = "cuda" if cuda_available else "cpu"
-        compute_type = "float16" if cuda_available else "int8"
-        try:
-            model = WhisperModel(model_name, device=device, compute_type=compute_type)
-        except Exception:
-            model = WhisperModel(model_name, device="cpu", compute_type="int8")
+        compute_type = "float16" if device == "cuda" else "int8"
+        model = WhisperModel(model_name, device=device, compute_type=compute_type)
 
         def _tx_faster(audio_path: str) -> str:
             kwargs: dict[str, Any] = {"beam_size": 1, "vad_filter": False}
@@ -2057,17 +2085,13 @@ def _load_whisper_transcriber(model_name: str) -> tuple[str | None, Callable[[st
             segments, _info = model.transcribe(audio_path, **kwargs)
             return " ".join(str(seg.text or "").strip() for seg in segments if str(seg.text or "").strip())
 
-        return "faster_whisper", _tx_faster
-    except ImportError:
-        pass
-    except Exception as exc:
-        print(f"[WHISPER][WARN] faster_whisper failed to load ({model_name}): {exc}", file=sys.stderr)
+        return _tx_faster
 
-    try:
+    if backend_name == "transformers":
         from transformers import pipeline  # type: ignore
 
         hf_model = model_name if "/" in model_name else f"openai/whisper-{model_name}"
-        device_idx = 0 if cuda_available else -1
+        device_idx = 0 if device == "cuda" else -1
         pipe = pipeline("automatic-speech-recognition", model=hf_model, device=device_idx)
 
         def _tx_transformers(audio_path: str) -> str:
@@ -2076,24 +2100,78 @@ def _load_whisper_transcriber(model_name: str) -> tuple[str | None, Callable[[st
                 return " ".join(str(out.get("text") or "").split())
             return " ".join(str(out or "").split())
 
-        return "transformers", _tx_transformers
-    except ImportError:
-        pass
-    except Exception as exc:
-        print(f"[WHISPER][WARN] transformers ASR pipeline failed to load ({model_name}): {exc}", file=sys.stderr)
+        return _tx_transformers
 
-    print(
-        "[WHISPER][WARN] Neither faster_whisper nor transformers is installed; "
-        "skipping --transcribe-missing pass. Install one with: pip install faster-whisper",
-        file=sys.stderr,
+    raise ValueError(f"Unknown Whisper backend: {backend_name!r}")
+
+
+def _load_next_whisper_candidate(
+    model_name: str,
+    candidates: Sequence[tuple[str, str]],
+    start_index: int,
+    unavailable_packages: set[str],
+    *,
+    warn_on_none: bool = False,
+) -> tuple[str | None, str | None, Callable[[str], str] | None, int]:
+    """Try loading Whisper candidates starting at ``start_index``.
+
+    Returns ``(backend_name, device, transcribe_fn, next_index)``.
+    """
+    idx = start_index
+    saw_non_import_error = False
+    while idx < len(candidates):
+        backend_name, device = candidates[idx]
+        idx += 1
+        if backend_name in unavailable_packages:
+            continue
+        try:
+            tx_fn = _build_whisper_backend(backend_name, model_name, device=device)
+            return backend_name, device, tx_fn, idx
+        except ImportError:
+            unavailable_packages.add(backend_name)
+            continue
+        except Exception as exc:
+            saw_non_import_error = True
+            print(
+                f"[WHISPER][WARN] {backend_name} ({device}) failed to load ({model_name}): {exc}",
+                file=sys.stderr,
+            )
+
+    if warn_on_none and not saw_non_import_error:
+        print(
+            "[WHISPER][WARN] Neither faster_whisper nor transformers is installed; "
+            "skipping --transcribe-missing pass. Install one with: pip install faster-whisper transformers",
+            file=sys.stderr,
+        )
+    return None, None, None, idx
+
+
+def _load_whisper_transcriber(
+    model_name: str,
+    *,
+    backend: str = "auto",
+) -> tuple[str | None, Callable[[str], str] | None]:
+    """Lazy-load ``faster_whisper`` or ``transformers`` Whisper ASR pipeline.
+
+    Returns ``(backend_name, transcribe_fn)``, or ``(None, None)`` with a clear
+    warning if no requested library can be loaded.
+    """
+    candidates = _whisper_backend_candidates(backend, cuda_available=_detect_cuda_available())
+    loaded_backend, _device, tx_fn, _next_idx = _load_next_whisper_candidate(
+        model_name,
+        candidates,
+        0,
+        set(),
+        warn_on_none=True,
     )
-    return None, None
+    return loaded_backend, tx_fn
 
 
 def transcribe_missing_manifest(
     manifest_path: str | Path,
     *,
     model_name: str = "small.en",
+    whisper_backend: str = "auto",
     transcriber: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Fill missing/numeric/placeholder transcripts in a manifest JSONL with Whisper."""
@@ -2127,10 +2205,25 @@ def transcribe_missing_manifest(
         print(f"[WHISPER] No rows require transcription in {mpath} ({len(records)} rows checked).")
         return {"backend": None, "model": model_name, "needed": 0, "updated": 0, "skipped_missing": 0, "failed": 0}
 
+    candidates: list[tuple[str, str]] = []
+    unavailable_packages: set[str] = set()
+    next_cand_idx = 0
+    device: str | None = None
+    allow_runtime_fallback = False
+
     if transcriber is not None:
-        backend, tx_fn = "injected", transcriber
+        backend, device, tx_fn = "injected", "custom", transcriber
     else:
-        backend, tx_fn = _load_whisper_transcriber(model_name)
+        candidates = _whisper_backend_candidates(whisper_backend, cuda_available=_detect_cuda_available())
+        backend, device, tx_fn, next_cand_idx = _load_next_whisper_candidate(
+            model_name,
+            candidates,
+            0,
+            unavailable_packages,
+            warn_on_none=True,
+        )
+        allow_runtime_fallback = True
+
     if tx_fn is None:
         return {
             "backend": None,
@@ -2144,17 +2237,48 @@ def transcribe_missing_manifest(
     updated = 0
     skipped_missing = 0
     failed = 0
+    backend_verified = False
+    logged_errors: set[str] = set()
     for idx in pending_indices:
         rec = records[idx]
         audio_path = str(rec.get("path", ""))
         if not audio_path or not Path(audio_path).is_file():
             skipped_missing += 1
             continue
-        try:
-            tx = " ".join(str(tx_fn(audio_path) or "").split())
-        except Exception:
-            failed += 1
-            continue
+
+        tx: str | None = None
+        while True:
+            try:
+                tx = " ".join(str(tx_fn(audio_path) or "").split())
+                backend_verified = True
+                break
+            except Exception as exc:
+                err_key = f"{backend}:{device}:{type(exc).__name__}:{exc}"
+                if err_key not in logged_errors:
+                    logged_errors.add(err_key)
+                    print(
+                        f"[WHISPER][WARN] {backend} ({device}) failed on '{Path(audio_path).name}': {exc}",
+                        file=sys.stderr,
+                    )
+                if allow_runtime_fallback and not backend_verified and next_cand_idx < len(candidates):
+                    prev_backend, prev_device = backend, device
+                    fb_backend, fb_device, fb_fn, next_cand_idx = _load_next_whisper_candidate(
+                        model_name,
+                        candidates,
+                        next_cand_idx,
+                        unavailable_packages,
+                        warn_on_none=False,
+                    )
+                    if fb_fn is not None:
+                        print(
+                            f"[WHISPER] Falling back from {prev_backend} ({prev_device}) "
+                            f"to {fb_backend} ({fb_device}) for model={model_name}",
+                            file=sys.stderr,
+                        )
+                        backend, device, tx_fn = fb_backend, fb_device, fb_fn
+                        continue
+                break
+
         if not tx:
             failed += 1
             continue
@@ -2184,6 +2308,7 @@ def transcribe_missing_manifest(
     )
     return {
         "backend": backend,
+        "device": device,
         "model": model_name,
         "needed": len(pending_indices),
         "updated": updated,
@@ -2388,6 +2513,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Whisper model name for --transcribe-missing (e.g. small.en, base.en, openai/whisper-small.en)",
     )
     ap.add_argument(
+        "--whisper-backend",
+        choices=VALID_WHISPER_BACKENDS,
+        default="auto",
+        help="Whisper ASR backend (auto falls back faster_whisper -> transformers, GPU -> CPU)",
+    )
+    ap.add_argument(
         "--transcribe-missing",
         action="store_true",
         help="Fill empty, numeric-only, or placeholder transcripts via lazy Whisper pass",
@@ -2411,7 +2542,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_self_test()
 
     if args.transcribe_missing and args.manifest is not None and not args.dry_run:
-        transcribe_missing_manifest(args.manifest.resolve(), model_name=args.whisper_model)
+        transcribe_missing_manifest(
+            args.manifest.resolve(),
+            model_name=args.whisper_model,
+            whisper_backend=args.whisper_backend,
+        )
         return 0
 
     try:
@@ -2448,7 +2583,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(
             f"[FETCH][DRY-RUN] Whisper transcribe-missing: "
-            f"{f'ENABLED (model={args.whisper_model})' if args.transcribe_missing else 'disabled'}"
+            f"{f'ENABLED (model={args.whisper_model}) backend={args.whisper_backend}' if args.transcribe_missing else 'disabled'}"
         )
         print(f"[FETCH][DRY-RUN] Excluded substrings: {', '.join(EXCLUDE_SUBSTRINGS)}")
         print(f"[FETCH][DRY-RUN] Acoustic floors: clean>={MIN_SNR_CLEAN_DB:.1f}dB, acting>={MIN_SNR_ACTING_DB:.1f}dB, clip<={MAX_CLIP_RATIO}, rms>={MIN_RMS}, seg={MIN_SEG_S}-{MAX_SEG_S}s")
@@ -2540,7 +2675,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[FETCH]   Done {spec.key}: +{added} segments (rejects={rej})")
 
     if args.transcribe_missing:
-        transcribe_missing_manifest(manifest_path, model_name=args.whisper_model)
+        transcribe_missing_manifest(
+            manifest_path,
+            model_name=args.whisper_model,
+            whisper_backend=args.whisper_backend,
+        )
 
     print(f"[FETCH] COMPLETE: +{total_added} new segments, manifest={manifest_path}")
     return 0

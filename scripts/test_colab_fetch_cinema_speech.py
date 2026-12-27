@@ -786,6 +786,158 @@ class TestColabFetchCinemaSpeech(unittest.TestCase):
             self.assertEqual(out_recs[3]["text"], "Please call Stella.")
             self.assertNotIn("transcript_source", out_recs[3])
 
+    def test_whisper_runtime_cudnn_fallback_and_backend_flag(self) -> None:
+        # CLI flag defaults to auto and accepts transformers / faster_whisper.
+        res_def = run_cli("--dry-run", "--transcribe-missing", "--whisper-model", "small.en")
+        self.assertEqual(res_def.returncode, 0, msg=res_def.stderr)
+        self.assertIn("backend=auto", res_def.stdout)
+
+        res_tx = run_cli(
+            "--dry-run", "--transcribe-missing", "--whisper-model", "small.en", "--whisper-backend", "transformers"
+        )
+        self.assertEqual(res_tx.returncode, 0, msg=res_tx.stderr)
+        self.assertIn("backend=transformers", res_tx.stdout)
+
+        res_bad = run_cli("--dry-run", "--whisper-backend", "bogus_backend")
+        self.assertEqual(res_bad.returncode, 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wav1 = root / "clip1.wav"
+            wav2 = root / "clip2.wav"
+            for wp in (wav1, wav2):
+                fetcher.write_wav_pcm16(wp, [0.1] * 4800, 48000)
+
+            manifest = root / "speech_manifest.jsonl"
+            records = [
+                fetcher.build_manifest_record(
+                    path=wav1, speaker_id="s1", source_dataset="archive_otr", channel_tag="radio_drama",
+                    emotion="neutral", nonverbal_tags=[], text="", duration_s=3.0, snr_db=15.0, hf_ratio=0.02,
+                    license_tier="RESEARCH_LOCAL_ONLY", acoustic_role="acting", split="train",
+                ),
+                fetcher.build_manifest_record(
+                    path=wav2, speaker_id="s2", source_dataset="archive_otr", channel_tag="radio_drama",
+                    emotion="neutral", nonverbal_tags=[], text="", duration_s=3.0, snr_db=15.0, hf_ratio=0.02,
+                    license_tier="RESEARCH_LOCAL_ONLY", acoustic_role="acting", split="train",
+                ),
+            ]
+            manifest.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            # 1. Live Wave 2 failure mode: faster_whisper inits OK on CUDA, crashes on clip 1 with cuDNN error.
+            # Must log exact exception once and fall back to transformers (openai/whisper-small.en).
+            fw_calls: list[tuple[str, str]] = []
+            tf_inits: list[tuple[str, int]] = []
+            tf_calls: list[str] = []
+
+            class _FakeFasterModel:
+                def __init__(self, model_name: str, device: str, compute_type: str) -> None:
+                    fw_calls.append((device, compute_type))
+
+                def transcribe(self, audio_path: str, **_kwargs):
+                    raise RuntimeError("Library libcudnn_ops_infer.so is not found")
+
+            def _fake_pipeline(task: str, model: str, device: int = -1):
+                tf_inits.append((model, device))
+                assert task == "automatic-speech-recognition"
+
+                def _run(audio_path: str) -> dict[str, str]:
+                    tf_calls.append(Path(audio_path).name)
+                    return {"text": f"Fallback transcript {Path(audio_path).stem}."}
+
+                return _run
+
+            fake_torch = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: True))
+            fake_fw = types.SimpleNamespace(WhisperModel=_FakeFasterModel)
+            fake_tf = types.SimpleNamespace(pipeline=_fake_pipeline)
+
+            import io
+            from contextlib import redirect_stderr
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.dict(
+                    sys.modules,
+                    {"torch": fake_torch, "faster_whisper": fake_fw, "transformers": fake_tf},
+                ),
+                redirect_stderr(stderr_buf),
+            ):
+                summary = fetcher.transcribe_missing_manifest(manifest, model_name="small.en")
+
+            err_text = stderr_buf.getvalue()
+            self.assertEqual(summary["backend"], "transformers")
+            self.assertEqual(summary["device"], "cuda")
+            self.assertEqual(summary["updated"], 2)
+            self.assertEqual(summary["failed"], 0)
+            self.assertEqual(fw_calls, [("cuda", "float16")])
+            self.assertEqual(tf_inits, [("openai/whisper-small.en", 0)])
+            self.assertEqual(tf_calls, ["clip1.wav", "clip2.wav"])
+            self.assertEqual(err_text.count("libcudnn_ops_infer.so"), 1)
+            self.assertIn("Falling back from faster_whisper (cuda) to transformers (cuda)", err_text)
+
+            out_recs = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(out_recs[0]["text"], "Fallback transcript clip1.")
+            self.assertEqual(out_recs[0]["transcript_source"], "whisper")
+            self.assertEqual(out_recs[1]["text"], "Fallback transcript clip2.")
+            self.assertEqual(out_recs[1]["transcript_source"], "whisper")
+
+            # 2. Explicit whisper_backend='transformers' skips faster_whisper and falls back GPU -> CPU on error.
+            manifest.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+            fw_calls.clear()
+            tf_inits.clear()
+            tf_calls.clear()
+
+            def _fake_pipeline_gpu_fail(task: str, model: str, device: int = -1):
+                tf_inits.append((model, device))
+                if device == 0:
+                    raise RuntimeError("CUDA kernel image unavailable")
+
+                def _run_cpu(audio_path: str) -> dict[str, str]:
+                    tf_calls.append(Path(audio_path).name)
+                    return {"text": f"CPU transcript {Path(audio_path).stem}."}
+
+                return _run_cpu
+
+            stderr_buf2 = io.StringIO()
+            with (
+                mock.patch.dict(
+                    sys.modules,
+                    {
+                        "torch": fake_torch,
+                        "faster_whisper": fake_fw,
+                        "transformers": types.SimpleNamespace(pipeline=_fake_pipeline_gpu_fail),
+                    },
+                ),
+                redirect_stderr(stderr_buf2),
+            ):
+                summary_cpu = fetcher.transcribe_missing_manifest(
+                    manifest, model_name="small.en", whisper_backend="transformers"
+                )
+
+            self.assertEqual(fw_calls, [])
+            self.assertEqual(tf_inits, [("openai/whisper-small.en", 0), ("openai/whisper-small.en", -1)])
+            self.assertEqual(summary_cpu["backend"], "transformers")
+            self.assertEqual(summary_cpu["device"], "cpu")
+            self.assertEqual(summary_cpu["updated"], 2)
+            self.assertIn("CUDA kernel image unavailable", stderr_buf2.getvalue())
+
+            # 3. Single backend failing on all clips logs exact exception once (no spam).
+            manifest.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+            stderr_buf3 = io.StringIO()
+            with (
+                mock.patch.dict(
+                    sys.modules,
+                    {"torch": fake_torch, "faster_whisper": fake_fw, "transformers": fake_tf},
+                ),
+                redirect_stderr(stderr_buf3),
+            ):
+                summary_fail = fetcher.transcribe_missing_manifest(
+                    manifest, model_name="small.en", whisper_backend="faster_whisper"
+                )
+
+            self.assertEqual(summary_fail["updated"], 0)
+            self.assertEqual(summary_fail["failed"], 2)
+            self.assertEqual(stderr_buf3.getvalue().count("libcudnn_ops_infer.so"), 2)  # once for cuda, once for cpu
+
 
 if __name__ == "__main__":
     unittest.main()
