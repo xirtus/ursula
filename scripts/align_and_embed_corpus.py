@@ -199,6 +199,9 @@ class FrameAlignment:
     alignment_source: str
     phones_per_sec: float = 0.0
     speaking_rate_class: str = "slow"
+    phones_per_sec_active: float = 0.0
+    phones_per_sec_span: float = 0.0
+    rate_metric_basis: str = "speech_only"
 
 
 @dataclass(frozen=True)
@@ -569,6 +572,33 @@ def compute_speaking_rate(
     return pps, classify_speaking_rate(pps)
 
 
+def compute_speech_span_speaking_rate(
+    phoneme_ids: Sequence[int],
+    phone_durations_s: Sequence[float],
+) -> Tuple[float, str]:
+    """Compute `(phones_per_sec, speaking_rate_class)` over first-to-last speech span.
+
+    Trims leading and trailing SIL/SP/BR while keeping interior inter-word gaps.
+    CTC peak-emission aligners (e.g. ``MMS_FA``) shrink word boxes around spike
+    frames and dump onset/release durations into interior SIL, inflating strict
+    speech-only ``phones_per_sec`` from ~12–14 p/s to ~20+ p/s.
+    """
+    speech_indices = [
+        i
+        for i, (pid, dur) in enumerate(zip(phoneme_ids, phone_durations_s))
+        if int(pid) not in _NON_SPEECH_IDS and float(dur) > 0.0
+    ]
+    if not speech_indices:
+        return 0.0, "slow"
+    first_i = speech_indices[0]
+    last_i = speech_indices[-1]
+    span_dur = sum(max(0.0, float(d)) for d in phone_durations_s[first_i : last_i + 1])
+    if span_dur <= 0.0:
+        return 0.0, "slow"
+    pps = round(len(speech_indices) / span_dur, 3)
+    return pps, classify_speaking_rate(pps)
+
+
 def _strip_stress_base(label: str) -> str:
     s = str(label).strip().upper()
     if s and s[-1] in ("0", "1", "2", "3"):
@@ -870,7 +900,12 @@ def build_frame_alignment(
     assert len(frame_phoneme_ids) == total_frames
     assert len(frame_stress) == total_frames
 
-    pps, rate_class = compute_speaking_rate(phoneme_ids, phone_durations_s)
+    pps_active, cls_active = compute_speaking_rate(phoneme_ids, phone_durations_s)
+    pps_span, cls_span = compute_speech_span_speaking_rate(phoneme_ids, phone_durations_s)
+    if alignment_source in ("torchaudio_ctc", "mms_fa"):
+        pps, rate_class, basis = pps_span, cls_span, "speech_span_ctc"
+    else:
+        pps, rate_class, basis = pps_active, cls_active, "speech_only"
 
     return FrameAlignment(
         phones=phones,
@@ -884,6 +919,9 @@ def build_frame_alignment(
         alignment_source=alignment_source,
         phones_per_sec=pps,
         speaking_rate_class=rate_class,
+        phones_per_sec_active=pps_active,
+        phones_per_sec_span=pps_span,
+        rate_metric_basis=basis,
     )
 
 
@@ -1816,6 +1854,9 @@ def align_and_embed_corpus(
                     "hop_length": HOP_LENGTH,
                     "n_mels": N_MELS_ACOUSTIC,
                     "phones_per_sec": fa.phones_per_sec,
+                    "phones_per_sec_active": fa.phones_per_sec_active,
+                    "phones_per_sec_span": fa.phones_per_sec_span,
+                    "rate_metric_basis": fa.rate_metric_basis,
                     "speaking_rate_class": fa.speaking_rate_class,
                     "frame_phoneme_ids_path": str(npz_path),
                     "speaker_emb": spk_emb,
@@ -1831,11 +1872,20 @@ def align_and_embed_corpus(
     _atomic_write_jsonl(out_path, aligned_records)
 
     pps_values = [float(r["phones_per_sec"]) for r in aligned_records]
+    pps_active_values = [float(r.get("phones_per_sec_active", r["phones_per_sec"])) for r in aligned_records]
+    pps_span_values = [float(r.get("phones_per_sec_span", r["phones_per_sec"])) for r in aligned_records]
+    rate_basis = (
+        str(aligned_records[0].get("rate_metric_basis") or "speech_only")
+        if aligned_records
+        else ("speech_span_ctc" if aligner in ("torchaudio_ctc", "mms_fa") else "speech_only")
+    )
     rate_counts = {"slow": 0, "normal": 0, "fast": 0}
     for r in aligned_records:
         rc = str(r.get("speaking_rate_class") or "slow")
         rate_counts[rc] = rate_counts.get(rc, 0) + 1
     pps_mean = round(sum(pps_values) / float(len(pps_values)), 3) if pps_values else 0.0
+    pps_active_mean = round(sum(pps_active_values) / float(len(pps_active_values)), 3) if pps_active_values else 0.0
+    pps_span_mean = round(sum(pps_span_values) / float(len(pps_span_values)), 3) if pps_span_values else 0.0
     pps_min = round(min(pps_values), 3) if pps_values else 0.0
     pps_max = round(max(pps_values), 3) if pps_values else 0.0
 
@@ -1848,6 +1898,9 @@ def align_and_embed_corpus(
         "failed_count": len(failed),
         "phones_per_sec": pps_mean,
         "phones_per_sec_mean": pps_mean,
+        "phones_per_sec_active_mean": pps_active_mean,
+        "phones_per_sec_span_mean": pps_span_mean,
+        "rate_metric_basis": rate_basis,
         "phones_per_sec_min": pps_min,
         "phones_per_sec_max": pps_max,
         "speaking_rate_class": classify_speaking_rate(pps_mean),

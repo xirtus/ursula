@@ -517,6 +517,27 @@ class TestSpeechFlow128Trainer(unittest.TestCase):
             self.assertEqual(bf16_ctx.fast_dtype, torch.bfloat16)
             self.assertIsNone(uni.make_grad_scaler(cuda_dev, True))
 
+        # Emulated-only bf16 (Tesla T4 sm_75 on PyTorch >=2.3) must take fp16 + GradScaler path.
+        def _fake_t4_bf16(*, including_emulation: bool = True) -> bool:
+            return bool(including_emulation)
+
+        with patch.object(torch.cuda, "is_bf16_supported", side_effect=_fake_t4_bf16):
+            fp16_t4_ctx = uni.make_autocast_ctx(cuda_dev, True, allow_fp16=True)
+            self.assertEqual(fp16_t4_ctx.fast_dtype, torch.float16)
+            if torch.cuda.is_available():
+                self.assertIsNotNone(uni.make_grad_scaler(cuda_dev, True))
+            else:
+                with patch.object(torch.amp, "GradScaler", return_value="fake-t4-scaler") as mock_gs:
+                    self.assertEqual(uni.make_grad_scaler(cuda_dev, True), "fake-t4-scaler")
+                    mock_gs.assert_called_once_with("cuda", enabled=True)
+
+        # Older PyTorch without including_emulation kwarg falls back cleanly on TypeError.
+        def _legacy_bf16() -> bool:
+            return False
+
+        with patch.object(torch.cuda, "is_bf16_supported", side_effect=_legacy_bf16):
+            self.assertEqual(uni.make_autocast_ctx(cuda_dev, True, allow_fp16=True).fast_dtype, torch.float16)
+
 
 if __name__ == "__main__":
     unittest.main()

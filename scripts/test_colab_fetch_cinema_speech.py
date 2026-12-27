@@ -786,6 +786,93 @@ class TestColabFetchCinemaSpeech(unittest.TestCase):
             self.assertEqual(out_recs[3]["text"], "Please call Stella.")
             self.assertNotIn("transcript_source", out_recs[3])
 
+    def test_per_speaker_cap_interleave_and_disjoint_split(self):
+        # 1. Profile defaults cap quick/cinema and leave full unlimited.
+        self.assertEqual(fetcher.resolve_max_clips_per_speaker("quick", -1), 12)
+        self.assertEqual(fetcher.resolve_max_clips_per_speaker("cinema", -1), 20)
+        self.assertEqual(fetcher.resolve_max_clips_per_speaker("full", -1), 0)
+        self.assertEqual(fetcher.resolve_max_clips_per_speaker("quick", 5), 5)
+        self.assertEqual(fetcher.resolve_max_clips_per_speaker("cinema", 0), 0)
+
+        # 2. Deterministic round-robin interleaving across speakers.
+        items = ["a/1", "a/2", "a/3", "b/1", "b/2", "c/1"]
+        mixed = fetcher.interleave_by_speaker(items, lambda s: s.split("/")[0])
+        self.assertEqual(mixed, ["a/1", "b/1", "c/1", "a/2", "b/2", "a/3"])
+
+        # 3. fetch_hf_datasets_source enforces max_clips_per_speaker so speaker A cannot starve speaker B.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_wav = root / "sample.wav"
+            sig = fetcher._synth_speech_like_signal(
+                fetcher.TARGET_SAMPLE_RATE,
+                [(0.3, 2.5)],
+                total_s=3.0,
+                amp=0.45,
+                noise_amp=0.001,
+                hf_amp=0.10,
+            )
+            fetcher.write_wav_pcm16(src_wav, sig, fetcher.TARGET_SAMPLE_RATE)
+            wav_bytes = src_wav.read_bytes()
+
+            rows = [
+                {"audio": {"bytes": wav_bytes, "path": f"p225_{i}.wav", "sampling_rate": 48000}, "speaker_id": "p225", "text": f"Clip p225 {i}."}
+                for i in range(5)
+            ] + [
+                {"audio": {"bytes": wav_bytes, "path": f"p226_{i}.wav", "sampling_rate": 48000}, "speaker_id": "p226", "text": f"Clip p226 {i}."}
+                for i in range(3)
+            ]
+
+            class _FakeVctk:
+                def cast_column(self, *args, **kwargs):
+                    return self
+
+                def __iter__(self):
+                    return iter(rows)
+
+            fake_datasets = types.SimpleNamespace(
+                Audio=lambda decode=False: ("audio", decode),
+                load_dataset=lambda *args, **kwargs: _FakeVctk(),
+            )
+            out_dir = root / "raw_wavs_clean"
+            manifest = root / "speech_manifest.jsonl"
+            with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
+                added, rej = fetcher.fetch_hf_datasets_source(
+                    fetcher.SOURCE_REGISTRY["vctk"],
+                    out_dir,
+                    manifest,
+                    max_clips=4,
+                    highpass_hz=0.0,
+                    seen_paths=set(),
+                    existing_count=0,
+                    max_clips_per_speaker=2,
+                )
+            self.assertEqual(added, 4)
+            self.assertEqual(rej.get("speaker_cap"), 3)
+            recs = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+            spk_counts: dict[str, int] = {}
+            for r in recs:
+                spk_counts[r["speaker_id"]] = spk_counts.get(r["speaker_id"], 0) + 1
+            self.assertEqual(spk_counts, {"vctk_p225": 2, "vctk_p226": 2})
+
+            # 4. All clips of a speaker share the same hash split; explicit disjoint helper enforces speaker separation.
+            p225_splits = {r["split"] for r in recs if r["speaker_id"] == "vctk_p225"}
+            p226_splits = {r["split"] for r in recs if r["speaker_id"] == "vctk_p226"}
+            self.assertEqual(len(p225_splits), 1)
+            self.assertEqual(len(p226_splits), 1)
+
+            train_recs, eval_recs = fetcher.split_records_disjoint_speakers(recs, eval_speakers=1)
+            train_spks = {r["speaker_id"] for r in train_recs}
+            eval_spks = {r["speaker_id"] for r in eval_recs}
+            self.assertTrue(train_spks and eval_spks)
+            self.assertEqual(train_spks & eval_spks, set())
+
+            with self.assertRaises(ValueError):
+                fetcher.split_records_disjoint_speakers([r for r in recs if r["speaker_id"] == "vctk_p225"])
+
+            # 5. Resume counts honor existing speaker counts from disk.
+            loaded_spks = fetcher.load_existing_speaker_counts(manifest)
+            self.assertEqual(loaded_spks, {"vctk_p225": 2, "vctk_p226": 2})
+
 
 if __name__ == "__main__":
     unittest.main()

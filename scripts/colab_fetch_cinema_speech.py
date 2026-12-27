@@ -465,6 +465,77 @@ PROFILE_BUDGET_LABEL: dict[str, str] = {
     "full": "Max corpus harvest (all sources at full clip caps)",
 }
 
+PROFILE_MAX_CLIPS_PER_SPEAKER: dict[str, int] = {
+    "quick": 12,
+    "cinema": 20,
+    "full": 0,
+}
+
+
+def resolve_max_clips_per_speaker(profile: str, override: int = -1) -> int:
+    """Resolve effective per-speaker cap (0 = unlimited; <0 = profile default)."""
+    if override >= 0:
+        return int(override)
+    return int(PROFILE_MAX_CLIPS_PER_SPEAKER.get(profile, 0))
+
+
+def interleave_by_speaker(items: Sequence[Any], speaker_key: Callable[[Any], str]) -> list[Any]:
+    """Deterministically round-robin interleave items grouped by speaker key."""
+    buckets: dict[str, list[Any]] = {}
+    order: list[str] = []
+    for item in items:
+        key = str(speaker_key(item) or "unk")
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(item)
+    out: list[Any] = []
+    max_len = max((len(v) for v in buckets.values()), default=0)
+    for round_idx in range(max_len):
+        for key in order:
+            bucket = buckets[key]
+            if round_idx < len(bucket):
+                out.append(bucket[round_idx])
+    return out
+
+
+def split_records_disjoint_speakers(
+    records: Sequence[dict[str, Any]],
+    *,
+    eval_speakers: int = 1,
+    min_train_clips: int = 1,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split manifest records into speaker-disjoint `(train, eval)` lists.
+
+    Deterministic (sorts speakers alphabetically after clip-count preference).
+    Raises ``ValueError`` when fewer than 2 speakers exist so callers never
+    silently report same-speaker eval as held-out generalization.
+    """
+    by_spk: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        spk = sanitize_token(str(rec.get("speaker_id") or ""), "spk_unk")
+        by_spk.setdefault(spk, []).append(rec)
+    if len(by_spk) < 2:
+        raise ValueError(
+            f"Need >= 2 distinct speakers for disjoint eval split, got {len(by_spk)}"
+        )
+    ranked = sorted(by_spk.items(), key=lambda kv: (len(kv[1]), kv[0]))
+    held_spks: set[str] = set()
+    total = len(records)
+    held_count = 0
+    for spk, items in ranked:
+        if len(held_spks) >= max(1, int(eval_speakers)):
+            break
+        if total - held_count - len(items) < max(1, int(min_train_clips)):
+            continue
+        held_spks.add(spk)
+        held_count += len(items)
+    if not held_spks:
+        raise ValueError("Cannot hold out a full speaker without dropping below min_train_clips")
+    train_recs = [r for r in records if sanitize_token(str(r.get("speaker_id") or ""), "spk_unk") not in held_spks]
+    eval_recs = [r for r in records if sanitize_token(str(r.get("speaker_id") or ""), "spk_unk") in held_spks]
+    return train_recs, eval_recs
+
 ARCHIVE_SELECTED_KEYWORDS: tuple[str, ...] = (
     "drama",
     "noir",
@@ -1339,6 +1410,25 @@ def load_existing_manifest(manifest_path: Path) -> tuple[set[str], dict[str, int
     return seen_paths, counts_by_source
 
 
+def load_existing_speaker_counts(manifest_path: Path) -> dict[str, int]:
+    """Return existing clip counts keyed by ``(source_dataset, speaker_id)`` string."""
+    counts: dict[str, int] = {}
+    if not manifest_path.is_file():
+        return counts
+    for raw in manifest_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        spk = sanitize_token(str(rec.get("speaker_id") or ""), "")
+        if spk:
+            counts[spk] = counts.get(spk, 0) + 1
+    return counts
+
+
 def append_manifest_record(manifest_path: Path, rec: dict[str, Any]) -> None:
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     with manifest_path.open("a", encoding="utf-8") as f:
@@ -1502,7 +1592,7 @@ def fetch_archive_org_source(
                         native_sr_hz=native_sr,
                         license_tier=spec.license_tier,
                         acoustic_role=spec.acoustic_role,
-                        split=assign_split(seg["path"]),
+                        split=assign_split(f"{spec.key}_{sanitize_token(ident, 'show')}"),
                     )
                     append_manifest_record(manifest_path, rec)
                     seen_paths.add(seg["path"])
@@ -1599,7 +1689,7 @@ def _save_and_record_source_file(
             native_sr_hz=resolved_sr,
             license_tier=spec.license_tier,
             acoustic_role=spec.acoustic_role,
-            split=assign_split(seg["path"]),
+            split=assign_split(sanitize_token(speaker_id, "spk_unk")),
         )
         append_manifest_record(manifest_path, rec)
         seen_paths.add(seg["path"])
@@ -1620,6 +1710,8 @@ def fetch_hf_datasets_source(
     existing_count: int,
     min_hf_ratio: float | None = None,
     per_source_timeout: float = 0.0,
+    max_clips_per_speaker: int = 0,
+    existing_speaker_counts: dict[str, int] | None = None,
 ) -> tuple[int, dict[str, int]]:
     from datasets import Audio, load_dataset  # type: ignore
 
@@ -1667,6 +1759,8 @@ def fetch_hf_datasets_source(
         pass
 
     timed_out = False
+    spk_counts: dict[str, int] = dict(existing_speaker_counts or {})
+    spk_cap = max(0, int(max_clips_per_speaker))
     with tempfile.TemporaryDirectory(prefix=f"ursula_{spec.key}_") as td:
         tmp_dir = Path(td)
         for idx, row in enumerate(ds):
@@ -1677,6 +1771,15 @@ def fetch_hf_datasets_source(
                 break
             if not isinstance(row, dict):
                 continue
+            spk = str(row.get("speaker_id") or row.get("speaker") or row.get("actor") or f"{spec.key}_spk")
+            full_spk = sanitize_token(f"{spec.key}_{spk}", f"{spec.key}_spk")
+            rem = need - added
+            if spk_cap > 0:
+                spk_rem = spk_cap - spk_counts.get(full_spk, 0)
+                if spk_rem <= 0:
+                    rejects["speaker_cap"] = rejects.get("speaker_cap", 0) + 1
+                    continue
+                rem = min(rem, spk_rem)
             audio_obj = row.get("audio") or row.get("wav") or row.get("file")
             if not audio_obj:
                 continue
@@ -1690,7 +1793,6 @@ def fetch_hf_datasets_source(
                 rejects["missing_audio"] = rejects.get("missing_audio", 0) + 1
                 continue
             row_sr = _coerce_positive_sr(audio_obj.get("sampling_rate")) if isinstance(audio_obj, dict) else None
-            spk = str(row.get("speaker_id") or row.get("speaker") or row.get("actor") or f"{spec.key}_spk")
             text = _extract_row_text(row)
             n_add, rej = _save_and_record_source_file(
                 src_path=tmp_src,
@@ -1698,15 +1800,17 @@ def fetch_hf_datasets_source(
                 manifest_path=manifest_path,
                 spec=spec,
                 stem=f"{spec.key}_{sanitize_token(spk)}_{idx:06d}",
-                speaker_id=f"{spec.key}_{spk}",
+                speaker_id=full_spk,
                 text=text,
                 highpass_hz=highpass_hz,
                 seen_paths=seen_paths,
-                remaining=need - added,
+                remaining=rem,
                 min_hf_ratio=min_hf_ratio,
                 native_sr_hz=row_sr,
             )
             added += n_add
+            if n_add > 0:
+                spk_counts[full_spk] = spk_counts.get(full_spk, 0) + n_add
             for k, v in rej.items():
                 rejects[k] = rejects.get(k, 0) + v
     if timed_out:
@@ -1945,6 +2049,8 @@ def fetch_hf_repo_files_source(
     existing_count: int,
     min_hf_ratio: float | None = None,
     per_source_timeout: float = 0.0,
+    max_clips_per_speaker: int = 0,
+    existing_speaker_counts: dict[str, int] | None = None,
 ) -> tuple[int, dict[str, int]]:
     """Fetch individual audio files matching ``subdir_filter`` from a HF dataset repo."""
     from huggingface_hub import hf_hub_download, list_repo_files  # type: ignore
@@ -1976,40 +2082,55 @@ def fetch_hf_repo_files_source(
         return 0, {"hf_list_failed": 1}
 
     filt = (spec.subdir_filter or "").lower()
-    candidates = [
-        f
-        for f in files
-        if Path(f).suffix.lower() in _AUDIO_EXTS
-        and not is_excluded_path(f)
-        and (not filt or filt in f.lower())
-    ]
+    candidates = interleave_by_speaker(
+        [
+            f
+            for f in files
+            if Path(f).suffix.lower() in _AUDIO_EXTS
+            and not is_excluded_path(f)
+            and (not filt or filt in f.lower())
+        ],
+        lambda rel: Path(rel).parent.name or spec.key,
+    )
     timed_out = False
+    spk_counts: dict[str, int] = dict(existing_speaker_counts or {})
+    spk_cap = max(0, int(max_clips_per_speaker))
     for idx, rel in enumerate(candidates):
         if added >= need:
             break
         if _deadline_exceeded(deadline):
             timed_out = True
             break
+        spk_hint = Path(rel).parent.name or spec.key
+        full_spk = sanitize_token(f"{spec.key}_{spk_hint}", f"{spec.key}_spk")
+        rem = need - added
+        if spk_cap > 0:
+            spk_rem = spk_cap - spk_counts.get(full_spk, 0)
+            if spk_rem <= 0:
+                rejects["speaker_cap"] = rejects.get("speaker_cap", 0) + 1
+                continue
+            rem = min(rem, spk_rem)
         try:
             local = Path(hf_hub_download(repo_id=chosen_repo, filename=rel, repo_type="dataset"))
         except Exception:
             rejects["file_download_failed"] = rejects.get("file_download_failed", 0) + 1
             continue
-        spk_hint = Path(rel).parent.name or spec.key
         n_add, rej = _save_and_record_source_file(
             src_path=local,
             out_dir=out_dir,
             manifest_path=manifest_path,
             spec=spec,
             stem=f"{spec.key}_{sanitize_token(spk_hint)}_{idx:05d}",
-            speaker_id=f"{spec.key}_{spk_hint}",
+            speaker_id=full_spk,
             text=Path(rel).stem.replace("_", " "),
             highpass_hz=highpass_hz,
             seen_paths=seen_paths,
-            remaining=need - added,
+            remaining=rem,
             min_hf_ratio=min_hf_ratio,
         )
         added += n_add
+        if n_add > 0:
+            spk_counts[full_spk] = spk_counts.get(full_spk, 0) + n_add
         for k, v in rej.items():
             rejects[k] = rejects.get(k, 0) + v
     if timed_out:
@@ -2370,6 +2491,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out-root", type=Path, default=Path("/content/ursula_matrix"), help="Output root directory")
     ap.add_argument("--profile", choices=("quick", "cinema", "full"), default="cinema", help="Harvest budget profile")
     ap.add_argument("--max-clips-per-source", type=int, default=0, help="Override per-source clip cap (>0)")
+    ap.add_argument(
+        "--max-clips-per-speaker",
+        type=int,
+        default=-1,
+        help="Cap clips per speaker (0 = unlimited; default: 12 quick, 20 cinema, 0 full)",
+    )
     ap.add_argument("--sources", type=str, default="", help="Optional comma-separated subset of source keys")
     ap.add_argument("--skip-archive", action="store_true", help="Skip Archive.org classic radio/noir/LibriVox pulls")
     ap.add_argument("--public-only", action="store_true", help="Refuse RESEARCH_LOCAL_ONLY sources strictly")
@@ -2432,6 +2559,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     acting_dir = out_root / "raw_wavs_acting"
     manifest_path = args.manifest.resolve() if args.manifest is not None else out_root / "speech_manifest.jsonl"
     min_hf_override = args.min_hf_ratio if args.min_hf_ratio >= 0.0 else None
+    max_per_speaker = resolve_max_clips_per_speaker(args.profile, args.max_clips_per_speaker)
 
     plan = [s.to_plan_dict(args.profile, args.max_clips_per_source) for s in selected]
     if args.dry_run:
@@ -2441,6 +2569,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[FETCH][DRY-RUN] Acting firewall dir (C1/C3 cinema/radio/acting): {acting_dir}")
         print(f"[FETCH][DRY-RUN] Manifest JSONL: {manifest_path}")
         print(f"[FETCH][DRY-RUN] Public-only guard: {'ENABLED' if args.public_only else 'disabled'}")
+        print(f"[FETCH][DRY-RUN] Max clips per speaker: {max_per_speaker if max_per_speaker > 0 else 'unlimited'}")
         print(f"[FETCH][DRY-RUN] Skip Archive.org: {'YES' if args.skip_archive else 'no'}")
         print(
             f"[FETCH][DRY-RUN] Per-source timeout: "
@@ -2460,6 +2589,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     clean_dir.mkdir(parents=True, exist_ok=True)
     acting_dir.mkdir(parents=True, exist_ok=True)
     seen_paths, counts_by_source = load_existing_manifest(manifest_path)
+    counts_by_speaker = load_existing_speaker_counts(manifest_path)
 
     total_added = 0
     for spec in selected:
@@ -2469,7 +2599,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         hp_hz = 0.0 if args.no_highpass else spec.highpass_hz
         print(
             f"[FETCH] Source={spec.key} role={spec.acoustic_role} -> {target_dir.name}/ "
-            f"(existing={existing}, cap={cap}, license={spec.license_tier}, hp={hp_hz:.0f}Hz)"
+            f"(existing={existing}, cap={cap}, per_spk={max_per_speaker if max_per_speaker > 0 else 'all'}, "
+            f"license={spec.license_tier}, hp={hp_hz:.0f}Hz)"
         )
         if existing >= cap:
             print(f"[FETCH]   Resume skip: already have {existing}/{cap}")
@@ -2497,6 +2628,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 existing_count=existing,
                 min_hf_ratio=min_hf_override,
                 per_source_timeout=args.per_source_timeout,
+                max_clips_per_speaker=max_per_speaker,
+                existing_speaker_counts=counts_by_speaker,
             )
         elif spec.backend == "hf_tar":
             added, rej = fetch_hf_tar_source(
@@ -2533,6 +2666,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 existing_count=existing,
                 min_hf_ratio=min_hf_override,
                 per_source_timeout=args.per_source_timeout,
+                max_clips_per_speaker=max_per_speaker,
+                existing_speaker_counts=counts_by_speaker,
             )
         else:
             added, rej = 0, {"unknown_backend": 1}
