@@ -12,8 +12,10 @@
 //!
 //! Zero external crates; reuses `g2p`, `wav`, `vocos::stft_reflect`, and `json`.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::g2p;
@@ -508,6 +510,252 @@ pub fn default_speaker_embedding() -> [f32; VOICE_DNA_DIM] {
     [v; VOICE_DNA_DIM]
 }
 
+/// Raw header-less little-endian `f32` speaker embedding cache byte size (`256 * 4 = 1024`).
+pub const SPEAKER_EMB_RAW_BYTES: usize = VOICE_DNA_DIM * 4;
+/// Maximum accepted deviation from unit L2 norm when loading/saving a cached speaker embedding.
+pub const SPEAKER_EMB_NORM_TOL: f32 = 1e-2;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Validate that a speaker embedding has exact length [`VOICE_DNA_DIM`], all finite elements,
+/// non-zero L2 norm within [`SPEAKER_EMB_NORM_TOL`] of `1.0`, and return a strictly unit-norm copy.
+pub fn validate_and_normalize_speaker_emb(raw: &[f32]) -> Result<[f32; VOICE_DNA_DIM], String> {
+    if raw.len() != VOICE_DNA_DIM {
+        return Err(format!(
+            "invalid speaker embedding dimension: got {}, expected {VOICE_DNA_DIM}",
+            raw.len()
+        ));
+    }
+    let mut norm_sq = 0.0_f64;
+    for (i, &v) in raw.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(format!("non-finite speaker embedding element at index {i}"));
+        }
+        let vd = v as f64;
+        norm_sq += vd * vd;
+    }
+    let norm = norm_sq.sqrt();
+    if norm == 0.0 || !norm.is_finite() {
+        return Err("invalid speaker embedding: zero or non-finite L2 norm".to_string());
+    }
+    if (norm - 1.0).abs() > SPEAKER_EMB_NORM_TOL as f64 {
+        return Err(format!(
+            "invalid speaker embedding L2 norm {norm:.6}: expected 1.0 +/- {SPEAKER_EMB_NORM_TOL}"
+        ));
+    }
+    let mut out = [0.0_f32; VOICE_DNA_DIM];
+    let inv = 1.0_f64 / norm;
+    for i in 0..VOICE_DNA_DIM {
+        out[i] = (raw[i] as f64 * inv) as f32;
+    }
+    Ok(out)
+}
+
+/// Encode a validated, strictly L2-normalized embedding as 1024 raw little-endian bytes.
+pub fn encode_speaker_emb_raw(
+    emb: &[f32; VOICE_DNA_DIM],
+) -> Result<[u8; SPEAKER_EMB_RAW_BYTES], String> {
+    let norm = validate_and_normalize_speaker_emb(emb)?;
+    let mut out = [0u8; SPEAKER_EMB_RAW_BYTES];
+    for (i, &v) in norm.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Encode a validated, strictly L2-normalized embedding as a compact JSON array (`[f32; 256]`).
+pub fn encode_speaker_emb_json(emb: &[f32; VOICE_DNA_DIM]) -> Result<String, String> {
+    let norm = validate_and_normalize_speaker_emb(emb)?;
+    let items: Vec<JsonValue> = norm
+        .iter()
+        .map(|&v| JsonValue::Number(v as f64))
+        .collect();
+    Ok(json::to_string_compact(&JsonValue::Array(items)))
+}
+
+/// Decode a cached speaker embedding from bytes, auto-detecting raw 1024-byte little-endian `f32`
+/// versus a JSON array `[f32; 256]`. Validates finiteness, dimension, and unit L2 norm.
+pub fn decode_speaker_emb_bytes(bytes: &[u8]) -> Result<[f32; VOICE_DNA_DIM], String> {
+    if bytes.len() == SPEAKER_EMB_RAW_BYTES {
+        let mut raw = [0.0_f32; VOICE_DNA_DIM];
+        for i in 0..VOICE_DNA_DIM {
+            let chunk: [u8; 4] = bytes[i * 4..(i + 1) * 4]
+                .try_into()
+                .map_err(|_| "truncated raw speaker embedding".to_string())?;
+            raw[i] = f32::from_le_bytes(chunk);
+        }
+        return validate_and_normalize_speaker_emb(&raw);
+    }
+
+    let val = json::parse_bytes(bytes)
+        .map_err(|e| format!("failed to parse speaker embedding JSON (size {} B): {e}", bytes.len()))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "speaker embedding JSON must be an array of 256 numbers".to_string())?;
+    if arr.len() != VOICE_DNA_DIM {
+        return Err(format!(
+            "invalid speaker embedding JSON dimension: got {}, expected {VOICE_DNA_DIM}",
+            arr.len()
+        ));
+    }
+    let mut raw = [0.0_f32; VOICE_DNA_DIM];
+    for (i, elem) in arr.iter().enumerate() {
+        let v64 = elem
+            .as_f64()
+            .ok_or_else(|| format!("speaker embedding JSON element {i} is not a number"))?;
+        let v32 = v64 as f32;
+        if !v64.is_finite() || !v32.is_finite() {
+            return Err(format!(
+                "non-finite speaker embedding JSON element at index {i}"
+            ));
+        }
+        raw[i] = v32;
+    }
+    validate_and_normalize_speaker_emb(&raw)
+}
+
+/// Sidecar metadata path for a cached speaker embedding (`<path>.meta.json`).
+pub fn speaker_emb_meta_path(path: &str) -> PathBuf {
+    PathBuf::from(format!("{path}.meta.json"))
+}
+
+fn atomic_write_bytes(path: &str, bytes: &[u8]) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    let target = Path::new(path);
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("speaker.emb");
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = File::create(&tmp_path).map_err(|e| {
+            format!(
+                "failed to create temp file '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        f.write_all(bytes)
+            .map_err(|e| format!("failed to write temp file '{}': {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("failed to sync temp file '{}': {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to atomically rename '{}' -> '{}': {e}",
+            tmp_path.display(),
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Load and validate a cached 256-D speaker embedding (auto-detecting raw 1024 B LE vs JSON).
+pub fn load_speaker_embedding(path: &str) -> Result<[f32; VOICE_DNA_DIM], String> {
+    let bytes = fs::read(path)
+        .map_err(|e| format!("failed to read speaker embedding '{path}': {e}"))?;
+    decode_speaker_emb_bytes(&bytes)
+        .map_err(|e| format!("invalid speaker embedding '{path}': {e}"))
+}
+
+/// Atomically write a validated, strictly unit-norm 256-D speaker embedding to `path`.
+/// Uses compact JSON array format for `.json` paths and raw 1024-byte LE `f32` otherwise.
+pub fn save_speaker_embedding(path: &str, emb: &[f32; VOICE_DNA_DIM]) -> Result<(), String> {
+    let is_json = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    if is_json {
+        let text = encode_speaker_emb_json(emb)?;
+        atomic_write_bytes(path, text.as_bytes())
+    } else {
+        let raw = encode_speaker_emb_raw(emb)?;
+        atomic_write_bytes(path, &raw)
+    }
+}
+
+/// Load optional `ref_f0_hz` from `<path>.meta.json` if the sidecar exists.
+pub fn load_speaker_emb_meta_f0(path: &str) -> Result<Option<f32>, String> {
+    let meta_path = speaker_emb_meta_path(path);
+    if !meta_path.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&meta_path).map_err(|e| {
+        format!(
+            "failed to read speaker embedding metadata '{}': {e}",
+            meta_path.display()
+        )
+    })?;
+    let val = json::parse_bytes(&bytes).map_err(|e| {
+        format!(
+            "failed to parse speaker embedding metadata '{}': {e}",
+            meta_path.display()
+        )
+    })?;
+    match val.get("ref_f0_hz") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(v) => {
+            let f64_hz = v.as_f64().ok_or_else(|| {
+                format!(
+                    "invalid ref_f0_hz in '{}': expected number or null",
+                    meta_path.display()
+                )
+            })?;
+            let f32_hz = f64_hz as f32;
+            if !f64_hz.is_finite() || !f32_hz.is_finite() || f32_hz <= 0.0 {
+                return Err(format!(
+                    "invalid ref_f0_hz ({f64_hz}) in '{}': must be finite and > 0",
+                    meta_path.display()
+                ));
+            }
+            Ok(Some(f32_hz))
+        }
+    }
+}
+
+/// Atomically persist optional speaker metadata sidecar `<path>.meta.json`.
+pub fn save_speaker_emb_meta(
+    path: &str,
+    ref_f0_hz: Option<f32>,
+    ref_wav: Option<&str>,
+) -> Result<(), String> {
+    let meta_path = speaker_emb_meta_path(path);
+    let meta_str = meta_path
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 metadata path for '{path}'"))?;
+    let obj = JsonValue::Object(vec![
+        ("dim".to_string(), JsonValue::Number(VOICE_DNA_DIM as f64)),
+        (
+            "ref_f0_hz".to_string(),
+            ref_f0_hz
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .map(|f| JsonValue::Number(round3(f as f64)))
+                .unwrap_or(JsonValue::Null),
+        ),
+        (
+            "ref_wav".to_string(),
+            ref_wav
+                .map(|s| JsonValue::String(s.to_string()))
+                .unwrap_or(JsonValue::Null),
+        ),
+    ]);
+    let text = json::to_string_compact(&obj);
+    atomic_write_bytes(meta_str, text.as_bytes())
+}
+
 /// Contiguous phoneme timing segment measured in 5 ms frames (`48 kHz / hop=240`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhoneSegment {
@@ -679,12 +927,14 @@ pub fn format_sounds_csv(segments: &[PhoneSegment]) -> String {
     out
 }
 
-/// Parsed CLI options for `ursula speak`.
+/// Reusable request options for `ursula speak` and direct library callers (`ursula_engine::speak::run_speak`).
 #[derive(Clone, Debug)]
-pub struct SpeakArgs {
+pub struct SpeakRequest {
     pub text: String,
     pub out_wav: String,
     pub ref_wav: Option<String>,
+    pub speaker_emb: Option<String>,
+    pub save_speaker_emb: Option<String>,
     pub sounds_csv: Option<String>,
     pub speaker_bin: Option<String>,
     pub default_speaker: bool,
@@ -702,6 +952,120 @@ pub struct SpeakArgs {
     pub json_out: bool,
 }
 
+/// Backward-compatible alias for [`SpeakRequest`].
+pub type SpeakArgs = SpeakRequest;
+
+/// Structured telemetry and output paths returned by [`run_speak`].
+#[derive(Clone, Debug)]
+pub struct SpeakResult {
+    pub out_wav: String,
+    pub sounds_csv: Option<String>,
+    pub saved_speaker_emb: Option<String>,
+    pub duration_s: f64,
+    pub n_frames: usize,
+    pub n_phones: usize,
+    pub synth_ms: f64,
+    pub rtf: f64,
+    pub c1_ms: f64,
+    pub c3_ms: f64,
+    pub flow_ms: f64,
+    pub vocoder_ms: f64,
+    pub peak: f32,
+    pub rms_db: f32,
+    pub ref_f0_hz: Option<f32>,
+}
+
+impl SpeakResult {
+    /// Convert synthesis result to the canonical `ursula speak --json` object.
+    pub fn to_json_value(&self) -> JsonValue {
+        JsonValue::Object(vec![
+            ("ok".to_string(), JsonValue::Bool(true)),
+            ("out_wav".to_string(), JsonValue::String(self.out_wav.clone())),
+            (
+                "sounds_csv".to_string(),
+                self.sounds_csv
+                    .clone()
+                    .map(JsonValue::String)
+                    .unwrap_or(JsonValue::Null),
+            ),
+            (
+                "saved_speaker_emb".to_string(),
+                self.saved_speaker_emb
+                    .clone()
+                    .map(JsonValue::String)
+                    .unwrap_or(JsonValue::Null),
+            ),
+            ("duration_s".to_string(), JsonValue::Number(round3(self.duration_s))),
+            ("n_frames".to_string(), JsonValue::Number(self.n_frames as f64)),
+            ("n_phones".to_string(), JsonValue::Number(self.n_phones as f64)),
+            ("synth_ms".to_string(), JsonValue::Number(round3(self.synth_ms))),
+            ("rtf".to_string(), JsonValue::Number(round3(self.rtf))),
+            ("c1_ms".to_string(), JsonValue::Number(round3(self.c1_ms))),
+            ("c3_ms".to_string(), JsonValue::Number(round3(self.c3_ms))),
+            ("flow_ms".to_string(), JsonValue::Number(round3(self.flow_ms))),
+            ("vocoder_ms".to_string(), JsonValue::Number(round3(self.vocoder_ms))),
+            ("peak".to_string(), JsonValue::Number(round3(self.peak as f64))),
+            ("rms_db".to_string(), JsonValue::Number(round3(self.rms_db as f64))),
+            (
+                "ref_f0_hz".to_string(),
+                self.ref_f0_hz
+                    .map(|f| JsonValue::Number(round3(f as f64)))
+                    .unwrap_or(JsonValue::Null),
+            ),
+        ])
+    }
+}
+
+/// Validate speaker-source flag combinations and numeric bounds for [`SpeakRequest`].
+pub fn validate_speak_request(req: &SpeakRequest) -> Result<(), String> {
+    if req.out_wav.trim().is_empty() {
+        return Err("`ursula speak` requires a non-empty --out <wav>".to_string());
+    }
+    if req.ode_steps == 0 {
+        return Err("--ode-steps must be >= 1".to_string());
+    }
+    if !req.speaking_rate.is_finite() {
+        return Err("non-finite --speaking-rate".to_string());
+    }
+    if !req.cfg_scale.is_finite() || req.cfg_scale <= 0.0 {
+        return Err("invalid --cfg-scale (must be > 0 and finite)".to_string());
+    }
+    if let Some(f0) = req.ref_f0_hz {
+        if !f0.is_finite() || f0 <= 0.0 {
+            return Err("invalid --ref-f0-hz (must be > 0 and finite)".to_string());
+        }
+    }
+    if let Some(ref p) = req.speaker_emb {
+        if p.trim().is_empty() {
+            return Err("--speaker-emb path must not be empty".to_string());
+        }
+    }
+    if let Some(ref p) = req.save_speaker_emb {
+        if p.trim().is_empty() {
+            return Err("--save-speaker-emb path must not be empty".to_string());
+        }
+    }
+    if req.speaker_emb.is_some() && req.ref_wav.is_some() {
+        return Err("cannot combine --speaker-emb with --ref (choose one speaker source)".to_string());
+    }
+    if req.speaker_emb.is_some() && req.default_speaker {
+        return Err(
+            "cannot combine --speaker-emb with --default-speaker (choose one speaker source)"
+                .to_string(),
+        );
+    }
+    if req.save_speaker_emb.is_some() && req.ref_wav.is_none() && req.speaker_emb.is_none() {
+        return Err(
+            "--save-speaker-emb requires --ref <wav> (or --speaker-emb to re-save)".to_string(),
+        );
+    }
+    if req.save_speaker_emb.is_some() && req.default_speaker {
+        return Err("cannot combine --save-speaker-emb with --default-speaker".to_string());
+    }
+    let _ = emotion_to_vec(&req.emotion)?;
+    Ok(())
+}
+
 fn next_flag_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
     *i += 1;
     args.get(*i)
@@ -710,10 +1074,12 @@ fn next_flag_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<
 }
 
 /// Parse CLI arguments passed after `ursula speak`.
-pub fn parse_speak_args(args: &[String]) -> Result<SpeakArgs, String> {
+pub fn parse_speak_args(args: &[String]) -> Result<SpeakRequest, String> {
     let mut text: Option<String> = None;
     let mut out_wav: Option<String> = None;
     let mut ref_wav: Option<String> = None;
+    let mut speaker_emb: Option<String> = None;
+    let mut save_speaker_emb: Option<String> = None;
     let mut sounds_csv: Option<String> = None;
     let mut speaker_bin: Option<String> = None;
     let mut default_speaker = false;
@@ -736,6 +1102,13 @@ pub fn parse_speak_args(args: &[String]) -> Result<SpeakArgs, String> {
             "--text" => text = Some(next_flag_value(args, &mut i, "--text")?.to_string()),
             "--out" => out_wav = Some(next_flag_value(args, &mut i, "--out")?.to_string()),
             "--ref" => ref_wav = Some(next_flag_value(args, &mut i, "--ref")?.to_string()),
+            "--speaker-emb" => {
+                speaker_emb = Some(next_flag_value(args, &mut i, "--speaker-emb")?.to_string())
+            }
+            "--save-speaker-emb" => {
+                save_speaker_emb =
+                    Some(next_flag_value(args, &mut i, "--save-speaker-emb")?.to_string())
+            }
             "--sounds" => sounds_csv = Some(next_flag_value(args, &mut i, "--sounds")?.to_string()),
             "--speaker-bin" => {
                 speaker_bin = Some(next_flag_value(args, &mut i, "--speaker-bin")?.to_string())
@@ -832,10 +1205,12 @@ pub fn parse_speak_args(args: &[String]) -> Result<SpeakArgs, String> {
     let vocoder_bin =
         vocoder_bin.ok_or_else(|| "`ursula speak` requires --vocoder-bin <path>".to_string())?;
 
-    Ok(SpeakArgs {
+    let req = SpeakRequest {
         text,
         out_wav,
         ref_wav,
+        speaker_emb,
+        save_speaker_emb,
         sounds_csv,
         speaker_bin,
         default_speaker,
@@ -851,10 +1226,12 @@ pub fn parse_speak_args(args: &[String]) -> Result<SpeakArgs, String> {
         flags,
         ref_f0_hz,
         json_out,
-    })
+    };
+    validate_speak_request(&req)?;
+    Ok(req)
 }
 
-fn resolve_speaker_bin_path(opts: &SpeakArgs) -> Option<PathBuf> {
+fn resolve_speaker_bin_path(opts: &SpeakRequest) -> Option<PathBuf> {
     if let Some(ref explicit) = opts.speaker_bin {
         return Some(PathBuf::from(explicit));
     }
@@ -912,20 +1289,21 @@ fn compute_peak_and_rms_db(samples: &[f32]) -> (f32, f32) {
     (peak, rms_db)
 }
 
-/// Entry point for `ursula speak`.
-pub fn cmd_speak(args: &[String]) -> Result<i32, String> {
-    let opts = parse_speak_args(args)?;
+/// Direct library entry point for offline 48 kHz speech synthesis (used by `cmd_speak`, `mcp.rs`,
+/// and Foreplay/SexOS callers without shelling out or reparsing CLI flags).
+pub fn run_speak(req: &SpeakRequest) -> Result<SpeakResult, String> {
+    validate_speak_request(req)?;
     let t_total = Instant::now();
 
-    let emotion_vec = emotion_to_vec(&opts.emotion)?;
-    let sentence_kind_id = infer_sentence_kind_id(&opts.text, &opts.emotion);
-    let (phoneme_ids, stress_ids) = text_to_spk_tokens(&opts.text);
+    let emotion_vec = emotion_to_vec(&req.emotion)?;
+    let sentence_kind_id = infer_sentence_kind_id(&req.text, &req.emotion);
+    let (phoneme_ids, stress_ids) = text_to_spk_tokens(&req.text);
     let n_phones = phoneme_ids.len();
 
     // Load C3, Flow, Vocoder binaries and verify shape compatibility up front.
-    let prosody_model = Voxspk01ModelFile::from_path(&opts.prosody_bin)?;
-    let flow_model = SpeechFlow128ModelFile::from_path(&opts.flow_bin)?;
-    let vocoder_model = VoxVocosModel::from_file(&opts.vocoder_bin)?;
+    let prosody_model = Voxspk01ModelFile::from_path(&req.prosody_bin)?;
+    let flow_model = SpeechFlow128ModelFile::from_path(&req.flow_bin)?;
+    let vocoder_model = VoxVocosModel::from_file(&req.vocoder_bin)?;
 
     if flow_model.header.sample_rate as usize != vocoder_model.header.sample_rate
         || flow_model.header.hop_length as usize != vocoder_model.header.hop_length
@@ -942,14 +1320,21 @@ pub fn cmd_speak(args: &[String]) -> Result<i32, String> {
         ));
     }
 
-    // 1. C1 (`URSSPK01`) speaker embedding extraction (or unit-norm uniform fallback).
-    let t_c1 = Instant::now();
+    // 1. Speaker embedding: cached file (`--speaker-emb`), C1 extraction (`--ref`), or default.
     let mut detected_ref_f0_hz: Option<f32> = None;
-    let speaker_emb: [f32; VOICE_DNA_DIM] = if opts.default_speaker || opts.ref_wav.is_none() {
+    let mut c1_ms = 0.0_f64;
+    let speaker_emb: [f32; VOICE_DNA_DIM] = if let Some(ref emb_path) = req.speaker_emb {
+        let loaded = load_speaker_embedding(emb_path)?;
+        if req.ref_f0_hz.is_none() {
+            detected_ref_f0_hz = load_speaker_emb_meta_f0(emb_path)?;
+        }
+        loaded
+    } else if req.default_speaker || req.ref_wav.is_none() {
         default_speaker_embedding()
     } else {
-        let ref_path = opts.ref_wav.as_deref().unwrap();
-        let spk_path = resolve_speaker_bin_path(&opts).ok_or_else(|| {
+        let t_c1 = Instant::now();
+        let ref_path = req.ref_wav.as_deref().unwrap();
+        let spk_path = resolve_speaker_bin_path(req).ok_or_else(|| {
             "missing URSSPK01 speaker encoder binary (pass --speaker-bin or place ursula_ecapa_tiny.bin in models/)".to_string()
         })?;
         let spk_model = Ursspk01ModelFile::from_path(&spk_path)?;
@@ -957,9 +1342,20 @@ pub fn cmd_speak(args: &[String]) -> Result<i32, String> {
         let mono = wav.to_mono();
         detected_ref_f0_hz = estimate_median_f0_hz(&mono, wav.sample_rate);
         let (mel_80, n_ref_frames) = extract_mel_80_48k(&mono, wav.sample_rate)?;
-        spk_model.infer_embedding(&mel_80, n_ref_frames)?
+        let emb = spk_model.infer_embedding(&mel_80, n_ref_frames)?;
+        c1_ms = t_c1.elapsed().as_secs_f64() * 1000.0;
+        emb
     };
-    let c1_ms = t_c1.elapsed().as_secs_f64() * 1000.0;
+
+    let effective_ref_f0_hz = req.ref_f0_hz.or(detected_ref_f0_hz);
+    let mut saved_speaker_emb: Option<String> = None;
+    if let Some(ref save_path) = req.save_speaker_emb {
+        save_speaker_embedding(save_path, &speaker_emb)?;
+        if effective_ref_f0_hz.is_some() {
+            save_speaker_emb_meta(save_path, effective_ref_f0_hz, req.ref_wav.as_deref())?;
+        }
+        saved_speaker_emb = Some(save_path.clone());
+    }
 
     // 2. C3 (`VOXSPK01`) phoneme -> prosody inference.
     let t_c3 = Instant::now();
@@ -974,8 +1370,8 @@ pub fn cmd_speak(args: &[String]) -> Result<i32, String> {
         &phoneme_ids,
         &stress_ids,
         &prosody_out,
-        opts.speaking_rate,
-        opts.ref_f0_hz,
+        req.speaking_rate,
+        req.ref_f0_hz.or(detected_ref_f0_hz),
     );
     let c3_ms = t_c3.elapsed().as_secs_f64() * 1000.0;
 
@@ -988,11 +1384,11 @@ pub fn cmd_speak(args: &[String]) -> Result<i32, String> {
         &expanded.f0_hz,
         &expanded.vuv,
         &expanded.energy,
-        opts.ode_steps,
-        opts.solver,
+        req.ode_steps,
+        req.solver,
         SPKFLOW1_DEFAULT_SWAY_COEF,
-        opts.seed,
-        opts.cfg_scale,
+        req.seed,
+        req.cfg_scale,
     )?;
     let flow_ms = t_flow.elapsed().as_secs_f64() * 1000.0;
 
@@ -1003,7 +1399,7 @@ pub fn cmd_speak(args: &[String]) -> Result<i32, String> {
         &expanded.f0_hz,
         expanded.n_frames,
         VocoderCarrierMode::ModelDefault,
-        opts.flags,
+        req.flags,
     )?;
     let vocoder_ms = t_voc.elapsed().as_secs_f64() * 1000.0;
 
@@ -1017,15 +1413,15 @@ pub fn cmd_speak(args: &[String]) -> Result<i32, String> {
     }
     let (peak, rms_db) = compute_peak_and_rms_db(&pcm);
 
-    ensure_parent_dir(&opts.out_wav)?;
+    ensure_parent_dir(&req.out_wav)?;
     write_wav_mono_format(
-        &opts.out_wav,
+        &req.out_wav,
         &pcm,
         vocoder_model.header.sample_rate as u32,
         WavFormat::Pcm16,
     )?;
 
-    if let Some(ref csv_path) = opts.sounds_csv {
+    if let Some(ref csv_path) = req.sounds_csv {
         ensure_parent_dir(csv_path)?;
         let csv_text = format_sounds_csv(&expanded.segments);
         fs::write(csv_path, csv_text)
@@ -1036,49 +1432,47 @@ pub fn cmd_speak(args: &[String]) -> Result<i32, String> {
     let duration_s = (expanded.n_frames as f64) * SPEAK_FRAME_DT_S;
     let rtf = (synth_ms / 1000.0) / duration_s.max(1e-6);
 
+    Ok(SpeakResult {
+        out_wav: req.out_wav.clone(),
+        sounds_csv: req.sounds_csv.clone(),
+        saved_speaker_emb,
+        duration_s,
+        n_frames: expanded.n_frames,
+        n_phones,
+        synth_ms,
+        rtf,
+        c1_ms,
+        c3_ms,
+        flow_ms,
+        vocoder_ms,
+        peak,
+        rms_db,
+        ref_f0_hz: effective_ref_f0_hz,
+    })
+}
+
+/// Entry point for `ursula speak`.
+pub fn cmd_speak(args: &[String]) -> Result<i32, String> {
+    let opts = parse_speak_args(args)?;
+    let res = run_speak(&opts)?;
+
     if opts.json_out {
-        let obj = JsonValue::Object(vec![
-            ("ok".to_string(), JsonValue::Bool(true)),
-            ("out_wav".to_string(), JsonValue::String(opts.out_wav)),
-            (
-                "sounds_csv".to_string(),
-                opts.sounds_csv.map(JsonValue::String).unwrap_or(JsonValue::Null),
-            ),
-            ("duration_s".to_string(), JsonValue::Number(round3(duration_s))),
-            ("n_frames".to_string(), JsonValue::Number(expanded.n_frames as f64)),
-            ("n_phones".to_string(), JsonValue::Number(n_phones as f64)),
-            ("synth_ms".to_string(), JsonValue::Number(round3(synth_ms))),
-            ("rtf".to_string(), JsonValue::Number(round3(rtf))),
-            ("c1_ms".to_string(), JsonValue::Number(round3(c1_ms))),
-            ("c3_ms".to_string(), JsonValue::Number(round3(c3_ms))),
-            ("flow_ms".to_string(), JsonValue::Number(round3(flow_ms))),
-            ("vocoder_ms".to_string(), JsonValue::Number(round3(vocoder_ms))),
-            ("peak".to_string(), JsonValue::Number(round3(peak as f64))),
-            ("rms_db".to_string(), JsonValue::Number(round3(rms_db as f64))),
-            (
-                "ref_f0_hz".to_string(),
-                opts.ref_f0_hz
-                    .or(detected_ref_f0_hz)
-                    .map(|f| JsonValue::Number(round3(f as f64)))
-                    .unwrap_or(JsonValue::Null),
-            ),
-        ]);
-        println!("{}", json::to_string_pretty_sorted(&obj));
+        println!("{}", json::to_string_pretty_sorted(&res.to_json_value()));
     } else {
         println!(
             "Spoke {} phones -> {} ({:.3}s, {} frames, synth={:.1}ms, RTF={:.3}x, c1={:.1}ms c3={:.1}ms flow={:.1}ms voc={:.1}ms, peak={:.3}, rms={:.1}dB)",
-            n_phones,
-            opts.out_wav,
-            duration_s,
-            expanded.n_frames,
-            synth_ms,
-            rtf,
-            c1_ms,
-            c3_ms,
-            flow_ms,
-            vocoder_ms,
-            peak,
-            rms_db
+            res.n_phones,
+            res.out_wav,
+            res.duration_s,
+            res.n_frames,
+            res.synth_ms,
+            res.rtf,
+            res.c1_ms,
+            res.c3_ms,
+            res.flow_ms,
+            res.vocoder_ms,
+            res.peak,
+            res.rms_db
         );
     }
 
@@ -1428,5 +1822,214 @@ mod tests {
         assert_eq!(parsed.emotion, "happy");
         assert_eq!(parsed.flags, 31);
         assert!(parsed.json_out);
+    }
+
+    fn make_unit_test_embedding() -> [f32; VOICE_DNA_DIM] {
+        let mut raw = [0.0_f32; VOICE_DNA_DIM];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            *slot = ((i as f32 + 1.0) * 0.17).sin();
+        }
+        let norm: f32 = raw.iter().map(|v| v * v).sum::<f32>().sqrt();
+        for slot in &mut raw {
+            *slot /= norm;
+        }
+        raw
+    }
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "ursula_speak_test_{}_{}_{seq}_{tag}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    #[test]
+    fn test_speaker_emb_raw_1024_roundtrip() {
+        let dir = unique_tmp_dir("raw");
+        let path = dir.join("npc_voice.emb");
+        let path_str = path.to_str().unwrap();
+        let emb = make_unit_test_embedding();
+
+        save_speaker_embedding(path_str, &emb).expect("save raw emb failed");
+        let raw_bytes = fs::read(&path).expect("read raw emb failed");
+        assert_eq!(raw_bytes.len(), SPEAKER_EMB_RAW_BYTES);
+        assert_eq!(raw_bytes.len(), 1024);
+
+        let loaded = load_speaker_embedding(path_str).expect("load raw emb failed");
+        let norm: f32 = loaded.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-6);
+        for i in 0..VOICE_DNA_DIM {
+            assert!((loaded[i] - emb[i]).abs() < 1e-6, "mismatch at {i}");
+        }
+
+        // Optional metadata sidecar roundtrip.
+        save_speaker_emb_meta(path_str, Some(187.5), Some("ref.wav")).expect("save meta failed");
+        let f0 = load_speaker_emb_meta_f0(path_str).expect("load meta failed");
+        assert_eq!(f0, Some(187.5));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_speaker_emb_json_roundtrip_and_auto_detect() {
+        let dir = unique_tmp_dir("json");
+        let path = dir.join("npc_voice.json");
+        let path_str = path.to_str().unwrap();
+        let emb = make_unit_test_embedding();
+
+        save_speaker_embedding(path_str, &emb).expect("save json emb failed");
+        let bytes = fs::read(&path).expect("read json emb failed");
+        assert_ne!(bytes.len(), SPEAKER_EMB_RAW_BYTES);
+        assert_eq!(bytes.first(), Some(&b'['));
+        assert_eq!(bytes.last(), Some(&b']'));
+
+        // Also ensure auto-detect works even if extension is non-.json.
+        let alias = dir.join("npc_voice.cache");
+        fs::write(&alias, &bytes).expect("write alias failed");
+        let loaded = load_speaker_embedding(alias.to_str().unwrap()).expect("load json alias");
+        let norm: f32 = loaded.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-6);
+        for i in 0..VOICE_DNA_DIM {
+            assert!((loaded[i] - emb[i]).abs() < 1e-6, "mismatch at {i}");
+        }
+
+        // Slightly drifted unit norm within 1e-2 is accepted and renormalized strictly to 1.0.
+        let mut drifted = emb;
+        for v in &mut drifted {
+            *v *= 1.005;
+        }
+        let renorm = validate_and_normalize_speaker_emb(&drifted).expect("renorm should succeed");
+        let renorm_l2: f64 = renorm.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        assert!((renorm_l2 - 1.0).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_speaker_emb_rejects_tamper_nan_zero_and_wrong_dim() {
+        let emb = make_unit_test_embedding();
+
+        // Wrong dim (raw and JSON).
+        assert!(validate_and_normalize_speaker_emb(&emb[..128]).is_err());
+        assert!(decode_speaker_emb_bytes(&[0u8; 512]).is_err());
+        let short_json = "[0.5,0.5]";
+        assert!(decode_speaker_emb_bytes(short_json.as_bytes()).is_err());
+
+        // Zero norm (raw and JSON).
+        let zeros_raw = [0u8; SPEAKER_EMB_RAW_BYTES];
+        assert!(decode_speaker_emb_bytes(&zeros_raw).is_err());
+        let zeros_json = format!(
+            "[{}]",
+            std::iter::repeat("0")
+                .take(VOICE_DNA_DIM)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(decode_speaker_emb_bytes(zeros_json.as_bytes()).is_err());
+
+        // Tampered norm outside 1e-2 tolerance.
+        let mut tampered = emb;
+        for v in &mut tampered {
+            *v *= 1.05;
+        }
+        assert!(validate_and_normalize_speaker_emb(&tampered).is_err());
+        let mut tampered_raw = [0u8; SPEAKER_EMB_RAW_BYTES];
+        for (i, &v) in tampered.iter().enumerate() {
+            tampered_raw[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert!(decode_speaker_emb_bytes(&tampered_raw).is_err());
+
+        // NaN and Inf inside raw 1024 B.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_emb = emb;
+            bad_emb[17] = bad;
+            let mut bad_raw = [0u8; SPEAKER_EMB_RAW_BYTES];
+            for (i, &v) in bad_emb.iter().enumerate() {
+                bad_raw[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            assert!(decode_speaker_emb_bytes(&bad_raw).is_err());
+        }
+
+        // JSON with non-numeric / overflow-to-Inf / NaN literal.
+        let nan_json = format!(
+            "[NaN,{}]",
+            std::iter::repeat("0")
+                .take(VOICE_DNA_DIM - 1)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(decode_speaker_emb_bytes(nan_json.as_bytes()).is_err());
+        let inf32_json = format!(
+            "[1e40,{}]",
+            std::iter::repeat("0")
+                .take(VOICE_DNA_DIM - 1)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(decode_speaker_emb_bytes(inf32_json.as_bytes()).is_err());
+        let str_json = format!(
+            "[\"bad\",{}]",
+            std::iter::repeat("0")
+                .take(VOICE_DNA_DIM - 1)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(decode_speaker_emb_bytes(str_json.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn test_speaker_emb_cli_parse_and_conflicts() {
+        let base = |extra: &[&str]| -> Vec<String> {
+            let mut v: Vec<String> = [
+                "--text", "Hello NPC.",
+                "--out", "out.wav",
+                "--prosody-bin", "p.bin",
+                "--flow-bin", "f.bin",
+                "--vocoder-bin", "v.bin",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v
+        };
+
+        // Cached speaker embedding without --ref or --speaker-bin.
+        let cached = parse_speak_args(&base(&["--speaker-emb", "npc.emb"]))
+            .expect("--speaker-emb parse failed");
+        assert_eq!(cached.speaker_emb.as_deref(), Some("npc.emb"));
+        assert!(cached.ref_wav.is_none());
+        assert!(cached.speaker_bin.is_none());
+
+        // --ref + --save-speaker-emb succeeds.
+        let save = parse_speak_args(&base(&[
+            "--ref", "ref.wav",
+            "--save-speaker-emb", "npc.emb",
+        ]))
+        .expect("--ref + --save-speaker-emb parse failed");
+        assert_eq!(save.ref_wav.as_deref(), Some("ref.wav"));
+        assert_eq!(save.save_speaker_emb.as_deref(), Some("npc.emb"));
+
+        // Re-saving/converting --speaker-emb to another path succeeds.
+        let convert = parse_speak_args(&base(&[
+            "--speaker-emb", "npc.json",
+            "--save-speaker-emb", "npc.emb",
+        ]))
+        .expect("--speaker-emb + --save-speaker-emb parse failed");
+        assert_eq!(convert.speaker_emb.as_deref(), Some("npc.json"));
+        assert_eq!(convert.save_speaker_emb.as_deref(), Some("npc.emb"));
+
+        // Invalid combinations must fail cleanly.
+        assert!(parse_speak_args(&base(&["--speaker-emb", "npc.emb", "--ref", "r.wav"])).is_err());
+        assert!(parse_speak_args(&base(&["--speaker-emb", "npc.emb", "--default-speaker"])).is_err());
+        assert!(parse_speak_args(&base(&["--save-speaker-emb", "npc.emb"])).is_err());
+        assert!(parse_speak_args(&base(&["--default-speaker", "--save-speaker-emb", "npc.emb"])).is_err());
+        assert!(parse_speak_args(&base(&["--speaker-emb", "   "])).is_err());
+        assert!(parse_speak_args(&base(&["--save-speaker-emb", ""])).is_err());
     }
 }

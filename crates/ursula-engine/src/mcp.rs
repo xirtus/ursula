@@ -8,7 +8,7 @@
 //! Design invariants:
 //! - Strictly 0 external crates (uses only `std` and `crate::*` modules).
 //! - Strictly 0 `unsafe` code and 0 panics on malformed UTF-8, malformed JSON, or bad tool args.
-//! - Zero mocks or stubs: all 8 MCP tools invoke live `ursula_engine` modules end-to-end.
+//! - Zero mocks or stubs: all 11 MCP tools invoke live `ursula_engine` modules end-to-end.
 //! - Deterministic sorted-key compact JSON serialization (`crate::json::to_string_compact`) with
 //!   immediate `stdout.flush()` after every response line.
 
@@ -25,19 +25,31 @@ use crate::flow::{
     VoxFlowModel, SINGERS, VOXFLOW1_MAGIC,
 };
 use crate::flow2::{build_play_note_score, Flow2Params, VoxFlow2Model, VOXFLOW2_MAGIC};
+use crate::g2p::word_to_syllables;
 use crate::json::{self, Value as JsonValue};
+use crate::melody_composer::{compose_melody, fnv1a_seed, MelodyRequest, VocalRange};
+use crate::npc_markup::{parse_npc_script, NpcSegmentKind, NpcTelemetry};
 use crate::nsf::{VoxNsfModel, VOXNSF01_MAGIC};
+use crate::osing::sha256_hex;
 use crate::physics::{apply_physics_sculpt_with_stats, PhysicsSculptParams};
 use crate::presets::{
     self, apply_formant_shift_to_mel, apply_slider_dsp, apply_slider_expression_to_f0,
     compile_prompt_to_sliders, PresetVault, SliderState, VoicePreset,
 };
 use crate::shell::{clone_shell_from_wav, load_shell};
+use crate::speak::{
+    default_speaker_embedding, emotion_to_vec, estimate_median_f0_hz, expand_prosody_to_frames,
+    extract_mel_80_48k, format_sounds_csv, infer_sentence_kind_id, text_to_spk_tokens,
+    SPEAK_FRAME_DT_S,
+};
+use crate::speech_flow::{OdeSolver, SpeechFlow128ModelFile, SPKFLOW1_DEFAULT_SWAY_COEF};
+use crate::speech_prosody::Voxspk01ModelFile;
 use crate::svc::{convert_audio_svc, SvcOptions};
 use crate::verify::verify_pcm_to_json;
 use crate::vocos::{
     VocoderCarrierMode, VoxVocosModel, FLAG_PHASE_MOD_NOISE, VOXVOC01_MAGIC, VOXVOC02_MAGIC,
 };
+use crate::voice_dna::{extract_voice_dna_from_pcm, Ursspk01ModelFile, VOICE_DNA_DIM};
 use crate::wav::{
     read_wav_all, write_wav_mono_format, write_wav_stereo_format, WavFormat,
 };
@@ -50,8 +62,13 @@ pub const MCP_SERVER_NAME: &str = "ursula-engine";
 pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const DEFAULT_PRESETS_REL_PATH: &str = "models/presets/ursula_presets_v1.json";
+const DEFAULT_FLOW_REFLOW_GOLD_REL_PATH: &str = "models/ursula_flow2_reflow_gold.bin";
+const DEFAULT_FLOW_SYNTHV_99_REL_PATH: &str = "models/ursula_flow2_synthv_99.bin";
+const DEFAULT_FLOW_SYNTHV_MF_REL_PATH: &str = "models/ursula_flow2_synthv_mf.bin";
 const DEFAULT_FLOW_22_REL_PATH: &str = "models/ursula_flow2_22.bin";
 const DEFAULT_FLOW_29_REL_PATH: &str = "models/ursula_flow2_29.bin";
+const DEFAULT_VOCODER_CLEAN_GAN_REL_PATH: &str = "models/ursula_voxvoc03_80_clean_gan_48k.bin";
+const DEFAULT_VOCODER_SYNTHV_99_REL_PATH: &str = "models/ursula_vocos_synthv_99_48k.bin";
 const DEFAULT_VOCODER_V2_REL_PATH: &str = "models/ursula_vocos_v2_48k.bin";
 const DEFAULT_VOCODER_V1_REL_PATH: &str = "models/ursula_vocos_48k.bin";
 
@@ -61,6 +78,7 @@ const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
 
+#[derive(Debug)]
 enum ToolError {
     InvalidParams(String),
     Execution(String),
@@ -706,14 +724,14 @@ fn build_tools_list_result() -> JsonValue {
                     "flow_path".to_string(),
                     schema_prop(
                         "string",
-                        "Path to VOXFLOW2 binary model (defaults to models/ursula_flow2_22.bin).",
+                        "Path to VOXFLOW2 binary model (defaults to models/ursula_flow2_reflow_gold.bin with fallback to synthv_99/22/29).",
                     ),
                 ),
                 (
                     "vocoder_path".to_string(),
                     schema_prop(
                         "string",
-                        "Path to VOXVOC01/VOXVOC02 binary model (defaults to models/ursula_vocos_v2_48k.bin).",
+                        "Path to VOXVOC01/VOXVOC02 binary model (defaults to models/ursula_voxvoc03_80_clean_gan_48k.bin with fallback to synthv_99/v2/v1).",
                     ),
                 ),
                 (
@@ -780,7 +798,7 @@ fn build_tools_list_result() -> JsonValue {
                     "vocoder_path".to_string(),
                     schema_prop(
                         "string",
-                        "Optional explicit path to VOXVOC02/VOXVOC01 binary model (defaults to models/ursula_vocos_v2_48k.bin).",
+                        "Optional explicit path to VOXVOC02/VOXVOC01 binary model (defaults to models/ursula_voxvoc03_80_clean_gan_48k.bin).",
                     ),
                 ),
                 (
@@ -852,6 +870,207 @@ fn build_tools_list_result() -> JsonValue {
             ],
             &["in_wav", "out_wav"],
         ),
+        // 9. ursula_npc_parse
+        build_tool_def(
+            "ursula_npc_parse",
+            "Parse a Skyrim-style NPC dialogue/singing markup script (hard-locked Mode::Speak default) and compose deterministic melodies for any explicit ♪...♪ / <sing>...</sing> segments.",
+            vec![
+                (
+                    "script".to_string(),
+                    schema_prop(
+                        "string",
+                        "NPC dialogue script with optional inline cues ([sigh], [laugh], [whisper], [shout]) and explicit singing delimiters (♪...♪ or <sing>...</sing>).",
+                    ),
+                ),
+                (
+                    "voice".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional NPC voice identifier used for deterministic melody seeding (default 'npc').",
+                    ),
+                ),
+                (
+                    "base_f0_hz".to_string(),
+                    schema_prop(
+                        "number",
+                        "Optional median speaking F0 in Hz used to lock singing tessitura (default 185.0).",
+                    ),
+                ),
+                (
+                    "mood".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional default singing mood (tavern|lullaby|lament|shanty|dirge|march|rogue).",
+                    ),
+                ),
+                (
+                    "bpm".to_string(),
+                    schema_prop(
+                        "number",
+                        "Optional default singing tempo in BPM (default 96.0).",
+                    ),
+                ),
+            ],
+            &["script"],
+        ),
+        // 10. ursula_voice_dna_extract
+        build_tool_def(
+            "ursula_voice_dna_extract",
+            "Extract a SHA-256 verified URSDNA1 VoiceDNA identity descriptor (F0 stats, timbre embedding, 22-anchor blend, physiology) from a mono or stereo WAV file.",
+            vec![
+                (
+                    "wav_path".to_string(),
+                    schema_prop("string", "Path to the input mono or stereo reference WAV file."),
+                ),
+                (
+                    "out_dna_path".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional output path to write the SHA-256-sealed URSDNA1 binary .dna file.",
+                    ),
+                ),
+                (
+                    "name".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional human-readable voice identity name (max 64 UTF-8 bytes).",
+                    ),
+                ),
+            ],
+            &["wav_path"],
+        ),
+        // 11. ursula_speak
+        build_tool_def(
+            "ursula_speak",
+            "Synthesize offline 48 kHz talking speech chaining URSSPK01 speaker encoder (or precomputed speaker_emb), VOXSPK01 causal prosody, SPKFLOW1 RoPE-Conformer Sway-ODE flow matcher, and VOXVOC01/VOXVOC02 HNM-Vocos vocoder, with optional zero-gap sounds CSV output.",
+            vec![
+                (
+                    "text".to_string(),
+                    schema_prop("string", "English text to synthesize as speech."),
+                ),
+                (
+                    "out_wav".to_string(),
+                    schema_prop("string", "Destination path for the rendered 48 kHz mono WAV file."),
+                ),
+                (
+                    "sounds_csv".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional output path for exact zero-gap xirtus/ursula#5 phoneme timing CSV (sound,start_s,end_s).",
+                    ),
+                ),
+                (
+                    "ref_wav".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional reference voice WAV path for URSSPK01 speaker embedding extraction.",
+                    ),
+                ),
+                (
+                    "speaker_emb".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional path to a precomputed 256-D speaker embedding (.emb raw little-endian f32 or .json array/object).",
+                    ),
+                ),
+                (
+                    "save_speaker_emb".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional output path to save the resolved 256-D speaker embedding (.json or raw little-endian f32 .emb).",
+                    ),
+                ),
+                (
+                    "speaker_bin".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional path to URSSPK01 speaker encoder binary (ursula_ecapa_tiny.bin).",
+                    ),
+                ),
+                (
+                    "prosody_bin".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional path to VOXSPK01 causal prosody binary (required unless placed in models/ursula_voxspk01.bin or models/speech/ursula_voxspk01.bin).",
+                    ),
+                ),
+                (
+                    "flow_bin".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional path to SPKFLOW1 speech flow binary (required unless placed in models/ursula_spkflow1.bin or models/speech/ursula_spkflow1.bin).",
+                    ),
+                ),
+                (
+                    "vocoder_bin".to_string(),
+                    schema_prop(
+                        "string",
+                        "Optional path to VOXVOC01/VOXVOC02 HNM-Vocos vocoder binary (defaults to repo model resolution).",
+                    ),
+                ),
+                (
+                    "speaking_rate".to_string(),
+                    schema_prop(
+                        "number",
+                        "Speaking rate multiplier in [0.5, 2.0] (default 1.0).",
+                    ),
+                ),
+                (
+                    "ode_steps".to_string(),
+                    schema_prop(
+                        "integer",
+                        "Number of SPKFLOW1 Sway-ODE integration steps >= 1 (default 8).",
+                    ),
+                ),
+                (
+                    "solver".to_string(),
+                    schema_enum_prop(
+                        "string",
+                        &["euler", "rk2"],
+                        "SPKFLOW1 ODE solver (default euler).",
+                    ),
+                ),
+                (
+                    "emotion".to_string(),
+                    schema_enum_prop(
+                        "string",
+                        &[
+                            "neutral",
+                            "happy",
+                            "sad",
+                            "angry",
+                            "fearful",
+                            "surprised",
+                            "calm",
+                            "whisper",
+                        ],
+                        "Prosody emotion conditioning vector (default neutral).",
+                    ),
+                ),
+                (
+                    "cfg_scale".to_string(),
+                    schema_prop(
+                        "number",
+                        "Classifier-free guidance scale > 0.0 (default 1.0).",
+                    ),
+                ),
+                (
+                    "seed".to_string(),
+                    schema_prop(
+                        "integer",
+                        "Deterministic synthesis PRNG seed (default 42).",
+                    ),
+                ),
+                (
+                    "flags".to_string(),
+                    schema_prop(
+                        "integer",
+                        "Optional VOXVOC02 physics bitmask flags (default 0).",
+                    ),
+                ),
+            ],
+            &["text", "out_wav"],
+        ),
     ];
 
     JsonValue::Object(vec![("tools".to_string(), JsonValue::Array(tools))])
@@ -902,6 +1121,9 @@ fn handle_tools_call(id: JsonValue, params: Option<&JsonValue>) -> String {
         "ursula_play_note" => tool_play_note(args),
         "ursula_bench" => tool_bench(args),
         "ursula_svc" => call_ursula_svc(args),
+        "ursula_npc_parse" => call_ursula_npc_parse(args),
+        "ursula_voice_dna_extract" => call_ursula_voice_dna_extract(args),
+        "ursula_speak" => call_ursula_speak(args),
         unknown => Err(ToolError::InvalidParams(format!(
             "Unknown tool '{unknown}'"
         ))),
@@ -1079,23 +1301,27 @@ fn resolve_flow_path(
             }
         }
     }
-    let primary = if singer_id <= 21 {
-        DEFAULT_FLOW_22_REL_PATH
+    let candidates: &[&str] = if singer_id <= 7 {
+        &[
+            DEFAULT_FLOW_REFLOW_GOLD_REL_PATH,
+            DEFAULT_FLOW_SYNTHV_99_REL_PATH,
+            DEFAULT_FLOW_SYNTHV_MF_REL_PATH,
+            DEFAULT_FLOW_22_REL_PATH,
+            DEFAULT_FLOW_29_REL_PATH,
+        ]
+    } else if singer_id <= 21 {
+        &[DEFAULT_FLOW_22_REL_PATH, DEFAULT_FLOW_29_REL_PATH]
     } else {
-        DEFAULT_FLOW_29_REL_PATH
+        &[DEFAULT_FLOW_29_REL_PATH, DEFAULT_FLOW_22_REL_PATH]
     };
-    let secondary = if singer_id <= 21 {
-        DEFAULT_FLOW_29_REL_PATH
-    } else {
-        DEFAULT_FLOW_22_REL_PATH
-    };
-    find_repo_relative(primary)
-        .or_else(|| find_repo_relative(secondary))
-        .ok_or_else(|| {
-            ToolError::Execution(format!(
-                "could not locate default VOXFLOW2 model ('{primary}' or '{secondary}'); pass 'flow_path'"
-            ))
-        })
+    for cand in candidates {
+        if let Some(found) = find_repo_relative(cand) {
+            return Ok(found);
+        }
+    }
+    Err(ToolError::Execution(format!(
+        "could not locate default VOXFLOW2 model ({candidates:?}); pass 'flow_path'"
+    )))
 }
 
 fn resolve_vocoder_path(
@@ -1113,11 +1339,13 @@ fn resolve_vocoder_path(
             }
         }
     }
-    find_repo_relative(DEFAULT_VOCODER_V2_REL_PATH)
+    find_repo_relative(DEFAULT_VOCODER_CLEAN_GAN_REL_PATH)
+        .or_else(|| find_repo_relative(DEFAULT_VOCODER_SYNTHV_99_REL_PATH))
+        .or_else(|| find_repo_relative(DEFAULT_VOCODER_V2_REL_PATH))
         .or_else(|| find_repo_relative(DEFAULT_VOCODER_V1_REL_PATH))
         .ok_or_else(|| {
             ToolError::Execution(format!(
-                "could not locate default vocoder ('{DEFAULT_VOCODER_V2_REL_PATH}' or '{DEFAULT_VOCODER_V1_REL_PATH}'); pass 'vocoder_path'"
+                "could not locate default vocoder ('{DEFAULT_VOCODER_CLEAN_GAN_REL_PATH}', '{DEFAULT_VOCODER_SYNTHV_99_REL_PATH}', '{DEFAULT_VOCODER_V2_REL_PATH}', or '{DEFAULT_VOCODER_V1_REL_PATH}'); pass 'vocoder_path'"
             ))
         })
 }
@@ -1764,7 +1992,7 @@ fn synthesize_score_with_receipt(
                 tension: tension_arg.unwrap_or(0.0).clamp(-1.0, 1.0),
                 clean_studio: clean_arg.unwrap_or(1.0).clamp(0.0, 1.0),
                 refine_steps: refine_steps_arg.unwrap_or(presets::REFINE_STEPS_DEFAULT as usize),
-                refine_sigma: refine_sigma_arg.unwrap_or(0.08).max(0.0),
+                refine_sigma: refine_sigma_arg.unwrap_or(presets::REFINE_SIGMA_DEFAULT).max(0.0),
                 use_duration_net,
             },
             None,
@@ -1781,7 +2009,7 @@ fn synthesize_score_with_receipt(
                 tension: 0.0,
                 clean_studio: 1.0,
                 refine_steps: presets::REFINE_STEPS_DEFAULT,
-                refine_sigma: 0.08,
+                refine_sigma: presets::REFINE_SIGMA_DEFAULT,
                 ..SliderState::default()
             }
         };
@@ -2318,6 +2546,689 @@ fn call_ursula_svc(args: &JsonValue) -> Result<String, ToolError> {
 }
 
 // ============================================================================
+// Tool 9: ursula_npc_parse
+// ============================================================================
+
+fn build_syllable_words_for_melody(text: &str) -> Vec<Vec<(Vec<String>, bool)>> {
+    let mut out = Vec::new();
+    for raw_word in text.split_whitespace() {
+        let clean: String = raw_word
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
+            .collect();
+        if clean.is_empty() {
+            continue;
+        }
+        let lower = clean.to_ascii_lowercase();
+        let is_func = matches!(
+            lower.as_str(),
+            "a" | "an" | "the" | "and" | "or" | "of" | "to" | "in" | "on" | "at" | "for" | "is"
+                | "are" | "was" | "were" | "be" | "my" | "your" | "his" | "her" | "our" | "their"
+                | "it" | "oh" | "but" | "by" | "with" | "from" | "as"
+        );
+        let syls = word_to_syllables(&clean);
+        if syls.is_empty() {
+            continue;
+        }
+        let word_syls: Vec<(Vec<String>, bool)> = syls
+            .into_iter()
+            .enumerate()
+            .map(|(i, phs)| {
+                let ph_vec = phs.into_iter().map(ToString::to_string).collect();
+                (ph_vec, !is_func && i == 0)
+            })
+            .collect();
+        out.push(word_syls);
+    }
+    out
+}
+
+fn call_ursula_npc_parse(args: &JsonValue) -> Result<String, ToolError> {
+    let script = req_str_arg(args, "script")?;
+    let voice = opt_str_arg(args, "voice")?.unwrap_or("npc");
+    let base_f0_hz = opt_f32_arg(args, "base_f0_hz")?.unwrap_or(185.0);
+    let default_mood = opt_str_arg(args, "mood")?.unwrap_or("tavern");
+    let default_bpm = opt_f32_arg(args, "bpm")?.unwrap_or(96.0);
+
+    let parsed = parse_npc_script(script, &NpcTelemetry::default());
+    let range = VocalRange::from_median_f0_hz(base_f0_hz);
+
+    let mut segments_json = Vec::with_capacity(parsed.segments.len());
+    let mut melodies_json = Vec::new();
+    let mut nonverbal_count = 0usize;
+    let mut pause_count = 0usize;
+
+    for seg in &parsed.segments {
+        let tel_val = json::parse(&seg.telemetry.to_json()).unwrap_or(JsonValue::Null);
+        match &seg.kind {
+            NpcSegmentKind::Speak { text } => {
+                segments_json.push(JsonValue::Object(vec![
+                    ("index".to_string(), JsonValue::Number(seg.index as f64)),
+                    ("kind".to_string(), JsonValue::String("speak".to_string())),
+                    ("text".to_string(), JsonValue::String(text.clone())),
+                    ("telemetry".to_string(), tel_val),
+                ]));
+            }
+            NpcSegmentKind::Sing { text, directive } => {
+                let mood_str = directive
+                    .mood
+                    .map(|m| m.as_str())
+                    .unwrap_or(default_mood);
+                let bpm = directive.bpm.unwrap_or(default_bpm);
+                let seed_key = directive.seed_key.as_deref().unwrap_or(voice);
+                let seed = fnv1a_seed(seed_key, text);
+                let syl_words = build_syllable_words_for_melody(text);
+                let req = MelodyRequest {
+                    text,
+                    mood: mood_str,
+                    scale_override: directive.scale.as_deref(),
+                    bpm,
+                    range,
+                    authored_midi: &directive.notes_midi,
+                    seed,
+                };
+                let melody = compose_melody(&req, &syl_words);
+                let mel_val = json::parse(&melody.to_summary_json()).unwrap_or(JsonValue::Null);
+                melodies_json.push(JsonValue::Object(vec![
+                    ("segment_index".to_string(), JsonValue::Number(seg.index as f64)),
+                    ("text".to_string(), JsonValue::String(text.clone())),
+                    ("phonemes_score".to_string(), JsonValue::String(melody.to_phonemes_score())),
+                    ("melody".to_string(), mel_val.clone()),
+                ]));
+                segments_json.push(JsonValue::Object(vec![
+                    ("index".to_string(), JsonValue::Number(seg.index as f64)),
+                    ("kind".to_string(), JsonValue::String("sing".to_string())),
+                    ("text".to_string(), JsonValue::String(text.clone())),
+                    ("mood".to_string(), JsonValue::String(mood_str.to_string())),
+                    ("bpm".to_string(), JsonValue::Number(round3(bpm as f64))),
+                    ("melody".to_string(), mel_val),
+                    ("telemetry".to_string(), tel_val),
+                ]));
+            }
+            NpcSegmentKind::NonVerbal { cue, intensity } => {
+                nonverbal_count += 1;
+                segments_json.push(JsonValue::Object(vec![
+                    ("index".to_string(), JsonValue::Number(seg.index as f64)),
+                    ("kind".to_string(), JsonValue::String("nonverbal".to_string())),
+                    ("cue".to_string(), JsonValue::String(cue.as_str().to_string())),
+                    ("intensity".to_string(), JsonValue::Number(round3(*intensity as f64))),
+                    ("telemetry".to_string(), tel_val),
+                ]));
+            }
+            NpcSegmentKind::Pause { seconds } => {
+                pause_count += 1;
+                segments_json.push(JsonValue::Object(vec![
+                    ("index".to_string(), JsonValue::Number(seg.index as f64)),
+                    ("kind".to_string(), JsonValue::String("pause".to_string())),
+                    ("seconds".to_string(), JsonValue::Number(round3(*seconds as f64))),
+                    ("telemetry".to_string(), tel_val),
+                ]));
+            }
+        }
+    }
+
+    let report = JsonValue::Object(vec![
+        ("ok".to_string(), JsonValue::Bool(true)),
+        ("default_mode".to_string(), JsonValue::String("speak".to_string())),
+        ("has_singing".to_string(), JsonValue::Bool(parsed.has_singing())),
+        ("speak_count".to_string(), JsonValue::Number(parsed.speak_segment_count() as f64)),
+        ("sing_count".to_string(), JsonValue::Number(parsed.sing_segment_count() as f64)),
+        ("nonverbal_count".to_string(), JsonValue::Number(nonverbal_count as f64)),
+        ("pause_count".to_string(), JsonValue::Number(pause_count as f64)),
+        ("segments".to_string(), JsonValue::Array(segments_json)),
+        ("melodies".to_string(), JsonValue::Array(melodies_json)),
+        (
+            "warnings".to_string(),
+            JsonValue::Array(
+                parsed
+                    .warnings
+                    .iter()
+                    .map(|w| JsonValue::String(w.clone()))
+                    .collect(),
+            ),
+        ),
+    ]);
+    Ok(json::to_string_compact(&report))
+}
+
+// ============================================================================
+// Tool 10: ursula_voice_dna_extract
+// ============================================================================
+
+fn call_ursula_voice_dna_extract(args: &JsonValue) -> Result<String, ToolError> {
+    let wav_path = req_str_arg(args, "wav_path")?;
+    let out_dna_opt = opt_str_arg(args, "out_dna_path")?;
+    let name_opt = opt_str_arg(args, "name")?;
+
+    let wav_data = read_wav_all(wav_path).map_err(ToolError::Execution)?;
+    let mono = if wav_data.channels <= 1 {
+        wav_data.samples
+    } else {
+        wav_data.to_mono()
+    };
+    let label = name_opt
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            Path::new(wav_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("voice")
+                .to_string()
+        });
+
+    let t0 = Instant::now();
+    let dna =
+        extract_voice_dna_from_pcm(&label, &mono, wav_data.sample_rate).map_err(ToolError::Execution)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let dna_bytes = dna.to_bytes();
+    let sha256 = sha256_hex(&dna_bytes);
+
+    let saved = if let Some(out_path) = out_dna_opt {
+        if let Some(parent) = Path::new(out_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    ToolError::Execution(format!(
+                        "failed to create output directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        fs::write(out_path, &dna_bytes).map_err(|e| {
+            ToolError::Execution(format!("failed to write .dna file '{out_path}': {e}"))
+        })?;
+        true
+    } else {
+        false
+    };
+
+    let mut val = json::parse(&dna.to_json()).map_err(ToolError::Execution)?;
+    val.set("ok", JsonValue::Bool(true));
+    val.set("wav_path", JsonValue::String(wav_path.to_string()));
+    val.set("elapsed_ms", JsonValue::Number(round3(elapsed_ms)));
+    val.set("dna_bytes", JsonValue::Number(dna_bytes.len() as f64));
+    val.set("sha256", JsonValue::String(sha256));
+    val.set("saved", JsonValue::Bool(saved));
+    if let Some(out_path) = out_dna_opt {
+        val.set("out_dna_path", JsonValue::String(out_path.to_string()));
+    }
+    Ok(json::to_string_compact(&val))
+}
+
+// ============================================================================
+// Tool 11: ursula_speak
+// ============================================================================
+
+fn ensure_parent_dir(path: &str) -> Result<(), ToolError> {
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                ToolError::Execution(format!(
+                    "failed to create directory '{}': {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_speak_speaker_bin(
+    explicit: Option<&str>,
+    prosody_bin: &Path,
+    flow_bin: &Path,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(PathBuf::from(p));
+    }
+    for rel in [
+        "ursula_ecapa_tiny.bin",
+        "models/ursula_ecapa_tiny.bin",
+        "models/speech/ursula_ecapa_tiny.bin",
+    ] {
+        if let Some(found) = find_repo_relative(rel) {
+            return Some(found);
+        }
+    }
+    if let Some(parent) = prosody_bin.parent() {
+        let cand = parent.join("ursula_ecapa_tiny.bin");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if let Some(parent) = flow_bin.parent() {
+        let cand = parent.join("ursula_ecapa_tiny.bin");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn resolve_speak_model_path(
+    explicit: Option<&str>,
+    fallbacks: &[&str],
+    arg_name: &str,
+    label: &str,
+) -> Result<PathBuf, ToolError> {
+    if let Some(p) = explicit {
+        return Ok(PathBuf::from(p));
+    }
+    for rel in fallbacks {
+        if let Some(found) = find_repo_relative(rel) {
+            return Ok(found);
+        }
+    }
+    Err(ToolError::Execution(format!(
+        "missing {label} binary (pass '{arg_name}' or place it in models/)"
+    )))
+}
+
+fn normalize_speaker_emb(mut emb: [f32; VOICE_DNA_DIM]) -> Result<[f32; VOICE_DNA_DIM], String> {
+    let mut sq_sum = 0.0_f64;
+    for (i, &v) in emb.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(format!("non-finite speaker_emb[{i}]: {v}"));
+        }
+        sq_sum += (v as f64) * (v as f64);
+    }
+    let norm = sq_sum.sqrt();
+    if norm <= 1e-8 || !norm.is_finite() {
+        return Err("speaker_emb has zero or invalid L2 norm".to_string());
+    }
+    let inv = (1.0 / norm) as f32;
+    for v in &mut emb {
+        *v *= inv;
+    }
+    Ok(emb)
+}
+
+fn load_speaker_emb_file(path: &str) -> Result<[f32; VOICE_DNA_DIM], String> {
+    let raw = fs::read(path)
+        .map_err(|e| format!("failed to read speaker_emb '{path}': {e}"))?;
+    let is_json_ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    let first_non_ws = raw.iter().copied().find(|b| !b.is_ascii_whitespace());
+    if is_json_ext || matches!(first_non_ws, Some(b'{' | b'[')) {
+        let text = std::str::from_utf8(&raw)
+            .map_err(|e| format!("speaker_emb JSON '{path}' is invalid UTF-8: {e}"))?;
+        let val = json::parse(text)
+            .map_err(|e| format!("failed to parse speaker_emb JSON '{path}': {e}"))?;
+        let arr = if let Some(a) = val.as_array() {
+            a
+        } else if let Some(a) = val.get("embedding").and_then(JsonValue::as_array) {
+            a
+        } else if let Some(a) = val.get("speaker_emb").and_then(JsonValue::as_array) {
+            a
+        } else {
+            return Err(format!(
+                "speaker_emb JSON '{path}' must be a {VOICE_DNA_DIM}-element array or object with 'embedding'/'speaker_emb'"
+            ));
+        };
+        if arr.len() != VOICE_DNA_DIM {
+            return Err(format!(
+                "speaker_emb JSON '{path}' length mismatch: got {}, expected {VOICE_DNA_DIM}",
+                arr.len()
+            ));
+        }
+        let mut emb = [0.0_f32; VOICE_DNA_DIM];
+        for (i, item) in arr.iter().enumerate() {
+            let n = item.as_f64().ok_or_else(|| {
+                format!("speaker_emb JSON '{path}' element [{i}] is not a number")
+            })?;
+            if !n.is_finite() {
+                return Err(format!("speaker_emb JSON '{path}' element [{i}] is non-finite"));
+            }
+            emb[i] = n as f32;
+        }
+        return normalize_speaker_emb(emb);
+    }
+
+    let expected_bytes = VOICE_DNA_DIM * 4;
+    if raw.len() != expected_bytes {
+        return Err(format!(
+            "speaker_emb binary '{path}' size mismatch: got {} bytes, expected {expected_bytes} (256 x f32 LE)",
+            raw.len()
+        ));
+    }
+    let mut emb = [0.0_f32; VOICE_DNA_DIM];
+    for (i, chunk) in raw.chunks_exact(4).enumerate() {
+        emb[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    normalize_speaker_emb(emb)
+}
+
+fn save_speaker_emb_file(path: &str, emb: &[f32; VOICE_DNA_DIM]) -> Result<(), ToolError> {
+    ensure_parent_dir(path)?;
+    let is_json_ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if is_json_ext {
+        let obj = JsonValue::Object(vec![
+            ("dim".to_string(), JsonValue::Number(VOICE_DNA_DIM as f64)),
+            (
+                "embedding".to_string(),
+                JsonValue::Array(emb.iter().map(|&v| JsonValue::Number(v as f64)).collect()),
+            ),
+        ]);
+        fs::write(path, json::to_string_compact(&obj)).map_err(|e| {
+            ToolError::Execution(format!("failed to write speaker_emb JSON '{path}': {e}"))
+        })?;
+    } else {
+        let mut bytes = Vec::with_capacity(VOICE_DNA_DIM * 4);
+        for &v in emb {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        fs::write(path, &bytes).map_err(|e| {
+            ToolError::Execution(format!("failed to write speaker_emb binary '{path}': {e}"))
+        })?;
+    }
+    Ok(())
+}
+
+fn compute_peak_and_rms_db(samples: &[f32]) -> (f32, f32) {
+    if samples.is_empty() {
+        return (0.0, -120.0);
+    }
+    let mut peak = 0.0_f32;
+    let mut sq_sum = 0.0_f64;
+    for &s in samples {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        sq_sum += (s as f64) * (s as f64);
+    }
+    let rms = (sq_sum / samples.len() as f64).sqrt();
+    let rms_db = if rms > 1e-6 {
+        (20.0 * rms.log10()) as f32
+    } else {
+        -120.0
+    };
+    (peak, rms_db)
+}
+
+/// Pure in-process implementation of `ursula_speak` that never writes to `stdout`
+/// (avoiding any JSON-RPC stdio framing corruption inside MCP mode).
+fn call_ursula_speak(args: &JsonValue) -> Result<String, ToolError> {
+    let text = req_str_arg(args, "text")?;
+    let out_wav = req_str_arg(args, "out_wav")?;
+    let sounds_csv_opt = opt_str_arg(args, "sounds_csv")?;
+    let ref_wav_opt = opt_str_arg(args, "ref_wav")?;
+    let speaker_emb_opt = opt_str_arg(args, "speaker_emb")?;
+    let save_speaker_emb_opt = opt_str_arg(args, "save_speaker_emb")?;
+    let speaker_bin_opt = opt_str_arg(args, "speaker_bin")?;
+    let prosody_bin_opt = opt_str_arg(args, "prosody_bin")?;
+    let flow_bin_opt = opt_str_arg(args, "flow_bin")?;
+    let vocoder_bin_opt = opt_str_arg(args, "vocoder_bin")?;
+
+    let raw_rate = opt_f32_arg(args, "speaking_rate")?.unwrap_or(1.0);
+    if !raw_rate.is_finite() || raw_rate <= 0.0 {
+        return Err(ToolError::InvalidParams(format!(
+            "Invalid params: 'speaking_rate' must be a finite number > 0.0, got {raw_rate}"
+        )));
+    }
+    let speaking_rate = raw_rate.clamp(0.5, 2.0);
+
+    let ode_steps = opt_usize_arg(args, "ode_steps")?.unwrap_or(8);
+    if ode_steps == 0 {
+        return Err(ToolError::InvalidParams(
+            "Invalid params: 'ode_steps' must be >= 1".to_string(),
+        ));
+    }
+
+    let solver_raw = opt_str_arg(args, "solver")?.unwrap_or("euler");
+    let (solver, solver_name) = match solver_raw.to_ascii_lowercase().as_str() {
+        "euler" => (OdeSolver::Euler, "euler"),
+        "rk2" => (OdeSolver::Rk2, "rk2"),
+        other => {
+            return Err(ToolError::InvalidParams(format!(
+                "Invalid params: 'solver' must be 'euler' or 'rk2', got '{other}'"
+            )));
+        }
+    };
+
+    let emotion_raw = opt_str_arg(args, "emotion")?.unwrap_or("neutral");
+    let emotion_vec = emotion_to_vec(emotion_raw).map_err(ToolError::InvalidParams)?;
+    let emotion = emotion_raw.trim().to_ascii_lowercase();
+
+    let cfg_scale = opt_f32_arg(args, "cfg_scale")?.unwrap_or(1.0);
+    if !cfg_scale.is_finite() || cfg_scale <= 0.0 {
+        return Err(ToolError::InvalidParams(format!(
+            "Invalid params: 'cfg_scale' must be a finite number > 0.0, got {cfg_scale}"
+        )));
+    }
+
+    let seed = opt_u64_arg(args, "seed")?.unwrap_or(42);
+    let flags_u64 = opt_u64_arg(args, "flags")?.unwrap_or(0);
+    let flags = u32::try_from(flags_u64).map_err(|_| {
+        ToolError::InvalidParams(format!(
+            "Invalid params: 'flags' ({flags_u64}) exceeds u32::MAX"
+        ))
+    })?;
+
+    let t_total = Instant::now();
+    let prosody_path = resolve_speak_model_path(
+        prosody_bin_opt,
+        &[
+            "models/ursula_voxspk01.bin",
+            "models/speech/ursula_voxspk01.bin",
+        ],
+        "prosody_bin",
+        "VOXSPK01 prosody",
+    )?;
+    let flow_path = resolve_speak_model_path(
+        flow_bin_opt,
+        &[
+            "models/ursula_spkflow1.bin",
+            "models/speech/ursula_spkflow1.bin",
+        ],
+        "flow_bin",
+        "SPKFLOW1 flow",
+    )?;
+    let vocoder_path = resolve_vocoder_path(vocoder_bin_opt, None)?;
+
+    let prosody_model =
+        Voxspk01ModelFile::from_path(&prosody_path).map_err(ToolError::Execution)?;
+    let flow_model = SpeechFlow128ModelFile::from_path(&flow_path).map_err(ToolError::Execution)?;
+    let vocoder_model = VoxVocosModel::from_file(&vocoder_path).map_err(ToolError::Execution)?;
+
+    if flow_model.header.sample_rate as usize != vocoder_model.header.sample_rate
+        || flow_model.header.hop_length as usize != vocoder_model.header.hop_length
+        || flow_model.header.n_mels as usize != vocoder_model.header.n_mels
+    {
+        return Err(ToolError::Execution(format!(
+            "flow/vocoder mismatch: SPKFLOW1(sr={}, hop={}, mels={}) vs VOXVOC(sr={}, hop={}, mels={})",
+            flow_model.header.sample_rate,
+            flow_model.header.hop_length,
+            flow_model.header.n_mels,
+            vocoder_model.header.sample_rate,
+            vocoder_model.header.hop_length,
+            vocoder_model.header.n_mels,
+        )));
+    }
+
+    // 1. Speaker embedding resolution (precomputed file > ref_wav via URSSPK01 > default).
+    let t_c1 = Instant::now();
+    let mut detected_ref_f0_hz: Option<f32> = None;
+    let speaker_emb: [f32; VOICE_DNA_DIM] = if let Some(emb_path) = speaker_emb_opt {
+        load_speaker_emb_file(emb_path).map_err(ToolError::Execution)?
+    } else if let Some(ref_path) = ref_wav_opt {
+        let spk_path = resolve_speak_speaker_bin(speaker_bin_opt, &prosody_path, &flow_path)
+            .ok_or_else(|| {
+                ToolError::Execution(
+                    "missing URSSPK01 speaker encoder binary (pass 'speaker_bin' or place ursula_ecapa_tiny.bin in models/)".to_string(),
+                )
+            })?;
+        let spk_model = Ursspk01ModelFile::from_path(&spk_path).map_err(ToolError::Execution)?;
+        let wav = read_wav_all(ref_path).map_err(ToolError::Execution)?;
+        let mono = wav.to_mono();
+        detected_ref_f0_hz = estimate_median_f0_hz(&mono, wav.sample_rate);
+        let (mel_80, n_ref_frames) =
+            extract_mel_80_48k(&mono, wav.sample_rate).map_err(ToolError::Execution)?;
+        spk_model
+            .infer_embedding(&mel_80, n_ref_frames)
+            .map_err(ToolError::Execution)?
+    } else {
+        default_speaker_embedding()
+    };
+    if let Some(save_path) = save_speaker_emb_opt {
+        save_speaker_emb_file(save_path, &speaker_emb)?;
+    }
+    let c1_ms = t_c1.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. Prosody inference (VOXSPK01).
+    let t_c3 = Instant::now();
+    let sentence_kind_id = infer_sentence_kind_id(text, &emotion);
+    let (phoneme_ids, stress_ids) = text_to_spk_tokens(text);
+    let n_phones = phoneme_ids.len();
+    let prosody_out = prosody_model
+        .infer_phrase(
+            &phoneme_ids,
+            &stress_ids,
+            sentence_kind_id,
+            &emotion_vec,
+            &speaker_emb,
+        )
+        .map_err(ToolError::Execution)?;
+    let expanded = expand_prosody_to_frames(
+        &phoneme_ids,
+        &stress_ids,
+        &prosody_out,
+        speaking_rate,
+        None,
+    );
+    let c3_ms = t_c3.elapsed().as_secs_f64() * 1000.0;
+
+    // 3. Flow sampling (SPKFLOW1).
+    let t_flow = Instant::now();
+    let mel = flow_model
+        .sample_sway(
+            &expanded.frame_ph,
+            &expanded.frame_st,
+            &speaker_emb,
+            &expanded.f0_hz,
+            &expanded.vuv,
+            &expanded.energy,
+            ode_steps,
+            solver,
+            SPKFLOW1_DEFAULT_SWAY_COEF,
+            seed,
+            cfg_scale,
+        )
+        .map_err(ToolError::Execution)?;
+    let flow_ms = t_flow.elapsed().as_secs_f64() * 1000.0;
+
+    // 4. Vocoder synthesis (VOXVOC01/VOXVOC02).
+    let t_voc = Instant::now();
+    let mut pcm = vocoder_model
+        .synthesize_with_physics_options(
+            &mel,
+            &expanded.f0_hz,
+            expanded.n_frames,
+            VocoderCarrierMode::ModelDefault,
+            flags,
+        )
+        .map_err(ToolError::Execution)?;
+    let vocoder_ms = t_voc.elapsed().as_secs_f64() * 1000.0;
+
+    let (raw_peak, _) = compute_peak_and_rms_db(&pcm);
+    if raw_peak > 0.99 && raw_peak.is_finite() {
+        let gain = 0.99 / raw_peak;
+        for s in &mut pcm {
+            *s *= gain;
+        }
+    }
+    let (peak, rms_db) = compute_peak_and_rms_db(&pcm);
+
+    ensure_parent_dir(out_wav)?;
+    write_wav_mono_format(
+        out_wav,
+        &pcm,
+        vocoder_model.header.sample_rate as u32,
+        WavFormat::Pcm16,
+    )
+    .map_err(ToolError::Execution)?;
+
+    if let Some(csv_path) = sounds_csv_opt {
+        ensure_parent_dir(csv_path)?;
+        let csv_text = format_sounds_csv(&expanded.segments);
+        fs::write(csv_path, csv_text).map_err(|e| {
+            ToolError::Execution(format!("failed to write sounds CSV '{csv_path}': {e}"))
+        })?;
+    }
+
+    let synth_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    let duration_s = (expanded.n_frames as f64) * SPEAK_FRAME_DT_S;
+    let rtf = (synth_ms / 1000.0) / duration_s.max(1e-6);
+
+    let report = JsonValue::Object(vec![
+        ("ok".to_string(), JsonValue::Bool(true)),
+        ("out_wav".to_string(), JsonValue::String(out_wav.to_string())),
+        (
+            "sounds_csv".to_string(),
+            sounds_csv_opt
+                .map(|s| JsonValue::String(s.to_string()))
+                .unwrap_or(JsonValue::Null),
+        ),
+        ("text".to_string(), JsonValue::String(text.to_string())),
+        (
+            "speaking_rate".to_string(),
+            JsonValue::Number(round4(speaking_rate)),
+        ),
+        ("ode_steps".to_string(), JsonValue::Number(ode_steps as f64)),
+        (
+            "solver".to_string(),
+            JsonValue::String(solver_name.to_string()),
+        ),
+        ("emotion".to_string(), JsonValue::String(emotion)),
+        ("cfg_scale".to_string(), JsonValue::Number(round4(cfg_scale))),
+        ("seed".to_string(), JsonValue::Number(seed as f64)),
+        ("flags".to_string(), JsonValue::Number(flags as f64)),
+        (
+            "duration_s".to_string(),
+            JsonValue::Number(round3(duration_s)),
+        ),
+        (
+            "n_frames".to_string(),
+            JsonValue::Number(expanded.n_frames as f64),
+        ),
+        ("n_phones".to_string(), JsonValue::Number(n_phones as f64)),
+        ("synth_ms".to_string(), JsonValue::Number(round3(synth_ms))),
+        ("rtf".to_string(), JsonValue::Number(round3(rtf))),
+        ("c1_ms".to_string(), JsonValue::Number(round3(c1_ms))),
+        ("c3_ms".to_string(), JsonValue::Number(round3(c3_ms))),
+        ("flow_ms".to_string(), JsonValue::Number(round3(flow_ms))),
+        (
+            "vocoder_ms".to_string(),
+            JsonValue::Number(round3(vocoder_ms)),
+        ),
+        ("peak".to_string(), JsonValue::Number(round3(peak as f64))),
+        (
+            "rms_db".to_string(),
+            JsonValue::Number(round3(rms_db as f64)),
+        ),
+        (
+            "ref_f0_hz".to_string(),
+            detected_ref_f0_hz
+                .map(|f| JsonValue::Number(round3(f as f64)))
+                .unwrap_or(JsonValue::Null),
+        ),
+        (
+            "save_speaker_emb".to_string(),
+            save_speaker_emb_opt
+                .map(|s| JsonValue::String(s.to_string()))
+                .unwrap_or(JsonValue::Null),
+        ),
+    ]);
+    Ok(json::to_string_compact(&report))
+}
+
+// ============================================================================
 // Self-Probe Unit Tests
 // ============================================================================
 
@@ -2417,14 +3328,14 @@ mod tests {
             Some(0)
         );
 
-        // 4. tools/list -> all 8 tools with complete inputSchema
+        // 4. tools/list -> all 11 tools with complete inputSchema
         let list_resp = call_and_parse(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
         let tools = list_resp
             .get("result")
             .and_then(|r| r.get("tools"))
             .and_then(JsonValue::as_array)
             .expect("tools array");
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 11);
 
         let expected = [
             "ursula_presets",
@@ -2435,6 +3346,9 @@ mod tests {
             "ursula_play_note",
             "ursula_bench",
             "ursula_svc",
+            "ursula_npc_parse",
+            "ursula_voice_dna_extract",
+            "ursula_speak",
         ];
         for name in expected {
             let tool = tools
@@ -2632,6 +3546,105 @@ mod tests {
     }
 
     #[test]
+    fn test_npc_parse_and_voice_dna_extract_tools() {
+        // 1. Live ursula_npc_parse (default speak + explicit ♪ sing + [sigh])
+        let npc_req = JsonValue::Object(vec![
+            ("jsonrpc".to_string(), JsonValue::String("2.0".to_string())),
+            ("id".to_string(), JsonValue::Number(41.0)),
+            ("method".to_string(), JsonValue::String("tools/call".to_string())),
+            (
+                "params".to_string(),
+                JsonValue::Object(vec![
+                    ("name".to_string(), JsonValue::String("ursula_npc_parse".to_string())),
+                    (
+                        "arguments".to_string(),
+                        JsonValue::Object(vec![
+                            (
+                                "script".to_string(),
+                                JsonValue::String(
+                                    "Pour me another! [sigh] ♪[mood=tavern bpm=96] Oh the ale is warm ♪"
+                                        .to_string(),
+                                ),
+                            ),
+                            ("voice".to_string(), JsonValue::String("kevin".to_string())),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let npc_resp = call_and_parse(&json::to_string_compact(&npc_req));
+        let (npc_json, is_err) = extract_tool_payload(&npc_resp);
+        assert!(!is_err, "ursula_npc_parse failed: {npc_json:?}");
+        assert_eq!(npc_json.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(npc_json.get("has_singing").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(npc_json.get("speak_count").and_then(JsonValue::as_u64), Some(1));
+        assert_eq!(npc_json.get("sing_count").and_then(JsonValue::as_u64), Some(1));
+        assert_eq!(npc_json.get("nonverbal_count").and_then(JsonValue::as_u64), Some(1));
+        let melodies = npc_json
+            .get("melodies")
+            .and_then(JsonValue::as_array)
+            .expect("melodies array");
+        assert_eq!(melodies.len(), 1);
+        assert!(melodies[0]
+            .get("phonemes_score")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| !s.is_empty()));
+
+        // 2. Live ursula_voice_dna_extract + save .dna + verify roundtrip
+        let wav_path = tmp_file("dna_probe", "wav");
+        let dna_path = tmp_file("dna_probe", "dna");
+        let sr = 48_000u32;
+        let samples: Vec<f32> = (0..sr as usize)
+            .map(|i| {
+                let t = (i as f32) / (sr as f32);
+                0.35 * (TAU * 220.0 * t).sin() + 0.15 * (TAU * 440.0 * t).sin()
+            })
+            .collect();
+        write_wav_mono(&wav_path, &samples, sr).expect("write dna test wav");
+
+        let dna_req = JsonValue::Object(vec![
+            ("jsonrpc".to_string(), JsonValue::String("2.0".to_string())),
+            ("id".to_string(), JsonValue::Number(42.0)),
+            ("method".to_string(), JsonValue::String("tools/call".to_string())),
+            (
+                "params".to_string(),
+                JsonValue::Object(vec![
+                    (
+                        "name".to_string(),
+                        JsonValue::String("ursula_voice_dna_extract".to_string()),
+                    ),
+                    (
+                        "arguments".to_string(),
+                        JsonValue::Object(vec![
+                            (
+                                "wav_path".to_string(),
+                                JsonValue::String(wav_path.display().to_string()),
+                            ),
+                            (
+                                "out_dna_path".to_string(),
+                                JsonValue::String(dna_path.display().to_string()),
+                            ),
+                            ("name".to_string(), JsonValue::String("mcp_a3".to_string())),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let dna_resp = call_and_parse(&json::to_string_compact(&dna_req));
+        let (dna_json, is_err) = extract_tool_payload(&dna_resp);
+        assert!(!is_err, "ursula_voice_dna_extract failed: {dna_json:?}");
+        assert_eq!(dna_json.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(dna_json.get("saved").and_then(JsonValue::as_bool), Some(true));
+        let raw_dna = fs::read(&dna_path).expect("read saved .dna");
+        let parsed_dna =
+            crate::voice_dna::VoiceDNA::from_bytes(&raw_dna).expect("verify URSDNA1");
+        assert_eq!(parsed_dna.name, "mcp_a3");
+
+        let _ = fs::remove_file(&wav_path);
+        let _ = fs::remove_file(&dna_path);
+    }
+
+    #[test]
     fn test_error_codes_and_stdio_loop_robustness() {
         // 1. Malformed JSON -> -32700
         let bad_json = call_and_parse("{not valid json");
@@ -2743,5 +3756,147 @@ mod tests {
         let r1 = json::parse(lines[1]).expect("line 1 valid JSON");
         assert_eq!(r1.get("id").and_then(JsonValue::as_i64), Some(99));
         assert!(r1.get("result").is_some());
+    }
+
+    #[test]
+    fn test_studio_glass_gold_default_model_resolution() {
+        let flow_synthv = resolve_flow_path(None, None, 0).expect("SynthV default flow must resolve");
+        let flow_name = flow_synthv
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if find_repo_relative(DEFAULT_FLOW_REFLOW_GOLD_REL_PATH).is_some() {
+            assert_eq!(flow_name, "ursula_flow2_reflow_gold.bin");
+        }
+
+        let flow_human = resolve_flow_path(None, None, 10).expect("Human default flow must resolve");
+        let human_name = flow_human
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if find_repo_relative(DEFAULT_FLOW_22_REL_PATH).is_some() {
+            assert_eq!(human_name, "ursula_flow2_22.bin");
+        }
+
+        let flow_suno = resolve_flow_path(None, None, 22).expect("Suno default flow must resolve");
+        let suno_name = flow_suno
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if find_repo_relative(DEFAULT_FLOW_29_REL_PATH).is_some() {
+            assert_eq!(suno_name, "ursula_flow2_29.bin");
+        }
+
+        let voc = resolve_vocoder_path(None, None).expect("Default vocoder must resolve");
+        let voc_name = voc.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if find_repo_relative(DEFAULT_VOCODER_CLEAN_GAN_REL_PATH).is_some() {
+            assert_eq!(voc_name, "ursula_voxvoc03_80_clean_gan_48k.bin");
+        }
+    }
+
+    #[test]
+    fn test_ursula_speak_schema_validation_and_speaker_emb_io() {
+        // 1. Verify tools/list advertises ursula_speak with full schema.
+        let list_resp = call_and_parse(r#"{"jsonrpc":"2.0","id":50,"method":"tools/list"}"#);
+        let tools = list_resp
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(JsonValue::as_array)
+            .expect("tools array");
+        let speak = tools
+            .iter()
+            .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("ursula_speak"))
+            .expect("missing ursula_speak tool");
+        let schema = speak.get("inputSchema").expect("ursula_speak inputSchema");
+        assert_eq!(
+            schema.get("additionalProperties").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        let req: Vec<&str> = schema
+            .get("required")
+            .and_then(JsonValue::as_array)
+            .expect("ursula_speak required array")
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect();
+        assert_eq!(req, vec!["text", "out_wav"]);
+        let props = schema
+            .get("properties")
+            .and_then(JsonValue::as_object)
+            .expect("ursula_speak properties");
+        for key in [
+            "text",
+            "out_wav",
+            "sounds_csv",
+            "ref_wav",
+            "speaker_emb",
+            "save_speaker_emb",
+            "speaker_bin",
+            "prosody_bin",
+            "flow_bin",
+            "vocoder_bin",
+            "speaking_rate",
+            "ode_steps",
+            "solver",
+            "emotion",
+            "cfg_scale",
+            "seed",
+            "flags",
+        ] {
+            assert!(
+                props.iter().any(|(k, _)| k == key),
+                "ursula_speak schema missing property '{key}'"
+            );
+        }
+
+        // 2. Missing required args & invalid numeric/enum params return structured -32602.
+        for req_line in [
+            r#"{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"ursula_speak","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"ursula_speak","arguments":{"text":"Hello"}}}"#,
+            r#"{"jsonrpc":"2.0","id":53,"method":"tools/call","params":{"name":"ursula_speak","arguments":{"out_wav":"out.wav"}}}"#,
+            r#"{"jsonrpc":"2.0","id":54,"method":"tools/call","params":{"name":"ursula_speak","arguments":{"text":"Hello","out_wav":"out.wav","ode_steps":0}}}"#,
+            r#"{"jsonrpc":"2.0","id":55,"method":"tools/call","params":{"name":"ursula_speak","arguments":{"text":"Hello","out_wav":"out.wav","solver":"adams"}}}"#,
+            r#"{"jsonrpc":"2.0","id":56,"method":"tools/call","params":{"name":"ursula_speak","arguments":{"text":"Hello","out_wav":"out.wav","emotion":"ecstatic"}}}"#,
+            r#"{"jsonrpc":"2.0","id":57,"method":"tools/call","params":{"name":"ursula_speak","arguments":{"text":"Hello","out_wav":"out.wav","cfg_scale":0.0}}}"#,
+            r#"{"jsonrpc":"2.0","id":58,"method":"tools/call","params":{"name":"ursula_speak","arguments":{"text":"Hello","out_wav":"out.wav","speaking_rate":-1.0}}}"#,
+        ] {
+            let r = call_and_parse(req_line);
+            assert_eq!(
+                r.get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(JsonValue::as_i64),
+                Some(-32602),
+                "expected -32602 for {req_line}, got {r:?}"
+            );
+        }
+
+        // 3. Missing model files return structured MCP tool error (isError: true, zero panic).
+        let missing = call_and_parse(
+            r#"{"jsonrpc":"2.0","id":59,"method":"tools/call","params":{"name":"ursula_speak","arguments":{"text":"Hello world.","out_wav":"/tmp/ursula_speak_never.wav","prosody_bin":"/nonexistent/p.bin","flow_bin":"/nonexistent/f.bin","vocoder_bin":"/nonexistent/v.bin"}}}"#,
+        );
+        let (err_json, is_err) = extract_tool_payload(&missing);
+        assert!(is_err, "missing model files must return isError=true");
+        assert_eq!(err_json.get("ok").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(
+            err_json.get("tool").and_then(JsonValue::as_str),
+            Some("ursula_speak")
+        );
+
+        // 4. Precomputed speaker_emb roundtrip for both .emb (f32 LE) and .json formats.
+        let emb_bin_path = tmp_file("spk_emb", "emb");
+        let emb_json_path = tmp_file("spk_emb", "json");
+        let orig = default_speaker_embedding();
+        save_speaker_emb_file(emb_bin_path.to_str().unwrap(), &orig).expect("save .emb");
+        save_speaker_emb_file(emb_json_path.to_str().unwrap(), &orig).expect("save .json");
+        let loaded_bin =
+            load_speaker_emb_file(emb_bin_path.to_str().unwrap()).expect("load .emb");
+        let loaded_json =
+            load_speaker_emb_file(emb_json_path.to_str().unwrap()).expect("load .json");
+        for i in 0..VOICE_DNA_DIM {
+            assert!((loaded_bin[i] - orig[i]).abs() < 1e-6);
+            assert!((loaded_json[i] - orig[i]).abs() < 1e-6);
+        }
+        let _ = fs::remove_file(&emb_bin_path);
+        let _ = fs::remove_file(&emb_json_path);
     }
 }
