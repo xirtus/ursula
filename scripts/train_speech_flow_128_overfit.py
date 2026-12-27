@@ -397,9 +397,16 @@ class SpeechFlow128Conformer(nn.Module):
         energy: torch.Tensor,
         valid_mask: torch.Tensor,
         sway_coef: float = DEFAULT_SWAY_COEF,
-        cfg_dropout: float = 0.0,
+        cfg_dropout: float = 0.1,
+        meanflow_weight: float = 0.0,
+        meanflow_dt: float = 0.5,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        """Rectified Flow Matching velocity loss (`x_t = (1-t)*x_0 + t*x_1`, `v_tgt = x_1 - x_0`)."""
+        """Rectified Flow Matching velocity loss with optional 2-step MeanFlow/midpoint straightening.
+
+        Matches `x_t = (1-t)*x_0 + t*x_1`, `v_tgt = x_1 - x_0`. When `meanflow_weight > 0`,
+        adds a detached 2nd-order midpoint average-velocity teacher `0.5 * (v_tgt + v_mid)`
+        over `[t, min(1, t + meanflow_dt)]` with zero extra parameters (100% SPKFLOW1 compatible).
+        """
         B = mel_raw.shape[0]
         x1 = self.normalize_mel(mel_raw.float())
         x0 = torch.randn_like(x1)
@@ -421,11 +428,31 @@ class SpeechFlow128Conformer(nn.Module):
         v_l1 = ((v_pred - v_tgt).abs() * m).sum() / denom
         x1_l1 = ((x1_hat - x1).abs() * m).sum() / denom
         total = v_mse + 0.25 * v_l1 + 0.25 * x1_l1
+
+        mf_mse = torch.zeros((), device=x1.device, dtype=torch.float32)
+        if float(meanflow_weight) > 0.0:
+            with torch.no_grad():
+                dt = torch.clamp(1.0 - t, min=0.0, max=float(meanflow_dt))
+                t_mid = torch.clamp(t + 0.5 * dt, max=1.0)
+                dt3 = dt.view(B, 1, 1)
+                cond_det = cond.detach()
+                v_init = self.predict_velocity(
+                    x_t.detach(), t, cond_det, valid_mask=valid_mask
+                ).float()
+                x_mid = x_t.detach() + (0.5 * dt3) * v_init
+                v_mid = self.predict_velocity(
+                    x_mid, t_mid, cond_det, valid_mask=valid_mask
+                ).float()
+                u_tgt = 0.5 * (v_tgt + v_mid)
+            mf_mse = ((v_pred - u_tgt).square() * m).sum() / denom
+            total = total + float(meanflow_weight) * mf_mse
+
         return total, {
             "total": float(total.detach().item()),
             "v_mse": float(v_mse.detach().item()),
             "v_l1": float(v_l1.detach().item()),
             "x1_l1": float(x1_l1.detach().item()),
+            "mf_mse": float(mf_mse.detach().item()),
         }
 
     def _predict_velocity_cfg(
@@ -434,12 +461,17 @@ class SpeechFlow128Conformer(nn.Module):
         t: torch.Tensor,
         cond_seq: torch.Tensor,
         cfg_scale: float = 1.0,
+        valid_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Predict velocity with optional Classifier-Free Guidance (`cfg_scale != 1.0`)."""
-        v_c = self.predict_velocity(x_t, t, cond_seq).float()
+        """Predict velocity with optional batched Classifier-Free Guidance (`cfg_scale != 1.0`)."""
         if abs(float(cfg_scale) - 1.0) <= 1e-6:
-            return v_c
-        v_u = self.predict_velocity(x_t, t, torch.zeros_like(cond_seq)).float()
+            return self.predict_velocity(x_t, t, cond_seq, valid_mask=valid_mask).float()
+        x_cat = torch.cat([x_t, x_t], dim=0)
+        t_cat = torch.cat([t, t], dim=0)
+        c_cat = torch.cat([cond_seq, torch.zeros_like(cond_seq)], dim=0)
+        m_cat = torch.cat([valid_mask, valid_mask], dim=0) if valid_mask is not None else None
+        v_cat = self.predict_velocity(x_cat, t_cat, c_cat, valid_mask=m_cat).float()
+        v_c, v_u = v_cat.chunk(2, dim=0)
         return v_u + float(cfg_scale) * (v_c - v_u)
 
     @torch.no_grad()
@@ -457,21 +489,26 @@ class SpeechFlow128Conformer(nn.Module):
         seed: int = 1234,
         cfg_scale: float = 1.0,
     ) -> torch.Tensor:
-        """Synthesize unnormalized 128-mel `[B, 128, T]` via Sway-sampled Euler or RK2 ODE."""
+        """Synthesize unnormalized 128-mel `[B, 128, T]` via Euler, Midpoint/RK2, or 2-step MeanFlow ODE."""
         B, T = frame_ph.shape
         device = frame_ph.device
         cond = self.build_cond(frame_ph, frame_st, speaker_emb, f0_hz, vuv, energy)
         g = torch.Generator(device=device)
         g.manual_seed(int(seed))
         x = torch.randn((B, self.n_mels, T), generator=g, device=device, dtype=torch.float32)
-        t_grid = build_sway_time_grid(steps=steps, sway_coef=sway_coef)
+        if solver == "meanflow_2step":
+            # Uniform 2-step average-velocity Euler (exact 2 NFE; honors caller's steps if != 2).
+            t_grid = np.linspace(0.0, 1.0, int(steps) + 1, dtype=np.float32)
+        else:
+            t_grid = build_sway_time_grid(steps=steps, sway_coef=sway_coef)
+        use_midpoint = solver in ("rk2", "midpoint")
         for k in range(int(steps)):
             t0 = float(t_grid[k])
             t1 = float(t_grid[k + 1])
             dt = t1 - t0
             t0_t = torch.full((B,), t0, device=device, dtype=torch.float32)
             v1 = self._predict_velocity_cfg(x, t0_t, cond, cfg_scale=cfg_scale)
-            if solver == "rk2":
+            if use_midpoint:
                 tm_t = torch.full((B,), 0.5 * (t0 + t1), device=device, dtype=torch.float32)
                 x_mid = x + (0.5 * dt) * v1
                 v2 = self._predict_velocity_cfg(x_mid, tm_t, cond, cfg_scale=cfg_scale)
@@ -928,20 +965,390 @@ def _safe_frame_cosine(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.mean(num[valid] / den[valid]))
 
 
-def _load_optional_vocoder(vocoder_bin: str, device: torch.device, n_mels: int = N_MELS_128):
-    if not vocoder_bin:
-        return None
-    vp = Path(vocoder_bin)
-    if not vp.is_file():
-        raise FileNotFoundError(f"Vocoder binary not found: {vp}")
-    from train_voxvoc03_128_gan import load_voxvoc02_bin  # noqa: E402
+# ---------------------------------------------------------------------------
+# Real 128-Mel Vocoding: VOXVOC03 / CausalWavehax128-iSTFT / Fast Griffin-Lim
+# ---------------------------------------------------------------------------
+def _istft_matching_mel(
+    spec: torch.Tensor,
+    window: torch.Tensor,
+    n_fft: int,
+    hop_length: int,
+    target_len: int,
+) -> torch.Tensor:
+    """Invert `[B, n_fft//2+1, T]` complex STFT using the exact periodic-Hann framing of `MelSpectrogramTorch`."""
+    B, _, T = spec.shape
+    stft_pad = (n_fft - hop_length) // 2
+    pad_len = (T - 1) * hop_length + n_fft
+    frames = torch.fft.irfft(spec, n=n_fft, dim=1) * window.view(1, n_fft, 1)
+    y = F.fold(
+        frames,
+        output_size=(1, pad_len),
+        kernel_size=(1, n_fft),
+        stride=(1, hop_length),
+    ).squeeze(1).squeeze(1)
+    win_sq = window.square().view(1, n_fft, 1).expand(B, n_fft, T)
+    wsum = F.fold(
+        win_sq,
+        output_size=(1, pad_len),
+        kernel_size=(1, n_fft),
+        stride=(1, hop_length),
+    ).squeeze(1).squeeze(1)
+    y = y / wsum.clamp(min=1e-6)
+    y = y[:, stft_pad : stft_pad + target_len]
+    if y.shape[1] < target_len:
+        y = F.pad(y, (0, target_len - y.shape[1]))
+    return y
 
-    voc = load_voxvoc02_bin(vp).to(device).eval()
-    if int(voc.n_mels) != int(n_mels):
-        raise ValueError(
-            f"Vocoder binary {vp} has n_mels={voc.n_mels}, expected {n_mels}!"
+
+class Mel128GriffinLimVocoder(nn.Module):
+    """Exact 128-mel HTK Slaney KL-NMF magnitude inversion + Fast Griffin-Lim fallback baseline."""
+
+    backend_name = "griffin_lim_128_fgl"
+
+    def __init__(
+        self,
+        n_mels: int = N_MELS_128,
+        sr: int = SAMPLE_RATE,
+        hop_length: int = HOP_LENGTH,
+        n_fft: int = 2048,
+        nmf_iters: int = 24,
+        gl_iters: int = 48,
+        momentum: float = 0.99,
+    ) -> None:
+        super().__init__()
+        self.n_mels = int(n_mels)
+        self.sr = int(sr)
+        self.hop_length = int(hop_length)
+        self.n_fft = int(n_fft)
+        self.stft_pad = (self.n_fft - self.hop_length) // 2
+        self.nmf_iters = max(1, int(nmf_iters))
+        self.gl_iters = max(1, int(gl_iters))
+        self.momentum = float(momentum)
+
+        mel_ref = MelSpectrogramTorch(n_mels=self.n_mels, sr=self.sr, n_fft=self.n_fft, hop_length=self.hop_length)
+        fb = mel_ref.mel_basis.clone()  # [128, 1025]
+        self.register_buffer("mel_basis", fb, persistent=False)
+        self.register_buffer("fb_col_sum", fb.sum(dim=0, keepdim=True).transpose(0, 1).clamp(min=1e-6), persistent=False)
+        self.register_buffer("window", mel_ref.window.clone(), persistent=False)
+
+    def _invert_mel_mag(self, log_mel: torch.Tensor) -> torch.Tensor:
+        """Nonnegative multiplicative KL divergence update inverting `M @ mag ~= exp(log_mel)`."""
+        target = torch.exp(log_mel.float().clamp(min=-12.0, max=8.0))  # [B, M, T]
+        M = self.mel_basis.float()  # [M, F]
+        Mt = M.transpose(0, 1)  # [F, M]
+        denom = self.fb_col_sum.float().unsqueeze(0)  # [1, F, 1]
+        # Positive initialization from back-projection keeps frequencies outside the filterbank damped cleanly.
+        mag = torch.matmul(Mt, target).clamp(min=1e-6)
+        for _ in range(self.nmf_iters):
+            est = torch.matmul(M, mag).clamp(min=1e-8)
+            ratio = target / est
+            mag = mag * (torch.matmul(Mt, ratio) / denom)
+            mag = mag.clamp(min=1e-7)
+        return mag
+
+    @torch.no_grad()
+    def forward(self, log_mel: torch.Tensor, f0_hz: Optional[torch.Tensor] = None, seed: int = 1234) -> torch.Tensor:
+        del f0_hz
+        B, _, T = log_mel.shape
+        device = log_mel.device
+        mag = self._invert_mel_mag(log_mel)  # [B, F, T]
+        g = torch.Generator(device=device)
+        g.manual_seed(int(seed))
+        angles = torch.exp(1j * (2.0 * math.pi * torch.rand(mag.shape, generator=g, device=device, dtype=torch.float32)))
+        spec = mag.to(torch.complex64) * angles
+        prev_spec: Optional[torch.Tensor] = None
+        target_len = T * self.hop_length
+        win = self.window.float()
+        alpha = self.momentum
+
+        for _ in range(self.gl_iters):
+            wav = _istft_matching_mel(spec, win, self.n_fft, self.hop_length, target_len)
+            pad_mode = "reflect" if wav.shape[1] > self.stft_pad else "constant"
+            y_pad = F.pad(wav, (self.stft_pad, self.stft_pad), mode=pad_mode)
+            re_spec = torch.stft(
+                y_pad,
+                n_fft=self.n_fft,
+                hop_length=self.hop_length,
+                win_length=self.n_fft,
+                window=win,
+                center=False,
+                return_complex=True,
+            )[:, :, :T]
+            if prev_spec is not None and alpha > 0.0:
+                guided = re_spec + alpha * (re_spec - prev_spec)
+            else:
+                guided = re_spec
+            prev_spec = re_spec
+            phase = guided / guided.abs().clamp(min=1e-8)
+            spec = mag.to(torch.complex64) * phase
+
+        wav = _istft_matching_mel(spec, win, self.n_fft, self.hop_length, target_len)
+        return wav.clamp(-1.0, 1.0)
+
+
+class _CausalConvNeXtBlock1d(nn.Module):
+    """Strictly left-padded causal ConvNeXt block matching the CausalWavehax streaming contract."""
+
+    def __init__(self, dim: int = 256, kernel_size: int = 7, dilation: int = 1, mult: int = 3) -> None:
+        super().__init__()
+        self.left_pad = (int(kernel_size) - 1) * int(dilation)
+        self.dw = nn.Conv1d(dim, dim, kernel_size=kernel_size, dilation=dilation, groups=dim)
+        self.norm = nn.LayerNorm(dim, eps=1e-5)
+        self.pw1 = nn.Linear(dim, dim * mult)
+        self.pw2 = nn.Linear(dim * mult, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [B, C, T]
+        h = F.pad(x, (self.left_pad, 0))
+        h = self.dw(h).transpose(1, 2)
+        h = F.gelu(self.pw1(self.norm(h)), approximate="tanh")
+        h = self.pw2(h).transpose(1, 2)
+        return x + h
+
+
+class CausalWavehax128Vocoder(nn.Module):
+    """Compact strictly causal 128-mel ConvNeXt-iSTFT neural vocoder (`sr=48k, n_fft=2048, hop=240`)."""
+
+    backend_name = "causal_wavehax_128_istft"
+
+    def __init__(
+        self,
+        n_mels: int = N_MELS_128,
+        sr: int = SAMPLE_RATE,
+        hop_length: int = HOP_LENGTH,
+        n_fft: int = 2048,
+        dim: int = 256,
+        n_blocks: int = 6,
+        dilations: Sequence[int] = (1, 2, 4, 1, 2, 4),
+    ) -> None:
+        super().__init__()
+        self.n_mels = int(n_mels)
+        self.sr = int(sr)
+        self.hop_length = int(hop_length)
+        self.n_fft = int(n_fft)
+        self.n_bins = self.n_fft // 2 + 1
+        self.dim = int(dim)
+        self.n_blocks = int(n_blocks)
+        self.dilations = tuple(int(d) for d in dilations[: self.n_blocks])
+
+        mel_ref = MelSpectrogramTorch(n_mels=self.n_mels, sr=self.sr, n_fft=self.n_fft, hop_length=self.hop_length)
+        self.register_buffer("window", mel_ref.window.clone(), persistent=False)
+        self.register_buffer("mel_mean", torch.full((self.n_mels,), -4.0, dtype=torch.float32))
+        self.register_buffer("mel_std", torch.full((self.n_mels,), 2.0, dtype=torch.float32))
+
+        # Input: normalized 128-mel + log2_f0 + vuv + 1-dim harmonic phase-free carrier hint
+        self.in_proj = nn.Conv1d(self.n_mels + 2, self.dim, kernel_size=1)
+        self.blocks = nn.ModuleList(
+            [
+                _CausalConvNeXtBlock1d(self.dim, kernel_size=7, dilation=self.dilations[i], mult=3)
+                for i in range(self.n_blocks)
+            ]
         )
-    return voc
+        self.out_norm = nn.LayerNorm(self.dim, eps=1e-5)
+        self.mag_head = nn.Linear(self.dim, self.n_bins)
+        self.phase_head = nn.Linear(self.dim, self.n_bins * 2)
+        nn.init.zeros_(self.mag_head.bias)
+        nn.init.normal_(self.mag_head.weight, std=0.01)
+        nn.init.zeros_(self.phase_head.bias)
+        nn.init.normal_(self.phase_head.weight, std=0.01)
+
+    def _build_features(self, log_mel: torch.Tensor, f0_hz: Optional[torch.Tensor]) -> torch.Tensor:
+        B, _, T = log_mel.shape
+        safe_std = torch.where(self.mel_std < 1e-3, torch.ones_like(self.mel_std), self.mel_std)
+        m_norm = (log_mel.float() - self.mel_mean[None, :, None]) / safe_std[None, :, None]
+        if f0_hz is None:
+            f0 = torch.zeros((B, T), device=log_mel.device, dtype=torch.float32)
+        else:
+            f0 = f0_hz.float()
+            if f0.shape[1] != T:
+                f0 = F.interpolate(f0.unsqueeze(1), size=T, mode="linear", align_corners=False).squeeze(1)
+        vuv = (f0 > 40.0).float()
+        log2_f0 = torch.where(vuv > 0.5, torch.log2(f0.clamp(min=40.0) / 220.0).clamp(-3.0, 3.0), torch.zeros_like(f0))
+        return torch.cat([m_norm, log2_f0.unsqueeze(1), vuv.unsqueeze(1)], dim=1)
+
+    def forward_spec(self, log_mel: torch.Tensor, f0_hz: Optional[torch.Tensor] = None) -> torch.Tensor:
+        x = self._build_features(log_mel, f0_hz)
+        h = self.in_proj(x)
+        for blk in self.blocks:
+            h = blk(h)
+        h = self.out_norm(h.transpose(1, 2))
+        log_mag = self.mag_head(h).clamp(-12.0, 6.0).transpose(1, 2)  # [B, F, T]
+        mag = torch.exp(log_mag)
+        ri = self.phase_head(h).transpose(1, 2)  # [B, 2*F, T]
+        re, im = ri.chunk(2, dim=1)
+        norm = torch.sqrt(re.square() + im.square() + 1e-8)
+        return torch.complex(mag * (re / norm), mag * (im / norm))
+
+    def forward(self, log_mel: torch.Tensor, f0_hz: Optional[torch.Tensor] = None, seed: int = 1234) -> torch.Tensor:
+        del seed
+        spec = self.forward_spec(log_mel, f0_hz=f0_hz)
+        target_len = log_mel.shape[2] * self.hop_length
+        wav = _istft_matching_mel(spec, self.window.float(), self.n_fft, self.hop_length, target_len)
+        return wav.clamp(-1.0, 1.0)
+
+
+def _multi_res_stft_loss(pred: torch.Tensor, target: torch.Tensor, windows: Dict[int, torch.Tensor]) -> torch.Tensor:
+    loss = torch.zeros((), device=pred.device, dtype=torch.float32)
+    pf, tf = pred.float(), target.float()
+    for n_fft, win in windows.items():
+        hop = max(64, n_fft // 4)
+        ps = torch.stft(pf, n_fft=n_fft, hop_length=hop, win_length=n_fft, window=win, return_complex=True).abs()
+        ts = torch.stft(tf, n_fft=n_fft, hop_length=hop, win_length=n_fft, window=win, return_complex=True).abs()
+        sc = torch.linalg.norm(ts - ps) / torch.linalg.norm(ts).clamp(min=1e-6)
+        lm = F.l1_loss(torch.log(ps.clamp(min=1e-5)), torch.log(ts.clamp(min=1e-5)))
+        loss = loss + 0.5 * (sc + lm)
+    return loss / float(max(1, len(windows)))
+
+
+def fit_causal_wavehax128(
+    utts: Sequence[Dict[str, Any]],
+    out_ckpt: Path,
+    device: torch.device,
+    steps: int = 600,
+    batch_size: int = 8,
+    crop_frames: int = 160,
+    lr: float = 1e-3,
+    seed: int = 42,
+    dim: int = 256,
+    n_blocks: int = 6,
+) -> CausalWavehax128Vocoder:
+    """Fit a compact strictly causal 128-mel ConvNeXt-iSTFT vocoder on the same training WAVs."""
+    rng = np.random.default_rng(int(seed))
+    torch.manual_seed(int(seed))
+    mel_fn = MelSpectrogramTorch(n_mels=N_MELS_128, sr=SAMPLE_RATE, n_fft=2048, hop_length=HOP_LENGTH).to(device)
+    wav_pool: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for u in utts:
+        loaded = None
+        wp = str(u.get("wav_path") or "")
+        if wp and Path(wp).is_file():
+            loaded = _read_entry_wav_f32({"path": wp})
+        if loaded is None:
+            continue
+        wav, sr = loaded
+        if sr != SAMPLE_RATE:
+            wav = resample_to_48k_np(wav, sr, SAMPLE_RATE)
+        T = min(u["mel"].shape[1], len(u["f0_hz"]), len(wav) // HOP_LENGTH)
+        if T >= max(32, crop_frames // 2):
+            wav_pool.append((wav[: T * HOP_LENGTH], u["mel"][:, :T], u["f0_hz"][:T]))
+    if not wav_pool:
+        raise RuntimeError("No readable training WAVs found to fit CausalWavehax128 vocoder")
+
+    voc = CausalWavehax128Vocoder(dim=dim, n_blocks=n_blocks).to(device)
+    mel_mean, mel_std, _, _ = compute_norm_stats(utts, n_mels=N_MELS_128)
+    with torch.no_grad():
+        voc.mel_mean.copy_(torch.from_numpy(mel_mean).to(device))
+        voc.mel_std.copy_(torch.from_numpy(mel_std).to(device))
+
+    windows = {
+        nf: torch.hann_window(nf, periodic=True, device=device, dtype=torch.float32)
+        for nf in (512, 1024, 2048)
+    }
+    opt = torch.optim.AdamW(voc.parameters(), lr=float(lr), weight_decay=1e-4)
+    voc.train()
+    eff_crop = max(32, min(int(crop_frames), min(m.shape[1] for _, m, _ in wav_pool)))
+    for step in range(1, max(1, int(steps)) + 1):
+        b_wav = np.zeros((batch_size, eff_crop * HOP_LENGTH), dtype=np.float32)
+        b_mel = np.zeros((batch_size, N_MELS_128, eff_crop), dtype=np.float32)
+        b_f0 = np.zeros((batch_size, eff_crop), dtype=np.float32)
+        for i in range(batch_size):
+            w, m, f = wav_pool[int(rng.integers(0, len(wav_pool)))]
+            T = m.shape[1]
+            s = 0 if T <= eff_crop else int(rng.integers(0, T - eff_crop + 1))
+            b_mel[i] = m[:, s : s + eff_crop]
+            b_f0[i] = f[s : s + eff_crop]
+            b_wav[i] = w[s * HOP_LENGTH : (s + eff_crop) * HOP_LENGTH]
+        wt = torch.from_numpy(b_wav).to(device)
+        mt = torch.from_numpy(b_mel).to(device)
+        ft = torch.from_numpy(b_f0).to(device)
+
+        cur_lr = compute_lr(step, steps, base_lr=lr, min_lr=lr * 0.05, warmup_steps=min(40, steps // 10))
+        for pg in opt.param_groups:
+            pg["lr"] = cur_lr
+        opt.zero_grad(set_to_none=True)
+        pred_wav = voc(mt, ft)
+        mr_loss = _multi_res_stft_loss(pred_wav, wt, windows)
+        pred_mel = mel_fn(pred_wav)[:, :, :eff_crop]
+        mel_loss = F.l1_loss(pred_mel, mt)
+        loss = mr_loss + 2.0 * mel_loss
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(voc.parameters(), 5.0)
+        opt.step()
+        if step == 1 or step % max(1, steps // 5) == 0 or step == steps:
+            print(
+                f"[wavehax128 {step:4d}/{steps}] loss={float(loss.item()):.4f} "
+                f"mr_stft={float(mr_loss.item()):.4f} mel_l1={float(mel_loss.item()):.4f}",
+                flush=True,
+            )
+
+    out_ckpt.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "schema": "causal_wavehax_128_v1",
+            "n_mels": voc.n_mels,
+            "sr": voc.sr,
+            "hop_length": voc.hop_length,
+            "n_fft": voc.n_fft,
+            "dim": voc.dim,
+            "n_blocks": voc.n_blocks,
+            "dilations": list(voc.dilations),
+            "steps": int(steps),
+            "state_dict": _state_dict_for_save(voc.state_dict(), fp16=False),
+        },
+        out_ckpt,
+    )
+    print(f"[wavehax128] Saved fitted causal 128-mel vocoder -> {out_ckpt}", flush=True)
+    return voc.eval()
+
+
+def load_causal_wavehax128(ckpt_path: Path, device: torch.device) -> CausalWavehax128Vocoder:
+    ckpt = load_checkpoint(ckpt_path, device=device)
+    voc = CausalWavehax128Vocoder(
+        n_mels=int(ckpt.get("n_mels", N_MELS_128)),
+        sr=int(ckpt.get("sr", SAMPLE_RATE)),
+        hop_length=int(ckpt.get("hop_length", HOP_LENGTH)),
+        n_fft=int(ckpt.get("n_fft", 2048)),
+        dim=int(ckpt.get("dim", 256)),
+        n_blocks=int(ckpt.get("n_blocks", 6)),
+        dilations=ckpt.get("dilations", (1, 2, 4, 1, 2, 4)),
+    ).to(device)
+    voc.load_state_dict(_upcast_state_dict(ckpt["state_dict"]), strict=False)
+    return voc.eval()
+
+
+def _load_optional_vocoder(
+    vocoder_bin: str,
+    device: torch.device,
+    n_mels: int = N_MELS_128,
+    vocoder_backend: str = "auto",
+    wavehax128_ckpt: str = "",
+    gl_iters: int = 48,
+):
+    backend = str(vocoder_backend).lower()
+    if backend == "none":
+        return None, "none"
+    if backend == "voxvoc" or (backend == "auto" and vocoder_bin):
+        if not vocoder_bin:
+            raise ValueError("--vocoder-backend voxvoc requires --vocoder-bin")
+        vp = Path(vocoder_bin)
+        if not vp.is_file():
+            raise FileNotFoundError(f"Vocoder binary not found: {vp}")
+        from train_voxvoc03_128_gan import load_voxvoc02_bin  # noqa: E402
+
+        voc = load_voxvoc02_bin(vp).to(device).eval()
+        if int(voc.n_mels) != int(n_mels):
+            raise ValueError(
+                f"Vocoder binary {vp} has n_mels={voc.n_mels}, expected {n_mels}!"
+            )
+        return voc, "voxvoc03_128_bin"
+    if backend == "wavehax128" or (backend == "auto" and wavehax128_ckpt):
+        if not wavehax128_ckpt:
+            raise ValueError("--vocoder-backend wavehax128 requires --wavehax128-ckpt or --fit-wavehax-steps")
+        voc = load_causal_wavehax128(Path(wavehax128_ckpt), device=device)
+        return voc, voc.backend_name
+    if backend in ("griffin_lim", "auto"):
+        voc = Mel128GriffinLimVocoder(n_mels=n_mels, gl_iters=gl_iters).to(device).eval()
+        return voc, voc.backend_name
+    raise ValueError(f"Unknown vocoder_backend: {vocoder_backend!r}")
 
 
 def evaluate_and_render(
@@ -953,6 +1360,9 @@ def evaluate_and_render(
     solver: str = "euler",
     sway_coef: float = DEFAULT_SWAY_COEF,
     vocoder_bin: str = "",
+    vocoder_backend: str = "auto",
+    wavehax128_ckpt: str = "",
+    gl_iters: int = 48,
     pass_mel_l1: float = 0.45,
     pass_mel_cos: float = 0.90,
     seed: int = 1234,
@@ -960,9 +1370,16 @@ def evaluate_and_render(
     cfg_scale: float = 1.0,
     label: str = "Seen Train",
 ) -> Dict[str, Any]:
-    """Run Sway ODE synthesis on utterances, save `.npy`/`.wav`, report RTF & PASS/FAIL table."""
+    """Run Sway/MeanFlow ODE synthesis on utterances, vocode to WAV, report RTF & PASS/FAIL table."""
     model.eval()
-    voc = _load_optional_vocoder(vocoder_bin, device=device, n_mels=model.n_mels)
+    voc, active_voc_backend = _load_optional_vocoder(
+        vocoder_bin,
+        device=device,
+        n_mels=model.n_mels,
+        vocoder_backend=vocoder_backend,
+        wavehax128_ckpt=wavehax128_ckpt,
+        gl_iters=gl_iters,
+    )
     mels_dir = out_dir / "mels"
     wavs_dir = out_dir / "wavs"
     mels_dir.mkdir(parents=True, exist_ok=True)
@@ -971,6 +1388,9 @@ def evaluate_and_render(
 
     mean_np = model.mel_mean.detach().cpu().numpy()[:, None]
     std_np = np.maximum(model.mel_std.detach().cpu().numpy()[:, None], 1e-4)
+    nfe_per_step = 2 if solver in ("rk2", "midpoint") else 1
+    cfg_mult = 2 if abs(float(cfg_scale) - 1.0) > 1e-6 else 1
+    nfe_total = int(ode_steps) * nfe_per_step * cfg_mult
 
     rows: List[Dict[str, Any]] = []
     for i, u in enumerate(utts):
@@ -1058,6 +1478,8 @@ def evaluate_and_render(
                 "voc_ms": round(voc_ms, 2),
                 "audio_ms": round(audio_ms, 2),
                 "rtf": round(rtf, 4),
+                "total_rtf": round((synth_ms + voc_ms) / max(audio_ms, 1e-6), 4),
+                "nfe": nfe_total,
                 "mel_l1": round(mel_l1, 5),
                 "mel_cos_raw": round(mel_cos_raw, 5),
                 "mel_cos_norm": round(mel_cos_norm, 5),
@@ -1066,45 +1488,58 @@ def evaluate_and_render(
                 "gt_mel_npy": str(gt_mel_p),
                 "pred_wav": pred_wav_path,
                 "gt_copy_wav": gt_wav_path,
+                "vocoder_backend": active_voc_backend,
             }
         )
 
     mean_l1 = float(np.mean([r["mel_l1"] for r in rows])) if rows else float("inf")
     mean_cos_raw = float(np.mean([r["mel_cos_raw"] for r in rows])) if rows else 0.0
     mean_cos_norm = float(np.mean([r["mel_cos_norm"] for r in rows])) if rows else 0.0
+    mean_synth_ms = float(np.mean([r["synth_ms"] for r in rows])) if rows else 0.0
+    mean_voc_ms = float(np.mean([r["voc_ms"] for r in rows])) if rows else 0.0
     mean_rtf = float(np.mean([r["rtf"] for r in rows])) if rows else 0.0
+    mean_total_rtf = float(np.mean([r["total_rtf"] for r in rows])) if rows else 0.0
     n_pass = sum(1 for r in rows if r["pass"])
     gate_pass = (mean_l1 <= pass_mel_l1) and (mean_cos_norm >= pass_mel_cos)
 
-    print(f"\n=== 128-Mel Speech Flow Gate [{label}] (rate={speaking_rate:.2f} steps={ode_steps} {solver} cfg={cfg_scale:.2f}) ===", flush=True)
-    print(f"{'Idx':>3}  {'UID':<22} {'Dur(s)':>6} {'RTF':>7} {'MelL1':>8} {'CosNorm':>8} {'CosRaw':>8} {'Status':>6}", flush=True)
-    print("-" * 78, flush=True)
+    print(
+        f"\n=== 128-Mel Speech Flow Gate [{label}] "
+        f"(rate={speaking_rate:.2f} steps={ode_steps} {solver} nfe={nfe_total} cfg={cfg_scale:.2f} voc={active_voc_backend}) ===",
+        flush=True,
+    )
+    print(f"{'Idx':>3}  {'UID':<22} {'Dur(s)':>6} {'RTF':>7} {'VocMs':>7} {'MelL1':>8} {'CosNorm':>8} {'CosRaw':>8} {'Status':>6}", flush=True)
+    print("-" * 86, flush=True)
     for r in rows:
         st = "PASS" if r["pass"] else "FAIL"
         print(
-            f"{r['idx']:>3}  {str(r['uid'])[:22]:<22} {r['pred_dur_s']:>6.2f} {r['rtf']:>7.3f} "
+            f"{r['idx']:>3}  {str(r['uid'])[:22]:<22} {r['pred_dur_s']:>6.2f} {r['rtf']:>7.3f} {r['voc_ms']:>7.1f} "
             f"{r['mel_l1']:>8.4f} {r['mel_cos_norm']:>8.4f} {r['mel_cos_raw']:>8.4f} {st:>6}",
             flush=True,
         )
-    print("-" * 78, flush=True)
+    print("-" * 86, flush=True)
     print(
-        f"OVERALL [{label}]: {n_pass}/{len(rows)} pass | mean_rtf={mean_rtf:.4f} | "
-        f"mean_mel_l1={mean_l1:.4f} (<= {pass_mel_l1:.2f}) | "
+        f"OVERALL [{label}]: {n_pass}/{len(rows)} pass | mean_synth_ms={mean_synth_ms:.1f} | "
+        f"mean_voc_ms={mean_voc_ms:.1f} ({active_voc_backend}) | mean_rtf={mean_rtf:.4f} | "
+        f"mean_total_rtf={mean_total_rtf:.4f} | mean_mel_l1={mean_l1:.4f} (<= {pass_mel_l1:.2f}) | "
         f"mean_cos_norm={mean_cos_norm:.4f} (>= {pass_mel_cos:.2f}) | "
         f"mean_cos_raw={mean_cos_raw:.4f} | GATE={'PASS' if gate_pass else 'FAIL'}",
         flush=True,
     )
     if voc is not None:
-        print(f"WAVs written to: {wavs_dir} (pred_*.wav vs gt_copy_*.wav)", flush=True)
+        print(f"WAVs written to: {wavs_dir} (pred_*.wav vs gt_copy_*.wav, backend={active_voc_backend})", flush=True)
     else:
-        print(f"Mel arrays written to: {mels_dir} (no --vocoder-bin supplied)", flush=True)
+        print(f"Mel arrays written to: {mels_dir} (vocoder disabled)", flush=True)
 
     return {
         "label": label,
         "n_utts": len(rows),
         "n_pass": n_pass,
         "gate_pass": bool(gate_pass),
+        "mean_synth_ms": round(mean_synth_ms, 2),
+        "mean_voc_ms": round(mean_voc_ms, 2),
         "mean_rtf": round(mean_rtf, 5),
+        "mean_total_rtf": round(mean_total_rtf, 5),
+        "nfe": nfe_total,
         "mean_mel_l1": round(mean_l1, 5),
         "mean_cos_norm": round(mean_cos_norm, 5),
         "mean_cos_raw": round(mean_cos_raw, 5),
@@ -1116,6 +1551,7 @@ def evaluate_and_render(
         "speaking_rate": float(speaking_rate),
         "cfg_scale": float(cfg_scale),
         "vocoder_bin": str(vocoder_bin),
+        "vocoder_backend": active_voc_backend,
         "utterances": rows,
     }
 
@@ -1228,6 +1664,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--aligned-manifest", type=str, required=True, help="JSON/JSONL manifest with aligned phoneme IDs")
     p.add_argument("--eval-manifest", type=str, default="", help="Optional held-out eval JSON/JSONL manifest")
     p.add_argument("--vocoder-bin", type=str, default="", help="Optional VOXVOC02 128-mel .bin for WAV synthesis")
+    p.add_argument(
+        "--vocoder-backend",
+        choices=["auto", "voxvoc", "wavehax128", "griffin_lim", "none"],
+        default="auto",
+        help="128-mel vocoding backend (auto: voxvoc if --vocoder-bin, wavehax128 if ckpt/fit, else griffin_lim)",
+    )
+    p.add_argument("--wavehax128-ckpt", type=str, default="", help="Optional fitted CausalWavehax128 .pt checkpoint")
+    p.add_argument("--fit-wavehax-steps", type=int, default=0, help="Fit CausalWavehax128 neural vocoder for N steps on train WAVs")
+    p.add_argument("--wavehax-dim", type=int, default=256)
+    p.add_argument("--wavehax-blocks", type=int, default=6)
+    p.add_argument("--gl-iters", type=int, default=48, help="Fast Griffin-Lim iterations when using griffin_lim backend")
     p.add_argument("--out-dir", type=str, default="out/speech_flow_128_overfit")
     p.add_argument("--resume-ckpt", type=str, default="", help="Optional checkpoint to resume training or run --eval-only")
     p.add_argument("--eval-only", action="store_true", help="Skip training and evaluate/export from checkpoint")
@@ -1244,8 +1691,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ema-decay", type=float, default=0.995)
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--grad-clip", type=float, default=5.0)
-    p.add_argument("--cfg-dropout", type=float, default=0.0, help="Conditioning dropout probability during training for CFG")
+    p.add_argument("--cfg-dropout", type=float, default=0.1, help="Conditioning dropout probability during training for CFG")
     p.add_argument("--cfg-scale", type=float, default=1.0, help="Inference Classifier-Free Guidance scale (1.0 = no extra pass)")
+    p.add_argument("--meanflow-weight", type=float, default=0.0, help="Weight for 2-step MeanFlow/midpoint straightening loss")
+    p.add_argument("--meanflow-dt", type=float, default=0.5, help="Lookahead step span for MeanFlow/midpoint teacher")
     p.add_argument("--speaking-rate", type=float, default=1.0, help="Inference speaking rate (>1.0 = faster, zero pitch shift)")
     p.add_argument("--ckpt-fp16", action="store_true", help="Save model/EMA weights in float16 (norm buffers stay float32)")
     p.add_argument("--d-model", type=int, default=256)
@@ -1254,7 +1703,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--conv-k", type=int, default=15)
     p.add_argument("--n-layers", type=int, default=6)
     p.add_argument("--ode-steps", type=int, default=8)
-    p.add_argument("--solver", choices=["euler", "rk2"], default="euler")
+    p.add_argument("--solver", choices=["euler", "rk2", "midpoint", "meanflow_2step"], default="euler")
     p.add_argument("--sway-coef", type=float, default=DEFAULT_SWAY_COEF)
     p.add_argument("--pass-mel-l1", type=float, default=0.45)
     p.add_argument("--pass-mel-cos", type=float, default=0.90)
@@ -1300,7 +1749,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"device={device} bf16={bool(args.bf16)} max_utts={args.max_utts} eval_utts={args.eval_utts} "
         f"steps={args.steps} ema_decay={args.ema_decay} warmup={args.warmup_steps} min_lr={args.min_lr} "
         f"ode_steps={args.ode_steps} solver={args.solver} sway_coef={args.sway_coef} "
-        f"speaking_rate={args.speaking_rate} cfg_scale={args.cfg_scale} ckpt_fp16={bool(args.ckpt_fp16)} "
+        f"cfg_dropout={args.cfg_dropout} cfg_scale={args.cfg_scale} "
+        f"mf_weight={args.meanflow_weight} voc_backend={args.vocoder_backend} "
+        f"speaking_rate={args.speaking_rate} ckpt_fp16={bool(args.ckpt_fp16)} "
         f"eval_only={bool(args.eval_only)} require_speaker_emb={require_spk}",
         flush=True,
     )
@@ -1415,6 +1866,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     valid_mask=batch["valid_mask"],
                     sway_coef=float(args.sway_coef),
                     cfg_dropout=float(args.cfg_dropout),
+                    meanflow_weight=float(args.meanflow_weight),
+                    meanflow_dt=float(args.meanflow_dt),
                 )
             if scaler is not None:
                 scaler.scale(loss).backward()
@@ -1451,12 +1904,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "v_mse": round(float(comps["v_mse"]), 6),
                         "v_l1": round(float(comps["v_l1"]), 6),
                         "x1_l1": round(float(comps["x1_l1"]), 6),
+                        "mf_mse": round(float(comps["mf_mse"]), 6),
                         "lr": round(cur_lr, 8),
                     }
                 )
                 print(
                     f"[flow128 {step:5d}/{total_steps}] total={lv:.4f} v_mse={comps['v_mse']:.4f} "
-                    f"v_l1={comps['v_l1']:.4f} x1_l1={comps['x1_l1']:.4f} "
+                    f"v_l1={comps['v_l1']:.4f} x1_l1={comps['x1_l1']:.4f} mf={comps['mf_mse']:.4f} "
                     f"lr={cur_lr:.2e} grad={float(gn):.3f} ({dt_ms:.1f} ms/step)",
                     flush=True,
                 )
@@ -1473,6 +1927,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         ckpt_path = Path(args.resume_ckpt)
 
+    # Optional on-the-fly CausalWavehax128 neural vocoder fitting
+    wavehax_ckpt_str = str(args.wavehax128_ckpt)
+    if int(args.fit_wavehax_steps) > 0 and not wavehax_ckpt_str:
+        wh_out = out_dir / "causal_wavehax_128.pt"
+        fit_causal_wavehax128(
+            utts=utts,
+            out_ckpt=wh_out,
+            device=device,
+            steps=int(args.fit_wavehax_steps),
+            batch_size=min(8, max(1, len(utts))),
+            lr=1e-3,
+            seed=int(args.seed),
+            dim=int(args.wavehax_dim),
+            n_blocks=int(args.wavehax_blocks),
+        )
+        wavehax_ckpt_str = str(wh_out)
+
     # Always evaluate, synthesize WAVs, and export OOF mels from EMA shadow model
     eval_model = ema.module
     eval_train_utts = select_eval_subset(utts, max_eval=int(args.eval_utts))
@@ -1485,6 +1956,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         solver=str(args.solver),
         sway_coef=float(args.sway_coef),
         vocoder_bin=str(args.vocoder_bin),
+        vocoder_backend=str(args.vocoder_backend),
+        wavehax128_ckpt=wavehax_ckpt_str,
+        gl_iters=int(args.gl_iters),
         pass_mel_l1=float(args.pass_mel_l1),
         pass_mel_cos=float(args.pass_mel_cos),
         seed=int(args.seed) + 1000,
@@ -1505,6 +1979,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             solver=str(args.solver),
             sway_coef=float(args.sway_coef),
             vocoder_bin=str(args.vocoder_bin),
+            vocoder_backend=str(args.vocoder_backend),
+            wavehax128_ckpt=wavehax_ckpt_str,
+            gl_iters=int(args.gl_iters),
             pass_mel_l1=float(args.pass_mel_l1),
             pass_mel_cos=float(args.pass_mel_cos),
             seed=int(args.seed) + 2000,
@@ -1549,6 +2026,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "solver": str(args.solver),
         "cfg_scale": float(args.cfg_scale),
         "cfg_dropout": float(args.cfg_dropout),
+        "meanflow_weight": float(args.meanflow_weight),
+        "meanflow_dt": float(args.meanflow_dt),
+        "vocoder_backend": eval_report["vocoder_backend"],
+        "mean_voc_ms": eval_report["mean_voc_ms"],
+        "mean_total_rtf": eval_report["mean_total_rtf"],
+        "nfe": eval_report["nfe"],
         "ckpt_fp16": bool(args.ckpt_fp16),
         "eval_source": "ema_model",
         "mean_rtf": eval_report["mean_rtf"],
