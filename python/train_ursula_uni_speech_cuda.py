@@ -519,12 +519,14 @@ def resolve_device(device_arg: str = "auto") -> torch.device:
     raise ValueError(f"Unsupported --device {device_arg!r}; expected auto|cuda|mps|cpu")
 
 
-def make_autocast_ctx(device: torch.device, use_bf16: bool):
+def make_autocast_ctx(device: torch.device, use_bf16: bool, *, allow_fp16: bool = False):
     if not use_bf16:
         return nullcontext()
     if device.type == "cuda":
         if torch.cuda.is_bf16_supported():
             return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+        if allow_fp16:
+            return torch.amp.autocast(device_type="cuda", dtype=torch.float16)
         return nullcontext()
     if device.type == "cpu":
         return torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16)
@@ -536,6 +538,13 @@ def make_autocast_ctx(device: torch.device, use_bf16: bool):
         except (TypeError, RuntimeError):
             return nullcontext()
     return nullcontext()
+
+
+def make_grad_scaler(device: torch.device, use_bf16: bool):
+    """Return an enabled CUDA GradScaler only for fp16 fallback (non-bf16 CUDA such as T4)."""
+    if use_bf16 and device.type == "cuda" and not torch.cuda.is_bf16_supported():
+        return torch.amp.GradScaler("cuda", enabled=True)
+    return None
 
 
 def compute_sha256_file(path: Union[str, Path], chunk_size: int = 1 << 20) -> str:

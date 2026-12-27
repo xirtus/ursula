@@ -64,6 +64,7 @@ from train_ursula_uni_speech_cuda import (  # noqa: E402
     atomic_write_text,
     extract_f0_yin_fast,
     make_autocast_ctx,
+    make_grad_scaler,
     resample_to_48k_np,
     resolve_device,
     scan_manifest_guard,
@@ -318,7 +319,12 @@ class SpeechFlow128Conformer(nn.Module):
         nn.init.zeros_(self.out_proj.bias)
 
     def normalize_mel(self, mel_raw: torch.Tensor) -> torch.Tensor:
-        return (mel_raw - self.mel_mean[None, :, None]) / self.mel_std[None, :, None].clamp(min=1e-4)
+        safe_std = torch.where(
+            self.mel_std < 1e-3,
+            torch.ones_like(self.mel_std),
+            self.mel_std,
+        )
+        return (mel_raw - self.mel_mean[None, :, None]) / safe_std[None, :, None]
 
     def denormalize_mel(self, mel_norm: torch.Tensor) -> torch.Tensor:
         return mel_norm * self.mel_std[None, :, None] + self.mel_mean[None, :, None]
@@ -341,7 +347,12 @@ class SpeechFlow128Conformer(nn.Module):
             torch.log2(f0_hz.clamp(min=40.0) / 220.0).clamp(-3.0, 3.0),
             torch.zeros_like(f0_hz),
         )
-        e_norm = (energy - self.energy_mean) / self.energy_std.clamp(min=1e-4)
+        safe_e_std = torch.where(
+            self.energy_std < 1e-3,
+            torch.ones_like(self.energy_std),
+            self.energy_std,
+        )
+        e_norm = (energy - self.energy_mean) / safe_e_std
         return torch.cat(
             [
                 self.phoneme_emb(frame_ph.long()),
@@ -1249,6 +1260,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--pass-mel-cos", type=float, default=0.90)
     p.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="auto")
     p.add_argument("--bf16", action="store_true")
+    p.add_argument("--save-every", type=int, default=500, help="Save atomic checkpoint every N steps (0 = end only)")
     p.add_argument("--log-every", type=int, default=50)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument(
@@ -1367,6 +1379,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         if resume_ckpt is not None and "opt" in resume_ckpt:
             opt.load_state_dict(resume_ckpt["opt"])
+        scaler = make_grad_scaler(device, bool(args.bf16))
+        save_every = max(0, int(args.save_every))
         model.train()
         for step in range(start_step + 1, total_steps + 1):
             cur_lr = compute_lr(
@@ -1389,7 +1403,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
             t0 = time.perf_counter()
             opt.zero_grad(set_to_none=True)
-            with make_autocast_ctx(device, bool(args.bf16)):
+            with make_autocast_ctx(device, bool(args.bf16), allow_fp16=True):
                 loss, comps = model.flow_loss(
                     mel_raw=batch["mel"],
                     frame_ph=batch["frame_ph"],
@@ -1402,15 +1416,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     sway_coef=float(args.sway_coef),
                     cfg_dropout=float(args.cfg_dropout),
                 )
-            loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=float(args.grad_clip))
-            opt.step()
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                gn = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=float(args.grad_clip))
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss.backward()
+                gn = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=float(args.grad_clip))
+                opt.step()
             ema.update(model)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             lv = float(comps["total"])
             if not math.isfinite(lv):
                 raise FloatingPointError(f"Non-finite flow loss at step {step}: {lv}")
             losses.append(lv)
+            if save_every > 0 and step < total_steps and step % save_every == 0:
+                save_checkpoint(
+                    ckpt_path=ckpt_path,
+                    model=model,
+                    ema=ema,
+                    step=step,
+                    ema_decay=float(args.ema_decay),
+                    ckpt_fp16=bool(args.ckpt_fp16),
+                    opt=opt,
+                )
+                print(f"[ckpt] Saved periodic checkpoint at step {step} -> {ckpt_path}", flush=True)
             if step == start_step + 1 or step % max(1, int(args.log_every)) == 0 or step == total_steps:
                 loss_history.append(
                     {

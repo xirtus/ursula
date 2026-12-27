@@ -434,6 +434,89 @@ class TestSpeechFlow128Trainer(unittest.TestCase):
         self.assertAlmostEqual(e_mean, float(cat_e.mean()), places=5)
         self.assertAlmostEqual(e_std, max(float(cat_e.std()), 0.1), places=5)
 
+    def test_zero_variance_norm_guard_uses_unit_scale(self) -> None:
+        model = _make_tiny_model(seed=31)
+        with torch.no_grad():
+            model.mel_mean.fill_(0.5)
+            model.mel_std.fill_(1.0)
+            model.mel_std[0] = 0.0
+            model.mel_std[1] = 1e-5
+            model.energy_mean.fill_(1.5)
+            model.energy_std.fill_(0.0)
+
+        mel = torch.full((1, 128, 4), 2.5, dtype=torch.float32)
+        norm = model.normalize_mel(mel)
+        self.assertTrue(torch.all(torch.isfinite(norm)))
+        torch.testing.assert_close(norm[0, 0], torch.full((4,), 2.0))
+        torch.testing.assert_close(norm[0, 1], torch.full((4,), 2.0))
+
+        cond = model.build_cond(
+            frame_ph=torch.zeros((1, 4), dtype=torch.long),
+            frame_st=torch.zeros((1, 4), dtype=torch.long),
+            speaker_emb=torch.ones((1, DEFAULT_SPEAKER_DIM), dtype=torch.float32),
+            f0_hz=torch.full((1, 4), 220.0, dtype=torch.float32),
+            vuv=torch.ones((1, 4), dtype=torch.float32),
+            energy=torch.full((1, 4), 2.5, dtype=torch.float32),
+        )
+        # Last scalar is (2.5 - 1.5) / 1.0 == 1.0 (not 10000.0 from clamping to 1e-4)
+        torch.testing.assert_close(cond[0, :, -1], torch.full((4,), 1.0))
+
+    def test_periodic_checkpoint_save_every(self) -> None:
+        from unittest.mock import patch
+
+        saved_steps: list[int] = []
+        orig_save = sf.save_checkpoint
+
+        def _spy_save(*args, **kwargs):
+            step = kwargs["step"] if "step" in kwargs else args[3]
+            saved_steps.append(int(step))
+            return orig_save(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            man = _write_synthetic_manifest(root, [("u_ckpt", "spk_a", "train", 0.25)])
+            out_dir = root / "out_periodic"
+            with patch.object(sf, "save_checkpoint", side_effect=_spy_save):
+                rc = sf.main([
+                    "--aligned-manifest", str(man),
+                    "--steps", "4",
+                    "--save-every", "2",
+                    "--batch-size", "1",
+                    "--eval-utts", "1",
+                    "--ode-steps", "2",
+                    "--device", "cpu",
+                    "--out-dir", str(out_dir),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(saved_steps, [2, 4])
+
+    def test_amp_t4_fp16_fallback_and_scaler(self) -> None:
+        from unittest.mock import patch
+        import train_ursula_uni_speech_cuda as uni
+
+        cuda_dev = torch.device("cuda")
+        with patch.object(torch.cuda, "is_bf16_supported", return_value=False):
+            # Legacy caller without scaler remains safe fp32 nullcontext
+            legacy_ctx = uni.make_autocast_ctx(cuda_dev, True)
+            self.assertEqual(type(legacy_ctx).__name__, "nullcontext")
+            # Opt-in fp16 caller gets float16 autocast + enabled GradScaler
+            fp16_ctx = uni.make_autocast_ctx(cuda_dev, True, allow_fp16=True)
+            self.assertEqual(fp16_ctx.fast_dtype, torch.float16)
+            if torch.cuda.is_available():
+                scaler = uni.make_grad_scaler(cuda_dev, True)
+                self.assertIsNotNone(scaler)
+                self.assertTrue(scaler.is_enabled())
+            else:
+                with patch.object(torch.amp, "GradScaler", return_value="fake-scaler") as mock_gs:
+                    scaler = uni.make_grad_scaler(cuda_dev, True)
+                    self.assertEqual(scaler, "fake-scaler")
+                    mock_gs.assert_called_once_with("cuda", enabled=True)
+
+        with patch.object(torch.cuda, "is_bf16_supported", return_value=True):
+            bf16_ctx = uni.make_autocast_ctx(cuda_dev, True, allow_fp16=True)
+            self.assertEqual(bf16_ctx.fast_dtype, torch.bfloat16)
+            self.assertIsNone(uni.make_grad_scaler(cuda_dev, True))
+
 
 if __name__ == "__main__":
     unittest.main()
