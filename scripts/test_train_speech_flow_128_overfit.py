@@ -538,6 +538,119 @@ class TestSpeechFlow128Trainer(unittest.TestCase):
         with patch.object(torch.cuda, "is_bf16_supported", side_effect=_legacy_bf16):
             self.assertEqual(uni.make_autocast_ctx(cuda_dev, True, allow_fp16=True).fast_dtype, torch.float16)
 
+    def test_cfg_dropout_default_and_meanflow_2step_and_midpoint(self) -> None:
+        args = sf.build_arg_parser().parse_args(["--aligned-manifest", "dummy.jsonl"])
+        self.assertAlmostEqual(args.cfg_dropout, 0.1, places=6)
+        self.assertEqual(args.vocoder_backend, "auto")
+
+        model = _make_tiny_model(seed=41).eval()
+        u = _make_synthetic_utt("mf_utt", n_frames=32, seed=42)
+        ph = torch.from_numpy(u["frame_ph"])[None]
+        st = torch.from_numpy(u["frame_st"])[None]
+        sp = torch.from_numpy(u["speaker_emb"])[None]
+        f0 = torch.from_numpy(u["f0_hz"])[None]
+        vv = torch.from_numpy(u["vuv"])[None]
+        en = torch.from_numpy(u["energy"])[None]
+
+        # Batched CFG matches sequential cond/uncond formula identically
+        cond = model.build_cond(ph, st, sp, f0, vv, en)
+        x_t = torch.randn((1, 128, 32))
+        t_t = torch.full((1,), 0.3, dtype=torch.float32)
+        v_batched = model._predict_velocity_cfg(x_t, t_t, cond, cfg_scale=1.7)
+        v_c = model.predict_velocity(x_t, t_t, cond).float()
+        v_u = model.predict_velocity(x_t, t_t, torch.zeros_like(cond)).float()
+        torch.testing.assert_close(v_batched, v_u + 1.7 * (v_c - v_u), atol=1e-5, rtol=1e-5)
+
+        # midpoint alias matches rk2 bit-for-bit; meanflow_2step runs exact 2-step uniform grid
+        out_rk2 = model.sample_sway(ph, st, sp, f0, vv, en, steps=2, solver="rk2", seed=77, cfg_scale=1.5)
+        out_mid = model.sample_sway(ph, st, sp, f0, vv, en, steps=2, solver="midpoint", seed=77, cfg_scale=1.5)
+        out_mf = model.sample_sway(ph, st, sp, f0, vv, en, steps=2, solver="meanflow_2step", seed=77, cfg_scale=1.0)
+        torch.testing.assert_close(out_rk2, out_mid, atol=1e-6, rtol=1e-6)
+        self.assertEqual(out_mf.shape, (1, 128, 32))
+        self.assertTrue(torch.isfinite(out_mf).all())
+
+        # MeanFlow straightening loss returns finite positive mf_mse and trains cleanly
+        mel = torch.from_numpy(u["mel"])[None]
+        mask = torch.ones((1, 32), dtype=torch.bool)
+        loss, comps = model.flow_loss(
+            mel, ph, st, sp, f0, vv, en, mask, cfg_dropout=0.1, meanflow_weight=0.5, meanflow_dt=0.5
+        )
+        self.assertTrue(torch.isfinite(loss))
+        self.assertGreaterEqual(comps["mf_mse"], 0.0)
+        self.assertAlmostEqual(
+            comps["total"],
+            comps["v_mse"] + 0.25 * comps["v_l1"] + 0.25 * comps["x1_l1"] + 0.5 * comps["mf_mse"],
+            places=5,
+        )
+
+    def test_griffin_lim_128_and_causal_wavehax_128_vocoding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            man = _write_synthetic_manifest(root, [("v1", "spk_a", "train", 0.16)])
+            utts = sf.load_aligned_utterances(man, max_utts=1, require_speaker_emb=True)
+            model = _make_tiny_model(seed=51).eval()
+
+            # 1. Default auto -> griffin_lim_128_fgl writes real WAV with voc_ms > 0
+            ev_gl = sf.evaluate_and_render(
+                model=model,
+                utts=utts,
+                out_dir=root / "gl_out",
+                device=torch.device("cpu"),
+                ode_steps=2,
+                solver="meanflow_2step",
+                vocoder_backend="auto",
+                gl_iters=4,
+            )
+            self.assertEqual(ev_gl["vocoder_backend"], "griffin_lim_128_fgl")
+            self.assertEqual(ev_gl["nfe"], 2)
+            row_gl = ev_gl["utterances"][0]
+            self.assertGreater(row_gl["voc_ms"], 0.0)
+            self.assertTrue(Path(row_gl["pred_wav"]).is_file())
+            self.assertGreater(Path(row_gl["pred_wav"]).stat().st_size, 1000)
+
+            # 2. CausalWavehax128Vocoder strict causality (future perturbation has zero effect on past)
+            voc = sf.CausalWavehax128Vocoder(dim=32, n_blocks=2, dilations=(1, 2)).eval()
+            m_a = torch.from_numpy(utts[0]["mel"])[None]
+            f_a = torch.from_numpy(utts[0]["f0_hz"])[None]
+            m_b = m_a.clone()
+            f_b = f_a.clone()
+            cut = m_a.shape[2] // 2
+            m_b[:, :, cut:] += 5.0
+            f_b[:, cut:] += 100.0
+            with torch.no_grad():
+                s_a = voc.forward_spec(m_a, f_a)
+                s_b = voc.forward_spec(m_b, f_b)
+            torch.testing.assert_close(s_a[:, :, :cut], s_b[:, :, :cut], atol=1e-6, rtol=1e-6)
+
+            # 3. Fit CausalWavehax128 briefly and verify real WAV export with voc_ms > 0
+            wh_ckpt = root / "wh128.pt"
+            sf.fit_causal_wavehax128(
+                utts=utts, out_ckpt=wh_ckpt, device=torch.device("cpu"),
+                steps=2, batch_size=1, crop_frames=16, dim=32, n_blocks=2,
+            )
+            self.assertTrue(wh_ckpt.is_file())
+            ev_wh = sf.evaluate_and_render(
+                model=model,
+                utts=utts,
+                out_dir=root / "wh_out",
+                device=torch.device("cpu"),
+                ode_steps=2,
+                solver="meanflow_2step",
+                vocoder_backend="wavehax128",
+                wavehax128_ckpt=str(wh_ckpt),
+            )
+            self.assertEqual(ev_wh["vocoder_backend"], "causal_wavehax_128_istft")
+            row_wh = ev_wh["utterances"][0]
+            self.assertGreater(row_wh["voc_ms"], 0.0)
+            self.assertTrue(Path(row_wh["pred_wav"]).is_file())
+            self.assertGreater(Path(row_wh["pred_wav"]).stat().st_size, 1000)
+
+            # 4. Short-frame Griffin-Lim edge case (T=2 <= stft_pad)
+            gl_tiny = sf.Mel128GriffinLimVocoder(nmf_iters=2, gl_iters=2).eval()
+            w_tiny = gl_tiny(torch.zeros((1, 128, 2)))
+            self.assertEqual(w_tiny.shape, (1, 2 * HOP_LENGTH))
+            self.assertTrue(torch.isfinite(w_tiny).all())
+
 
 if __name__ == "__main__":
     unittest.main()
