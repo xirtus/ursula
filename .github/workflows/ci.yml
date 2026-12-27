@@ -1,0 +1,64 @@
+name: CI (Rust Engine + Stage C3 Python)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-engine:
+    name: ursula-engine (cargo test --release)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run ursula-engine tests
+        run: cargo test --release --manifest-path crates/ursula-engine/Cargo.toml
+
+  python-c3:
+    name: Stage C3 Python checks
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile-check Stage C3 files
+        run: |
+          python3 -m py_compile \
+            python/train_ursula_uni_speech_cuda.py \
+            python/test_ursula_uni_speech_cuda.py \
+            scripts/align_and_embed_corpus.py \
+            scripts/test_align_and_embed_corpus.py \
+            scripts/colab_fetch_cinema_speech.py \
+            scripts/test_colab_fetch_cinema_speech.py \
+            scripts/train_speech_flow_128_overfit.py \
+            scripts/test_train_speech_flow_128_overfit.py
+
+      - name: Run stdlib Stage C3 unit tests
+        run: |
+          python3 -m unittest \
+            scripts/test_align_and_embed_corpus.py \
+            scripts/test_colab_fetch_cinema_speech.py
+
+      - name: Run torch/numpy Stage C3 unit tests
+        run: |
+          pip install --quiet numpy torch --extra-index-url https://download.pytorch.org/whl/cpu
+          python3 -m unittest \
+            python/test_ursula_uni_speech_cuda.py \
+            scripts/test_train_speech_flow_128_overfit.py
