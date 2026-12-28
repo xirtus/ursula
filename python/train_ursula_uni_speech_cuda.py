@@ -66,6 +66,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import talk_lexicon  # noqa: E402  (needs data/cmudict.dict.gz beside it)
 
 # ---------------------------------------------------------------------------
 # Locked Ursula Unified Speech & Speaker Binary Contracts
@@ -222,7 +225,9 @@ def _word_to_arpabet_stress(word_raw: str) -> List[Tuple[int, int]]:
     w = word_raw.lower().strip("'")
     if not w:
         return []
-    lex = _MINI_EN_LEXICON.get(w)
+    # The small table keeps unstressed function words; everything else comes from the
+    # full pronouncing dictionary. The letter rules below are only for made-up words.
+    lex = _MINI_EN_LEXICON.get(w) or talk_lexicon.pronounce(w)
     if lex is not None:
         out: List[Tuple[int, int]] = []
         for sym in lex:
@@ -1518,6 +1523,53 @@ def _load_records_from_tar_shards(
     }
 
 
+def _build_speaker_dataset_from_manifest(
+    manifest_path: Path,
+    n_mels: int = DEFAULT_SPEECH_MELS,
+    min_frames: int = 16,
+    min_clips: int = 2,
+) -> Dict[str, Any]:
+    """Clips grouped by the person who speaks (`source_dataset` + `speaker_id`).
+
+    The fetcher puts every person of a corpus into one folder, so grouping by folder
+    taught the model to tell corpora apart instead of people.
+    """
+    people: Dict[str, List[Dict[str, Any]]] = {}
+    for ent in scan_manifest_guard(manifest_path)["train"]:
+        who = str(ent.get("speaker_id") or ent.get("speaker") or "").strip()
+        if who:
+            people.setdefault(f"{ent.get('source_dataset') or ''}/{who}", []).append(ent)
+    people = {k: v for k, v in people.items() if len(v) >= int(min_clips)}
+    if len(people) < 2:
+        raise RuntimeError(f"Need at least 2 people with {min_clips}+ clips in {manifest_path}, got {len(people)}")
+    mel_fn = MelSpectrogramTorch(n_mels=n_mels, sr=SAMPLE_RATE, hop_length=HOP_LENGTH)
+    chunks: List[np.ndarray] = []
+    ids: List[int] = []
+    off = [0]
+    for i, who in enumerate(sorted(people)):
+        for ent in people[who]:
+            loaded = _read_entry_wav_f32(ent)
+            if loaded is None:
+                continue
+            wav, sr = loaded
+            if sr != SAMPLE_RATE:
+                wav = resample_to_48k_np(wav, sr, SAMPLE_RATE)
+            mel = mel_fn.extract_np(wav)
+            if mel.shape[1] < min_frames:
+                continue
+            chunks.append(mel.T)
+            ids.append(i)
+            off.append(off[-1] + mel.shape[1])
+    if not chunks:
+        raise RuntimeError(f"No readable clips in {manifest_path}")
+    return {
+        "mel_all": np.concatenate(chunks, axis=0).astype(np.float32),
+        "spk_ids": np.asarray(ids, dtype=np.int64),
+        "num_speakers": len(people),
+        "fr_offsets": np.asarray(off, dtype=np.int64),
+    }
+
+
 def _build_speaker_dataset_from_dirs(
     speech_dirs: Sequence[Path],
     n_mels: int = DEFAULT_SPEECH_MELS,
@@ -2406,14 +2458,18 @@ def voxspeech_loss_fn(
     vuv_logit = out["vuv_logit"].float()
     eng = out["energy"].float()
 
+    # Phone batches mark padding with a duration of zero. Frame batches have none, so
+    # for them every mean below is over all positions, as before.
+    real = (target_duration_s.float() > 0.0).float()
+    n_real = torch.sum(real).clamp(min=1.0)
     t_dur = torch.clamp(target_duration_s.float(), min=1e-4)
     t_vuv = target_vuv.float()
-    voiced_mask = (t_vuv > 0.5).float()
+    voiced_mask = (t_vuv > 0.5).float() * real
 
-    l_dur = torch.mean(torch.abs(torch.log(dur) - torch.log(t_dur)))
+    l_dur = torch.sum(real * torch.abs(torch.log(dur) - torch.log(t_dur))) / n_real
     l_f0 = torch.sum(voiced_mask * torch.abs(lf0 - target_log_f0.float())) / (torch.sum(voiced_mask) + 1e-5)
-    l_vuv = F.binary_cross_entropy_with_logits(vuv_logit, t_vuv)
-    l_eng = torch.mean(torch.abs(eng - target_energy.float()))
+    l_vuv = torch.sum(real * F.binary_cross_entropy_with_logits(vuv_logit, t_vuv, reduction="none")) / n_real
+    l_eng = torch.sum(real * torch.abs(eng - target_energy.float())) / n_real
     mel_w = float(mel_loss_weight)
     total = 2.0 * l_dur + 3.0 * l_f0 + 1.0 * l_vuv + 1.5 * l_eng
     if mel_w > 0.0:
@@ -3129,6 +3185,112 @@ def validate_speech_entries(
             _resolve_speaker_emb(ent, dim=DEFAULT_SPEAKER_DIM, require_speaker_emb=True)
 
 
+def phone_targets_from_frames(
+    frame_ph: np.ndarray,
+    frame_st: np.ndarray,
+    f0_hz: np.ndarray,
+    energy: np.ndarray,
+    frame_dt: float,
+) -> Dict[str, np.ndarray]:
+    """One row per spoken sound: how long it lasts, its pitch, voicing and loudness."""
+    T = min(len(frame_ph), len(frame_st), len(f0_hz), len(energy))
+    ph = np.asarray(frame_ph[:T], dtype=np.int64)
+    st = np.asarray(frame_st[:T], dtype=np.int64)
+    cuts = np.flatnonzero((np.diff(ph) != 0) | (np.diff(st) != 0)) + 1
+    starts = np.concatenate([[0], cuts]).astype(np.int64)
+    ends = np.concatenate([cuts, [T]]).astype(np.int64)
+    voiced = np.asarray(f0_hz[:T]) > 40.0
+    lf0 = np.zeros(len(starts), dtype=np.float32)
+    vuv = np.zeros(len(starts), dtype=np.float32)
+    eng = np.zeros(len(starts), dtype=np.float32)
+    for i, (a, b) in enumerate(zip(starts, ends)):
+        v = voiced[a:b]
+        eng[i] = float(np.mean(energy[a:b]))
+        if np.mean(v) >= 0.5:
+            vuv[i] = 1.0
+            lf0[i] = float(np.mean(np.log(f0_hz[a:b][v])))
+    return {
+        "ph": ph[starts],
+        "st": st[starts],
+        "dur": ((ends - starts) * float(frame_dt)).astype(np.float32),
+        "lf0": lf0,
+        "vuv": vuv,
+        "energy": eng,
+    }
+
+
+def _make_phone_manifest_batch_fn(
+    entries: List[Dict[str, Any]],
+    batch_size: int,
+    max_phones: int,
+    rng: np.random.Generator,
+    n_mels: int = DEFAULT_SPEECH_MELS,
+    require_speaker_emb: bool = True,
+):
+    """Batches with one token per spoken sound, which is how the model is asked to speak.
+
+    `Voxspk01ModelFile::infer_phrase` is given "P AH L IY S": five tokens. Training on
+    5 ms frames, where the same word is some eighty tokens, taught it a rhythm that never
+    comes up when it speaks. Features are measured once and kept in memory.
+    """
+    mel_fn = MelSpectrogramTorch(n_mels=n_mels, sr=SAMPLE_RATE, hop_length=HOP_LENGTH)
+    frame_dt = float(HOP_LENGTH) / float(SAMPLE_RATE)
+    ready: Dict[int, Dict[str, Any]] = {}
+
+    def _get(i: int) -> Dict[str, Any]:
+        if i not in ready:
+            ent = entries[i]
+            loaded = _read_entry_wav_f32(ent)
+            if loaded is None:
+                raise FileNotFoundError(f"Could not read WAV for entry {ent.get('uid') or ent.get('path')}")
+            wav, sr = loaded
+            if sr != SAMPLE_RATE:
+                wav = resample_to_48k_np(wav, sr, SAMPLE_RATE)
+            aligned = _load_aligned_frame_targets(ent, frame_dt=frame_dt, require_aligned=True)
+            assert aligned is not None
+            row: Dict[str, Any] = phone_targets_from_frames(
+                aligned[0], aligned[1], extract_f0_yin_fast(wav), mel_fn.extract_np(wav).mean(axis=0), frame_dt
+            )
+            em_raw = ent.get("emotion_vec")
+            if em_raw is not None and len(em_raw) > 0:
+                em = np.asarray(em_raw, dtype=np.float32)[:DEFAULT_EMOTION_DIM]
+            else:
+                em = _emotion_to_vec(str(ent.get("emotion") or ""), ent.get("nonverbal_tags"))
+            row["em"] = em
+            row["sk"] = _infer_sentence_kind_id(ent)
+            row["sp"] = _resolve_speaker_emb(
+                ent, dim=DEFAULT_SPEAKER_DIM, require_speaker_emb=require_speaker_emb
+            )
+            ready[i] = row
+        return ready[i]
+
+    def _next(_step: int):
+        rows = [_get(int(rng.integers(0, len(entries)))) for _ in range(batch_size)]
+        # Always from the first sound: the model only looks back, and it always starts there.
+        n = min(int(max_phones), max(len(r["ph"]) for r in rows))
+        ints = {k: np.zeros((batch_size, n), dtype=np.int64) for k in ("ph", "st")}
+        ints["ph"][:] = _SIL_ID
+        flts = {k: np.zeros((batch_size, n), dtype=np.float32) for k in ("dur", "lf0", "vuv", "energy")}
+        for b, r in enumerate(rows):
+            m = min(n, len(r["ph"]))
+            for k, arr in {**ints, **flts}.items():
+                arr[b, :m] = r[k][:m]
+        return (
+            torch.from_numpy(ints["ph"]),
+            torch.from_numpy(np.clip(ints["st"], 0, DEFAULT_N_STRESS - 1)),
+            torch.tensor([r["sk"] for r in rows], dtype=torch.int64),
+            torch.from_numpy(np.stack([r["em"] for r in rows]).astype(np.float32)),
+            torch.from_numpy(np.stack([r["sp"] for r in rows]).astype(np.float32)),
+            torch.from_numpy(flts["dur"]),
+            torch.from_numpy(flts["lf0"]),
+            torch.from_numpy(flts["vuv"]),
+            torch.from_numpy(flts["energy"]),
+            torch.zeros((batch_size, n_mels, n), dtype=torch.float32),
+        )
+
+    return _next
+
+
 def _make_speech_manifest_batch_fn(
     entries: List[Dict[str, Any]],
     batch_size: int,
@@ -3437,7 +3599,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Model / Training hyperparams (Stage C3 safe defaults: 128-mel, prosody-only,
     # forced alignment required, real C1 speaker embedding required; acoustic 128-mel
     # uses Flow matching in scripts/train_speech_flow_128_overfit.py)
-    p.add_argument("--n-mels", type=int, default=DEFAULT_UNIFIED_MELS, choices=[80, 128])
+    p.add_argument(
+        "--n-mels",
+        type=int,
+        default=None,
+        choices=[80, 128],
+        help="Default: 80 for --mode speaker (the only size the aligner and engine accept), else 128",
+    )
+    p.add_argument(
+        "--tokens",
+        choices=["auto", "phone", "frame"],
+        default="auto",
+        help="What one step of the speech model is: a spoken sound (as when it speaks) or a 5 ms frame. "
+        "auto = phone, except for clips without alignment or when its mel head is trained too",
+    )
+    p.add_argument("--max-phones", type=int, default=160, help="Longest line in sounds for --tokens phone")
     p.add_argument(
         "--prosody-only",
         action=argparse.BooleanOptionalAction,
@@ -3492,6 +3668,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cache_dir = Path(args.cache_dir) if args.cache_dir else None
     resume_path = Path(args.resume) if args.resume else None
     modes = ["speaker", "speech"] if args.mode == "all" else [args.mode]
+    speaker_mels = args.n_mels or DEFAULT_SPEECH_MELS
+    args.n_mels = args.n_mels or DEFAULT_UNIFIED_MELS
     reports: List[Dict[str, Any]] = []
 
     for m in modes:
@@ -3502,7 +3680,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 parts.append(
                     _build_speaker_dataset_from_dirs(
                         dirs,
-                        n_mels=args.n_mels,
+                        n_mels=speaker_mels,
                         cache_dir=cache_dir,
                         resample=bool(args.allow_sr_resample),
                     )
@@ -3514,18 +3692,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 parts.append(
                     _load_records_from_tar_shards(
                         tars,
-                        n_mels=args.n_mels,
+                        n_mels=speaker_mels,
                         max_clips=args.max_clips,
                         resample=bool(args.allow_sr_resample),
                     )
                 )
+            if args.speech_manifest.strip() and args.mode == "speaker":
+                parts.append(_build_speaker_dataset_from_manifest(Path(args.speech_manifest), n_mels=speaker_mels))
             if not parts:
-                raise ValueError("--speech-dirs or --shard-manifest is required for --mode speaker")
+                raise ValueError(
+                    "--speech-manifest, --speech-dirs or --shard-manifest is required for --mode speaker"
+                )
             data = _merge_speaker_datasets(parts)
 
-            n_fft, fmin, fmax = _get_mel_spec_params(args.n_mels)
+            n_fft, fmin, fmax = _get_mel_spec_params(speaker_mels)
             print(
-                f"[config] mode=speaker n_mels={args.n_mels} n_fft={n_fft} "
+                f"[config] mode=speaker n_mels={speaker_mels} n_fft={n_fft} "
                 f"fmin={fmin} fmax={fmax} hop={HOP_LENGTH} sr={SAMPLE_RATE}",
                 flush=True,
             )
@@ -3534,12 +3716,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             if init_bin:
                 enc = load_ursspk01_bin(init_bin, device=device)
-                if enc.n_mels != args.n_mels:
+                if enc.n_mels != speaker_mels:
                     raise ValueError(
-                        f"URSSPK01 init binary n_mels={enc.n_mels} mismatches --n-mels={args.n_mels}"
+                        f"URSSPK01 init binary n_mels={enc.n_mels} mismatches --n-mels={speaker_mels}"
                     )
             else:
-                enc = EcapaTinyTorch(n_mels=args.n_mels).to(device)
+                enc = EcapaTinyTorch(n_mels=speaker_mels).to(device)
             aam = AAMSoftmaxLossTorch(enc.emb_dim, max(2, int(data["num_speakers"]))).to(device)
 
             out_name = args.out_name or "ursula_ecapa_tiny.bin"
@@ -3593,9 +3775,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if args.mel_loss_weight is not None
                 else (0.0 if args.prosody_only else 10.0)
             )
+            tokens = args.tokens
+            if tokens == "auto":
+                tokens = "phone" if eff_mel_w == 0.0 and args.require_aligned else "frame"
+            if tokens == "phone" and eff_mel_w > 0.0:
+                raise ValueError("The mel head can only be trained with --tokens frame")
             n_fft, fmin, fmax = _get_mel_spec_params(args.n_mels)
             print(
-                f"[config] mode=speech n_mels={args.n_mels} n_fft={n_fft} "
+                f"[config] mode=speech tokens={tokens} n_mels={args.n_mels} n_fft={n_fft} "
                 f"fmin={fmin} fmax={fmax} hop={HOP_LENGTH} sr={SAMPLE_RATE} "
                 f"prosody_only={bool(args.prosody_only)} mel_loss_weight={eff_mel_w:.2f} "
                 f"require_aligned={bool(args.require_aligned)} "
@@ -3620,10 +3807,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 sp_model = VoxSpeechProsodyTorch(n_mels=args.n_mels).to(device)
 
-            out_name = args.out_name or "ursula_voxspeech_prosody.bin"
-            rep = train_speech_prosody(
-                sp_model,
-                _make_speech_manifest_batch_fn(
+            if tokens == "phone":
+                batch_fn = _make_phone_manifest_batch_fn(
+                    speech_entries,
+                    args.batch_size,
+                    args.max_phones,
+                    rng,
+                    n_mels=args.n_mels,
+                    require_speaker_emb=bool(args.require_speaker_emb),
+                )
+            else:
+                batch_fn = _make_speech_manifest_batch_fn(
                     speech_entries,
                     args.batch_size,
                     args.crop_frames,
@@ -3632,7 +3826,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     resample=bool(args.allow_sr_resample),
                     require_aligned=bool(args.require_aligned),
                     require_speaker_emb=bool(args.require_speaker_emb),
-                ),
+                )
+            out_name = args.out_name or "ursula_voxspeech_prosody.bin"
+            rep = train_speech_prosody(
+                sp_model,
+                batch_fn,
                 steps=args.steps,
                 lr=args.lr_speech,
                 log_every=args.log_every,
