@@ -2,6 +2,8 @@
 //! - Exact 42-phoneme inventory matching VOXFLOW1
 //! - Rich singing/lyric English lexicon covering sibilants, affricates, dentals,
 //!   stops, nasals, liquids, glides, and all vowels/diphthongs
+//! - Embedded BSD-2-Clause CMU Pronouncing Dictionary (`studio/anatomy/vendor/cmudict.gz`,
+//!   126k words) with inflectional suffixes and compound splits matching `python/talk_lexicon.py`
 //! - Comprehensive letter-to-sound rule fallback for out-of-vocabulary words
 //! - Automatic unstressed function-word schwa (`ax`) reduction (`to, the, and, for, of, in, a`, ...)
 //! - Automatic phrase-initial breath (`br`) insertion
@@ -12,6 +14,11 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
+
+/// Embedded raw CMU Pronouncing Dictionary (`BSD-2-Clause`, see `studio/anatomy/vendor/CMU-LICENSE`).
+const CMUDICT_GZ: &[u8] = include_bytes!("../../../studio/anatomy/vendor/cmudict.gz");
+const CMUDICT_MAX_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Exact 42-phoneme table matching VOXFLOW1 (`n_phonemes = 42`).
 pub const PHONEMES: [&str; 42] = [
@@ -127,12 +134,416 @@ pub fn default_phoneme_duration_s(id: usize) -> f32 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CmuEntry {
+    key_off: u32,
+    key_len: u16,
+    ph_off: u32,
+    ph_len: u16,
+}
+
+/// Compact, zero-dependency CMU Pronouncing Dictionary store (12 bytes/entry index,
+/// packed phoneme IDs mapped back to canonical `&'static str` entries in `PHONEMES`).
+pub struct CmuDict {
+    keys: String,
+    phones: Vec<u8>,
+    entries: Vec<CmuEntry>,
+}
+
+fn strip_variant_suffix(token: &str) -> &str {
+    if let Some(rest) = token.strip_suffix(')') {
+        if let Some(open) = rest.rfind('(') {
+            let digits = &rest[open + 1..];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return &rest[..open];
+            }
+        }
+    }
+    token
+}
+
+fn inflate_gzip_rfc1952(gz: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    if gz.len() < 18 || gz[0] != 0x1f || gz[1] != 0x8b || gz[2] != 8 {
+        return Err("invalid gzip header".to_string());
+    }
+    let flg = gz[3];
+    if flg & 0xe0 != 0 {
+        return Err("unsupported gzip header flags".to_string());
+    }
+    let mut pos = 10usize;
+    let body_end = gz.len() - 8;
+    if flg & 0x04 != 0 {
+        if pos + 2 > body_end {
+            return Err("truncated gzip FEXTRA length".to_string());
+        }
+        let xlen = u16::from_le_bytes([gz[pos], gz[pos + 1]]) as usize;
+        pos = pos
+            .checked_add(2 + xlen)
+            .filter(|&p| p <= body_end)
+            .ok_or_else(|| "truncated gzip FEXTRA payload".to_string())?;
+    }
+    if flg & 0x08 != 0 {
+        let nul = gz[pos..body_end]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| "unterminated gzip FNAME".to_string())?;
+        pos += nul + 1;
+    }
+    if flg & 0x10 != 0 {
+        let nul = gz[pos..body_end]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| "unterminated gzip FCOMMENT".to_string())?;
+        pos += nul + 1;
+    }
+    if flg & 0x02 != 0 {
+        if pos + 2 > body_end {
+            return Err("truncated gzip FHCRC".to_string());
+        }
+        let expected_hcrc = u16::from_le_bytes([gz[pos], gz[pos + 1]]);
+        let actual_hcrc = (crate::osing::crc32(&gz[..pos]) & 0xffff) as u16;
+        if actual_hcrc != expected_hcrc {
+            return Err("gzip header CRC mismatch".to_string());
+        }
+        pos += 2;
+    }
+    if pos >= body_end {
+        return Err("empty gzip deflate stream".to_string());
+    }
+    let out = crate::osing::inflate_rfc1951(&gz[pos..body_end], max_out)?;
+    let expected_crc = u32::from_le_bytes([
+        gz[body_end],
+        gz[body_end + 1],
+        gz[body_end + 2],
+        gz[body_end + 3],
+    ]);
+    let actual_crc = crate::osing::crc32(&out);
+    if actual_crc != expected_crc {
+        return Err(format!(
+            "gzip CRC32 mismatch (got {actual_crc:#010x}, expected {expected_crc:#010x})"
+        ));
+    }
+    let expected_isize = u32::from_le_bytes([
+        gz[body_end + 4],
+        gz[body_end + 5],
+        gz[body_end + 6],
+        gz[body_end + 7],
+    ]);
+    if (out.len() as u32) != expected_isize {
+        return Err(format!(
+            "gzip ISIZE mismatch (got {}, expected {expected_isize})",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+fn push_s_suffix(phs: &mut Vec<&'static str>) {
+    if let Some(&last) = phs.last() {
+        if matches!(last, "s" | "z" | "sh" | "zh" | "ch" | "jh") {
+            phs.push("ih");
+            phs.push("z");
+        } else if matches!(last, "p" | "t" | "k" | "f" | "th") {
+            phs.push("s");
+        } else {
+            phs.push("z");
+        }
+    }
+}
+
+fn push_ed_suffix(phs: &mut Vec<&'static str>) {
+    if let Some(&last) = phs.last() {
+        if matches!(last, "t" | "d") {
+            phs.push("ih");
+            phs.push("d");
+        } else if matches!(last, "p" | "k" | "f" | "th" | "s" | "sh" | "ch") {
+            phs.push("t");
+        } else {
+            phs.push("d");
+        }
+    }
+}
+
+fn stem_candidates(stem: &str, is_s_suffix: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
+    out.push(stem.to_string());
+    if is_s_suffix {
+        if let Some(no_e) = stem.strip_suffix('e') {
+            out.push(no_e.to_string());
+            if let Some(no_ie) = no_e.strip_suffix('i') {
+                out.push(format!("{no_ie}y"));
+            }
+        }
+        return out;
+    }
+    out.push(format!("{stem}e"));
+    let bytes = stem.as_bytes();
+    if bytes.len() > 2 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
+        out.push(stem[..stem.len() - 1].to_string());
+    }
+    if let Some(no_i) = stem.strip_suffix('i') {
+        out.push(format!("{no_i}y"));
+    }
+    out
+}
+
+impl CmuDict {
+    /// Parse CMUdict text lines (`word PH1 PH2 ...`), handling `#` inline comments,
+    /// case-insensitive words, `(2)` pronunciation variants (keeping the first entry),
+    /// and ARPAbet numeric stress digits.
+    pub fn from_text(text: &str) -> Self {
+        let mut keys = String::with_capacity(text.len() / 3);
+        let mut phones: Vec<u8> = Vec::with_capacity(text.len() / 4);
+        let mut entries: Vec<CmuEntry> = Vec::with_capacity(text.len() / 24);
+        let mut tmp_ids: Vec<u8> = Vec::with_capacity(16);
+
+        for raw_line in text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() || line.starts_with(";;;") {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let Some(raw_word) = parts.next() else {
+                continue;
+            };
+            let word = strip_variant_suffix(raw_word).to_ascii_lowercase();
+            if word.is_empty() {
+                continue;
+            }
+            tmp_ids.clear();
+            let mut valid = true;
+            for raw_ph in parts {
+                match phoneme_to_id(raw_ph) {
+                    Some(id) if id < PHONEMES.len() => tmp_ids.push(id as u8),
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid || tmp_ids.is_empty() {
+                continue;
+            }
+            let Ok(key_off) = u32::try_from(keys.len()) else {
+                break;
+            };
+            let Ok(key_len) = u16::try_from(word.len()) else {
+                continue;
+            };
+            let Ok(ph_off) = u32::try_from(phones.len()) else {
+                break;
+            };
+            let Ok(ph_len) = u16::try_from(tmp_ids.len()) else {
+                continue;
+            };
+            keys.push_str(&word);
+            phones.extend_from_slice(&tmp_ids);
+            entries.push(CmuEntry {
+                key_off,
+                key_len,
+                ph_off,
+                ph_len,
+            });
+        }
+
+        // Stable sort preserves first (primary) pronunciation when `(2)`/`(3)` variants exist.
+        entries.sort_by(|a, b| {
+            let ka = &keys[a.key_off as usize..a.key_off as usize + a.key_len as usize];
+            let kb = &keys[b.key_off as usize..b.key_off as usize + b.key_len as usize];
+            ka.cmp(kb)
+        });
+        entries.dedup_by(|later, earlier| {
+            let kl = &keys[later.key_off as usize..later.key_off as usize + later.key_len as usize];
+            let ke =
+                &keys[earlier.key_off as usize..earlier.key_off as usize + earlier.key_len as usize];
+            kl == ke
+        });
+        keys.shrink_to_fit();
+        phones.shrink_to_fit();
+        entries.shrink_to_fit();
+
+        Self {
+            keys,
+            phones,
+            entries,
+        }
+    }
+
+    /// Parse a gzip-compressed CMUdict file (`RFC 1952` + `osing::inflate_rfc1951`).
+    pub fn from_gzip(gz: &[u8]) -> Result<Self, String> {
+        let raw = inflate_gzip_rfc1952(gz, CMUDICT_MAX_UNCOMPRESSED_BYTES)?;
+        let text =
+            String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in cmudict: {e}"))?;
+        Ok(Self::from_text(&text))
+    }
+
+    /// Load a CMUdict file from disk (supports uncompressed text and `.gz`).
+    pub fn from_path(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("failed to read cmudict {}: {e}", path.display()))?;
+        if bytes.starts_with(&[0x1f, 0x8b]) {
+            Self::from_gzip(&bytes)
+        } else {
+            let text = String::from_utf8(bytes)
+                .map_err(|e| format!("invalid UTF-8 in cmudict {}: {e}", path.display()))?;
+            Ok(Self::from_text(&text))
+        }
+    }
+
+    /// Number of unique headwords loaded.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns true if no entries are loaded.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn get_exact(&self, lower_word: &str) -> Option<Vec<&'static str>> {
+        let idx = self
+            .entries
+            .binary_search_by(|e| {
+                let k = &self.keys[e.key_off as usize..e.key_off as usize + e.key_len as usize];
+                k.cmp(lower_word)
+            })
+            .ok()?;
+        let e = self.entries[idx];
+        let start = e.ph_off as usize;
+        let end = start + e.ph_len as usize;
+        Some(
+            self.phones[start..end]
+                .iter()
+                .map(|&id| id_to_phoneme(id as usize))
+                .collect(),
+        )
+    }
+
+    /// Direct case-insensitive lookup returning canonical stress-stripped 42-phoneme symbols.
+    pub fn lookup(&self, word: &str) -> Option<Vec<&'static str>> {
+        let lower = word.to_ascii_lowercase();
+        self.get_exact(&lower)
+    }
+
+    /// Lookup matching `python/talk_lexicon.py` precedence:
+    /// exact word -> `'s` possessive -> apostrophe-stripped -> `-s/-ed/-ing/-er/-ly` stem
+    /// restoration -> two-word compound split.
+    pub fn lookup_with_inflections(&self, raw_word: &str) -> Option<Vec<&'static str>> {
+        let normalized: String = raw_word
+            .chars()
+            .map(|c| match c {
+                '\u{2019}' | '\u{2018}' => '\'',
+                other => other.to_ascii_lowercase(),
+            })
+            .collect();
+        if normalized.is_empty() {
+            return None;
+        }
+        if let Some(phs) = self.get_exact(&normalized) {
+            return Some(phs);
+        }
+        let trimmed = normalized.trim_matches('\'');
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed != normalized {
+            if let Some(phs) = self.get_exact(trimmed) {
+                return Some(phs);
+            }
+        }
+        if let Some(stem) = trimmed.strip_suffix("'s") {
+            if let Some(mut phs) = self.lookup_with_inflections(stem) {
+                push_s_suffix(&mut phs);
+                return Some(phs);
+            }
+        }
+        let w: String = trimmed.chars().filter(|&c| c != '\'').collect();
+        if w.is_empty() {
+            return None;
+        }
+        if let Some(phs) = self.get_exact(&w) {
+            return Some(phs);
+        }
+
+        // Regular inflectional endings (matching `python/talk_lexicon.py`).
+        for &(end, kind) in &[
+            ("s", 0u8),
+            ("ed", 1u8),
+            ("ing", 2u8),
+            ("er", 3u8),
+            ("ly", 4u8),
+        ] {
+            if let Some(stem) = w.strip_suffix(end) {
+                if stem.len() >= 3 {
+                    for cand in stem_candidates(stem, kind == 0) {
+                        if let Some(mut phs) = self.get_exact(&cand) {
+                            match kind {
+                                0 => push_s_suffix(&mut phs),
+                                1 => push_ed_suffix(&mut phs),
+                                2 => {
+                                    phs.push("ih");
+                                    phs.push("ng");
+                                }
+                                3 => phs.push("er"),
+                                4 => {
+                                    if phs.last() == Some(&"l") {
+                                        phs.pop();
+                                    }
+                                    phs.push("l");
+                                    phs.push("iy");
+                                }
+                                _ => {}
+                            }
+                            return Some(phs);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Two-word compound split (both halves length >= 3).
+        if w.len() >= 6 && w.is_ascii() {
+            for cut in (3..=w.len() - 3).rev() {
+                if let (Some(mut a), Some(b)) =
+                    (self.get_exact(&w[..cut]), self.get_exact(&w[cut..]))
+                {
+                    a.extend(b);
+                    return Some(a);
+                }
+            }
+        }
+
+        None
+    }
+}
+
+/// Process-wide lazily inflated embedded BSD-2-Clause CMUdict (`studio/anatomy/vendor/cmudict.gz`).
+pub fn cmudict() -> &'static CmuDict {
+    static DICT: OnceLock<CmuDict> = OnceLock::new();
+    DICT.get_or_init(|| {
+        CmuDict::from_gzip(CMUDICT_GZ).expect("embedded studio/anatomy/vendor/cmudict.gz invalid")
+    })
+}
+
+/// Look up a word in the embedded BSD-2-Clause CMUdict (with inflection/compound fallback).
+pub fn lookup_cmudict(word: &str) -> Option<Vec<&'static str>> {
+    cmudict().lookup_with_inflections(word)
+}
+
 /// Convert a single English word (case-insensitive, punctuation ignored) into a sequence
 /// of canonical 42-phoneme symbols. Automatically applies unstressed function-word schwa
-/// (`ax`) reduction for words like `to, the, and, for, of, in, a`.
+/// (`ax`) reduction for words like `to, the, and, for, of, in, a`, then falls back to the
+/// embedded BSD-2-Clause CMUdict (~126k words), inflectional/compound resolution, and
+/// finally letter-to-sound rules for true OOV words.
 pub fn word_to_phonemes(raw_word: &str) -> Vec<&'static str> {
     let cleaned: String = raw_word
         .chars()
+        .map(|c| match c {
+            '\u{2019}' | '\u{2018}' => '\'',
+            other => other,
+        })
         .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
         .map(|c| c.to_ascii_lowercase())
         .collect();
@@ -143,27 +554,29 @@ pub fn word_to_phonemes(raw_word: &str) -> Vec<&'static str> {
     if let Some(phs) = lookup_lexicon(&cleaned) {
         return phs.to_vec();
     }
+    let trimmed = cleaned.trim_matches('\'');
+    if trimmed != cleaned && !trimmed.is_empty() {
+        if let Some(phs) = lookup_lexicon(trimmed) {
+            return phs.to_vec();
+        }
+    }
 
-    // Handle contractions / possessive `'s`
-    if let Some(stem) = cleaned.strip_suffix("'s") {
+    // Embedded BSD-2-Clause CMUdict (exact word, apostrophe handling, inflections, compounds).
+    if let Some(phs) = cmudict().lookup_with_inflections(&cleaned) {
+        return phs;
+    }
+
+    // Handle contractions / possessive `'s` for stems outside CMUdict.
+    if let Some(stem) = trimmed.strip_suffix("'s") {
         if !stem.is_empty() {
             let mut phs = word_to_phonemes(stem);
-            if let Some(&last) = phs.last() {
-                if matches!(last, "s" | "z" | "sh" | "zh" | "ch" | "jh") {
-                    phs.push("ih");
-                    phs.push("z");
-                } else if phoneme_to_id(last).map(is_unvoiced_id).unwrap_or(false) {
-                    phs.push("s");
-                } else {
-                    phs.push("z");
-                }
-            }
+            push_s_suffix(&mut phs);
             return phs;
         }
     }
 
-    // Fallback letter-to-sound rules (strip apostrophes for rule matching)
-    let alpha: String = cleaned.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    // Fallback letter-to-sound rules (strip apostrophes for rule matching).
+    let alpha: String = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).collect();
     if alpha.is_empty() {
         return Vec::new();
     }
@@ -1667,7 +2080,7 @@ pub fn lyric_to_phonemes_sv(lyric: &str, overrides: Option<&G2pOverrides>) -> G2
 }
 
 /// Convert an English word or phrase into phonemes using `overrides` (`g2p/en.json`) first,
-/// then Ursula's built-in 475-entry lexicon and rule fallback (zero GPL `cmudict`).
+/// then Ursula's built-in lexicon, embedded BSD-2-Clause CMUdict, and rule fallback.
 pub fn lyric_to_phonemes_en(lyric: &str, overrides: Option<&G2pOverrides>) -> G2pResult {
     let trimmed = lyric.trim();
     if trimmed.is_empty() {
@@ -1679,6 +2092,10 @@ pub fn lyric_to_phonemes_en(lyric: &str, overrides: Option<&G2pOverrides>) -> G2
     for raw_tok in trimmed.split_whitespace() {
         let cleaned: String = raw_tok
             .chars()
+            .map(|c| match c {
+                '\u{2019}' | '\u{2018}' => '\'',
+                other => other,
+            })
             .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
             .map(|c| c.to_ascii_lowercase())
             .collect();
@@ -2279,5 +2696,133 @@ mod tests {
             vec!["k", "ae", "f", "eh"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cmudict_notorious_words_punctuation_contractions_and_oov() {
+        // Sanity check embedded BSD-2-Clause CMUdict loaded cleanly.
+        let dict = cmudict();
+        assert!(dict.len() > 120_000, "unexpectedly small cmudict: {}", dict.len());
+
+        // Notorious PR #12 mispronunciations match CMUdict (lowercased, stress digits stripped).
+        let cases: &[(&str, &[&str])] = &[
+            ("police", &["p", "ah", "l", "iy", "s"]),
+            ("POLICE", &["p", "ah", "l", "iy", "s"]),
+            ("police!", &["p", "ah", "l", "iy", "s"]),
+            ("knight", &["n", "ay", "t"]),
+            ("(knight)", &["n", "ay", "t"]),
+            ("'knight'", &["n", "ay", "t"]),
+            ("colonel", &["k", "er", "n", "ah", "l"]),
+            ("colonel,", &["k", "er", "n", "ah", "l"]),
+            ("though", &["dh", "ow"]),
+            ("though...", &["dh", "ow"]),
+            ("enough", &["ih", "n", "ah", "f"]),
+            ("enough?", &["ih", "n", "ah", "f"]),
+            ("knife", &["n", "ay", "f"]),
+            ("read", &["r", "eh", "d"]),
+            ("island", &["ay", "l", "ah", "n", "d"]),
+            ("castle", &["k", "ae", "s", "ah", "l"]),
+            ("debt", &["d", "eh", "t"]),
+            ("doubt", &["d", "aw", "t"]),
+            ("subtle", &["s", "ah", "t", "ah", "l"]),
+            ("Wednesday", &["w", "eh", "n", "z", "d", "iy"]),
+            ("salmon", &["s", "ae", "m", "ah", "n"]),
+            ("sword", &["s", "ao", "r", "d"]),
+            ("receipt", &["r", "ih", "s", "iy", "t"]),
+            // Contractions, leading apostrophes, smart apostrophes, possessives
+            ("didn't", &["d", "ih", "d", "ah", "n", "t"]),
+            ("didn\u{2019}t", &["d", "ih", "d", "ah", "n", "t"]),
+            ("don't", &["d", "ow", "n", "t"]),
+            ("won't", &["w", "ow", "n", "t"]),
+            ("can't", &["k", "ae", "n", "t"]),
+            ("it's", &["ih", "t", "s"]),
+            ("'bout", &["b", "aw", "t"]),
+            ("'cause", &["k", "ah", "z"]),
+            ("police's", &["p", "ah", "l", "iy", "s", "ih", "z"]),
+            ("police\u{2019}s", &["p", "ah", "l", "iy", "s", "ih", "z"]),
+            ("knight's", &["n", "ay", "t", "s"]),
+        ];
+        for &(word, expected) in cases {
+            assert_eq!(word_to_phonemes(word), expected, "CMUdict mismatch for {word:?}");
+        }
+
+        // Inflectional suffixes on known stems
+        assert_eq!(
+            word_to_phonemes("policed"),
+            vec!["p", "ah", "l", "iy", "s", "t"]
+        );
+        assert_eq!(
+            word_to_phonemes("knightly"),
+            vec!["n", "ay", "t", "l", "iy"]
+        );
+
+        // Built-in function-word schwa reduction remains preserved over CMUdict.
+        assert_eq!(word_to_phonemes("the"), vec!["dh", "ax"]);
+        assert_eq!(word_to_phonemes("to"), vec!["t", "ax"]);
+
+        // OOV words gracefully fall back to letter-to-sound rules with valid 42-phoneme IDs.
+        assert_eq!(lookup_cmudict("zqxjkv"), None);
+        let oov = word_to_phonemes("zqxjkv");
+        assert!(!oov.is_empty());
+        for ph in &oov {
+            assert!(
+                phoneme_to_id(ph).is_some(),
+                "invalid OOV fallback phoneme {ph:?}"
+            );
+        }
+
+        // Phrase-level English G2P handles smart quotes and punctuation cleanly.
+        let phrase = lyric_to_phonemes_en("Police! Didn\u{2019}t the colonel read enough?", None);
+        assert!(phrase.phonemes.starts_with(&[
+            "p".to_string(),
+            "ah".to_string(),
+            "l".to_string(),
+            "iy".to_string(),
+            "s".to_string(),
+        ]));
+        assert!(phrase.phonemes.contains(&"dh".to_string()));
+        assert!(phrase.phonemes.contains(&"er".to_string()));
+    }
+
+    #[test]
+    fn test_cmudict_variant_comments_stress_and_uncompressed_path() {
+        // Matches PR #12 `python/data/cmudict.dict.gz` syntax: uppercase phones,
+        // numeric stress digits, inline `#` comments, and `(2)`/`(3)` variant entries.
+        let sample = "\
+;;; header comment
+police P AH0 L IY1 S # noun
+read R EH1 D
+read(2) R IY1 D
+didn't D IH1 D AH0 N T
+didn't(2) D IH1 D N T
+didn't(3) D IH1 D AH0 N
+colonel K ER1 N AH0 L
+knight N AY1 T
+";
+        let d = CmuDict::from_text(sample);
+        assert_eq!(d.len(), 5);
+        assert_eq!(d.lookup("POLICE"), Some(vec!["p", "ah", "l", "iy", "s"]));
+        // Primary pronunciation wins over `(2)`.
+        assert_eq!(d.lookup("read"), Some(vec!["r", "eh", "d"]));
+        assert_eq!(d.lookup("didn't"), Some(vec!["d", "ih", "d", "ah", "n", "t"]));
+        assert_eq!(d.lookup("colonel"), Some(vec!["k", "er", "n", "ah", "l"]));
+        assert_eq!(d.lookup("knight"), Some(vec!["n", "ay", "t"]));
+        assert_eq!(d.lookup("missing"), None);
+
+        // Uncompressed file loader round-trip.
+        let path = std::env::temp_dir().join(format!("ursula-cmudict-{}.dict", std::process::id()));
+        std::fs::write(&path, sample).expect("write temp cmudict");
+        let loaded = CmuDict::from_path(&path).expect("load uncompressed cmudict");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.len(), 5);
+        assert_eq!(loaded.lookup("police"), Some(vec!["p", "ah", "l", "iy", "s"]));
+
+        // Gzip error safety: bad magic, truncated input, corrupted CRC32.
+        assert!(inflate_gzip_rfc1952(b"not gzip", 1024).is_err());
+        assert!(inflate_gzip_rfc1952(&CMUDICT_GZ[..20], 1024).is_err());
+        let mut bad_crc = CMUDICT_GZ.to_vec();
+        let last = bad_crc.len() - 5;
+        bad_crc[last] ^= 0x01;
+        assert!(inflate_gzip_rfc1952(&bad_crc, CMUDICT_MAX_UNCOMPRESSED_BYTES).is_err());
     }
 }
