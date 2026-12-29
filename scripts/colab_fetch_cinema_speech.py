@@ -1307,6 +1307,15 @@ def _probe_audio_native_sr_hz(src_path: Path, default_sr: int = 0) -> int:
                     return int(sr)
             except Exception:
                 pass
+    if src_path.is_file():
+        try:
+            import soundfile as sf  # type: ignore
+
+            sr = int(sf.info(str(src_path)).samplerate)
+            if sr > 0:
+                return sr
+        except Exception:
+            pass
     ffprobe_bin = shutil.which("ffprobe")
     if ffprobe_bin and src_path.is_file():
         try:

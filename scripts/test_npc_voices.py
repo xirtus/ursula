@@ -162,6 +162,16 @@ class Verdict(unittest.TestCase):
     def test_word_errors(self):
         self.assertEqual(npc.word_errors("Put the gun down.", "put a gun"), (2, 4))
 
+    def test_limit_peak_only_clamps_above_threshold(self):
+        quiet = np.array([0.2, -0.5, 0.0], dtype=np.float32)
+        np.testing.assert_array_equal(npc.limit_peak(quiet, 0.95), quiet)
+        hot = np.array([1.9, -0.95, 0.0], dtype=np.float32)
+        np.testing.assert_allclose(npc.limit_peak(hot, 0.95), np.array([0.95, -0.475, 0.0], dtype=np.float32), atol=1e-6)
+        np.testing.assert_array_equal(npc.limit_peak(hot, 0.0), hot)
+        self.assertEqual(npc.limit_peak(np.array([], dtype=np.float32), 0.95).size, 0)
+        bad = np.array([float("inf"), 0.5], dtype=np.float32)
+        np.testing.assert_array_equal(npc.limit_peak(bad, 0.95), bad)
+
 
 @unittest.skipUnless(__import__("importlib").util.find_spec("pocketsphinx"), "pocketsphinx not installed")
 class SphinxAligner(unittest.TestCase):
