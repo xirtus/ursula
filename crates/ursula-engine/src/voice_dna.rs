@@ -2273,17 +2273,30 @@ impl Ursspk01ModelFile {
         let stem_b = self.required_tensor("stem.bias")?;
         let stem_nw = self.required_tensor("stem_norm.weight")?;
         let stem_nb = self.required_tensor("stem_norm.bias")?;
-        let mut x = conv1d_same_cl(&x_in, n_frames, n_mels, ch, 5, 1, 2, stem_w, stem_b);
+        let mut x = vec![0.0_f32; n_frames * ch];
+        let mut w_k_scratch = vec![0.0_f32; (ch * n_mels).max(width * width)];
+        conv1d_same_cl_into(
+            &x_in,
+            n_frames,
+            n_mels,
+            ch,
+            5,
+            1,
+            2,
+            stem_w,
+            stem_b,
+            &mut w_k_scratch,
+            &mut x,
+        );
         layer_norm_inplace(&mut x, n_frames, ch, stem_nw, stem_nb);
-        for v in &mut x {
-            *v = ecapa_gelu_approx(*v);
-        }
+        crate::nn::gelu_tanh_inplace(&mut x);
 
         // 3 SE-Res2Blocks (dilations = [2, 3, 4], scale = 4) with MFA collection.
         let mut mfa_in = vec![0.0_f32; n_frames * ch * n_blocks];
         let mut h = vec![0.0_f32; n_frames * ch];
         let mut h2 = vec![0.0_f32; n_frames * ch];
         let mut branch_in = vec![0.0_f32; n_frames * width];
+        let mut sp = vec![0.0_f32; n_frames * width];
         let mut prev_branch = vec![0.0_f32; n_frames * width];
         let mut se_mean = vec![0.0_f32; ch];
         let mut se_hid = vec![0.0_f32; se_dim];
@@ -2296,11 +2309,9 @@ impl Ursspk01ModelFile {
             let n1_b = self.required_tensor(&format!("blocks.{b}.norm1.bias"))?;
 
             // pw1 -> norm1 -> gelu_approx
-            linear_frames_into(&x, n_frames, ch, ch, pw1_w, pw1_b, &mut h);
+            crate::nn::linear_frame_major_f32(pw1_w, pw1_b, &x, n_frames, ch, ch, &mut h);
             layer_norm_inplace(&mut h, n_frames, ch, n1_w, n1_b);
-            for v in &mut h {
-                *v = ecapa_gelu_approx(*v);
-            }
+            crate::nn::gelu_tanh_inplace(&mut h);
 
             // Res2 split along channel axis (part 0 passes through untouched).
             for t in 0..n_frames {
@@ -2326,19 +2337,27 @@ impl Ursspk01ModelFile {
                 let br_b = self.required_tensor(&format!("blocks.{b}.branches.{s}.bias"))?;
                 let bn_w = self.required_tensor(&format!("blocks.{b}.branch_norms.{s}.weight"))?;
                 let bn_b = self.required_tensor(&format!("blocks.{b}.branch_norms.{s}.bias"))?;
-                let mut sp = conv1d_same_cl(
-                    &branch_in, n_frames, width, width, 3, dil, dil, br_w, br_b,
+                conv1d_same_cl_into(
+                    &branch_in,
+                    n_frames,
+                    width,
+                    width,
+                    3,
+                    dil,
+                    dil,
+                    br_w,
+                    br_b,
+                    &mut w_k_scratch,
+                    &mut sp,
                 );
                 layer_norm_inplace(&mut sp, n_frames, width, bn_w, bn_b);
-                for v in &mut sp {
-                    *v = ecapa_gelu_approx(*v);
-                }
+                crate::nn::gelu_tanh_inplace(&mut sp);
                 for t in 0..n_frames {
                     let src = &sp[t * width..(t + 1) * width];
                     let dst = &mut h2[t * ch + c_off..t * ch + c_off + width];
                     dst.copy_from_slice(src);
                 }
-                prev_branch.copy_from_slice(&sp);
+                std::mem::swap(&mut prev_branch, &mut sp);
             }
 
             // pw2 -> norm2
@@ -2346,7 +2365,7 @@ impl Ursspk01ModelFile {
             let pw2_b = self.required_tensor(&format!("blocks.{b}.pw2.bias"))?;
             let n2_w = self.required_tensor(&format!("blocks.{b}.norm2.weight"))?;
             let n2_b = self.required_tensor(&format!("blocks.{b}.norm2.bias"))?;
-            linear_frames_into(&h2, n_frames, ch, ch, pw2_w, pw2_b, &mut h);
+            crate::nn::linear_frame_major_f32(pw2_w, pw2_b, &h2, n_frames, ch, ch, &mut h);
             layer_norm_inplace(&mut h, n_frames, ch, n2_w, n2_b);
 
             // Squeeze-and-Excitation: mean(T) -> se1 -> ReLU -> se2 -> sigmoid
@@ -2393,19 +2412,17 @@ impl Ursspk01ModelFile {
         let mfa_nw = self.required_tensor("mfa_norm.weight")?;
         let mfa_nb = self.required_tensor("mfa_norm.bias")?;
         let mut mfa_out = vec![0.0_f32; n_frames * mfa];
-        linear_frames_into(
+        crate::nn::linear_frame_major_f32(
+            mfa_w,
+            mfa_b,
             &mfa_in,
             n_frames,
             ch * n_blocks,
             mfa,
-            mfa_w,
-            mfa_b,
             &mut mfa_out,
         );
         layer_norm_inplace(&mut mfa_out, n_frames, mfa, mfa_nw, mfa_nb);
-        for v in &mut mfa_out {
-            *v = ecapa_gelu_approx(*v);
-        }
+        crate::nn::gelu_tanh_inplace(&mut mfa_out);
 
         // Attentive Statistics Pooling (global mean + std context).
         let inv_t = 1.0 / n_frames as f64;
@@ -2438,26 +2455,44 @@ impl Ursspk01ModelFile {
         let asp2_w = self.required_tensor("asp_fc2.weight")?;
         let asp2_b = self.required_tensor("asp_fc2.bias")?;
 
-        let mut ctx = vec![0.0_f32; mfa * 3];
-        ctx[mfa..mfa * 2].copy_from_slice(&mu_gf);
-        ctx[mfa * 2..mfa * 3].copy_from_slice(&std_gf);
-        let mut asp_h = vec![0.0_f32; asp];
-        let mut attn = vec![0.0_f32; n_frames * mfa];
-        for t in 0..n_frames {
-            ctx[..mfa].copy_from_slice(&mfa_out[t * mfa..(t + 1) * mfa]);
-            linear_vec_into(&ctx, mfa * 3, asp, asp1_w, asp1_b, &mut asp_h);
-            for v in &mut asp_h {
-                *v = v.tanh();
+        // Fold constant global context [mu_g, std_g] into asp_fc1 bias once instead of per frame,
+        // then run both ASP projections as batched frame-major GEMMs (AMX/NEON).
+        let mut asp1_w0 = vec![0.0_f32; asp * mfa];
+        let mut asp1_bias_ctx = vec![0.0_f32; asp];
+        for o in 0..asp {
+            let w_row = &asp1_w[o * mfa * 3..(o + 1) * mfa * 3];
+            asp1_w0[o * mfa..(o + 1) * mfa].copy_from_slice(&w_row[..mfa]);
+            let mut b_acc = asp1_b[o] as f64;
+            let w1 = &w_row[mfa..mfa * 2];
+            let w2 = &w_row[mfa * 2..mfa * 3];
+            for c in 0..mfa {
+                b_acc += (w1[c] as f64) * (mu_gf[c] as f64) + (w2[c] as f64) * (std_gf[c] as f64);
             }
-            linear_vec_into(
-                &asp_h,
-                asp,
-                mfa,
-                asp2_w,
-                asp2_b,
-                &mut attn[t * mfa..(t + 1) * mfa],
-            );
+            asp1_bias_ctx[o] = b_acc as f32;
         }
+        let mut asp_h_all = vec![0.0_f32; n_frames * asp];
+        crate::nn::linear_frame_major_f32(
+            &asp1_w0,
+            &asp1_bias_ctx,
+            &mfa_out,
+            n_frames,
+            mfa,
+            asp,
+            &mut asp_h_all,
+        );
+        for v in &mut asp_h_all {
+            *v = v.tanh();
+        }
+        let mut attn = vec![0.0_f32; n_frames * mfa];
+        crate::nn::linear_frame_major_f32(
+            asp2_w,
+            asp2_b,
+            &asp_h_all,
+            n_frames,
+            asp,
+            mfa,
+            &mut attn,
+        );
 
         // Per-channel softmax over time (axis=1 in [B, T, mfa]) -> weighted mean & std.
         let mut pooled = vec![0.0_f32; mfa * 2];
@@ -2500,7 +2535,7 @@ impl Ursspk01ModelFile {
         let proj_w = self.required_tensor("proj.weight")?;
         let proj_b = self.required_tensor("proj.bias")?;
         let mut emb = vec![0.0_f32; emb_dim];
-        linear_vec_into(&pooled, mfa * 2, emb_dim, proj_w, proj_b, &mut emb);
+        crate::nn::linear_frame_major_f32(proj_w, proj_b, &pooled, 1, mfa * 2, emb_dim, &mut emb);
 
         // Exact match to _l2_normalize(emb, eps=1e-12).
         let mut sq = 0.0_f64;
@@ -2525,11 +2560,138 @@ impl Ursspk01ModelFile {
 
 const ECAPA_LN_EPS: f64 = 1e-5;
 
+#[cfg(target_os = "macos")]
+const URSSPK01_CBLAS_ROW_MAJOR: i32 = 101;
+#[cfg(target_os = "macos")]
+const URSSPK01_CBLAS_NO_TRANS: i32 = 111;
+#[cfg(target_os = "macos")]
+const URSSPK01_CBLAS_TRANS: i32 = 112;
+#[cfg(target_os = "macos")]
+const URSSPK01_AMX_MIN_MACS: usize = 65_536;
+
+#[cfg(target_os = "macos")]
+#[link(name = "Accelerate", kind = "framework")]
+extern "C" {
+    #[link_name = "cblas_sgemm$NEWLAPACK"]
+    fn ursspk01_cblas_sgemm(
+        order: i32,
+        trans_a: i32,
+        trans_b: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    );
+}
+
+#[cfg(target_os = "macos")]
 #[inline]
-fn ecapa_gelu_approx(x: f32) -> f32 {
-    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
-    let inner = SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x);
-    0.5 * x * (1.0 + inner.tanh())
+fn try_amx_gemm_nt_accum_f32(
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    c: &mut [f32],
+) -> bool {
+    if m == 0
+        || n < 16
+        || k < 16
+        || m.saturating_mul(n).saturating_mul(k) < URSSPK01_AMX_MIN_MACS
+    {
+        return false;
+    }
+    let (Some(a_len), Some(b_len), Some(c_len)) =
+        (m.checked_mul(k), n.checked_mul(k), m.checked_mul(n))
+    else {
+        return false;
+    };
+    if a.len() != a_len || b.len() != b_len || c.len() != c_len {
+        return false;
+    }
+    let (Ok(m_i), Ok(n_i), Ok(k_i)) =
+        (i32::try_from(m), i32::try_from(n), i32::try_from(k))
+    else {
+        return false;
+    };
+    // SAFETY: Dimensions verified positive and within `i32::MAX`; exact slice lengths match
+    // `a: [m, k]`, `b: [n, k]`, `c: [m, n]` for `CblasRowMajor` (`NoTrans`, `Trans`);
+    // `c` is exclusively borrowed and cannot alias `a` or `b`.
+    unsafe {
+        ursspk01_cblas_sgemm(
+            URSSPK01_CBLAS_ROW_MAJOR,
+            URSSPK01_CBLAS_NO_TRANS,
+            URSSPK01_CBLAS_TRANS,
+            m_i,
+            n_i,
+            k_i,
+            1.0,
+            a.as_ptr(),
+            k_i,
+            b.as_ptr(),
+            k_i,
+            1.0,
+            c.as_mut_ptr(),
+            n_i,
+        );
+    }
+    true
+}
+
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let n = a.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let n_vec16 = n & !15;
+        let n_vec4 = n & !3;
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        // SAFETY: `a.len() == b.len() == n`, `n_vec16 <= n_vec4 <= n`, AdvSIMD/NEON mandatory
+        // on `aarch64`, and `vld1q_f32` requires only `f32` alignment.
+        unsafe {
+            let mut s0 = vdupq_n_f32(0.0);
+            let mut s1 = vdupq_n_f32(0.0);
+            let mut s2 = vdupq_n_f32(0.0);
+            let mut s3 = vdupq_n_f32(0.0);
+            let mut i = 0usize;
+            while i < n_vec16 {
+                s0 = vfmaq_f32(s0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+                s1 = vfmaq_f32(s1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
+                s2 = vfmaq_f32(s2, vld1q_f32(ap.add(i + 8)), vld1q_f32(bp.add(i + 8)));
+                s3 = vfmaq_f32(s3, vld1q_f32(ap.add(i + 12)), vld1q_f32(bp.add(i + 12)));
+                i += 16;
+            }
+            let mut sv = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+            while i < n_vec4 {
+                sv = vfmaq_f32(sv, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+                i += 4;
+            }
+            let mut acc = vaddvq_f32(sv);
+            while i < n {
+                acc += *ap.add(i) * *bp.add(i);
+                i += 1;
+            }
+            acc
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut acc = 0.0_f32;
+        for i in 0..n {
+            acc += a[i] * b[i];
+        }
+        acc
+    }
 }
 
 fn layer_norm_inplace(x: &mut [f32], n_frames: usize, dim: usize, gamma: &[f32], beta: &[f32]) {
@@ -2564,38 +2726,16 @@ fn linear_vec_into(
     out: &mut [f32],
 ) {
     for o in 0..out_dim {
-        let w_row = &weight[o * in_dim..(o + 1) * in_dim];
-        let mut acc = bias[o];
-        for i in 0..in_dim {
-            acc += w_row[i] * x[i];
-        }
-        out[o] = acc;
+        out[o] = bias[o] + dot_f32(&weight[o * in_dim..(o + 1) * in_dim], x);
     }
 }
 
-fn linear_frames_into(
-    x: &[f32],
-    n_frames: usize,
-    in_dim: usize,
-    out_dim: usize,
-    weight: &[f32],
-    bias: &[f32],
-    out: &mut [f32],
-) {
-    for t in 0..n_frames {
-        linear_vec_into(
-            &x[t * in_dim..(t + 1) * in_dim],
-            in_dim,
-            out_dim,
-            weight,
-            bias,
-            &mut out[t * out_dim..(t + 1) * out_dim],
-        );
-    }
-}
-
+/// Accelerated channels-last `Conv1d` with zero-padding (`out [T, c_out]`).
+/// Uses per-tap weight packing `[c_out, c_in]` and zero-copy contiguous input slices
+/// dispatched to Apple Silicon AMX `cblas_sgemm$NEWLAPACK` (`beta = 1.0`) on macOS,
+/// with NEON-vectorized dot products as fallback for small shapes / other platforms.
 #[allow(clippy::too_many_arguments)]
-fn conv1d_same_cl(
+fn conv1d_same_cl_into(
     x: &[f32],
     n_frames: usize,
     c_in: usize,
@@ -2605,30 +2745,64 @@ fn conv1d_same_cl(
     pad: usize,
     weight: &[f32],
     bias: &[f32],
-) -> Vec<f32> {
-    // Weight layout is [c_out, c_in, kernel_size], activations are channels-last [T, C].
-    let mut out = vec![0.0_f32; n_frames * c_out];
-    let t_max = n_frames as isize;
+    w_k_scratch: &mut [f32],
+    out: &mut [f32],
+) {
+    debug_assert_eq!(x.len(), n_frames * c_in);
+    debug_assert_eq!(weight.len(), c_out * c_in * kernel_size);
+    debug_assert_eq!(bias.len(), c_out);
+    debug_assert_eq!(out.len(), n_frames * c_out);
+    let wk_len = c_out * c_in;
+    debug_assert!(w_k_scratch.len() >= wk_len);
+
+    if n_frames == 0 || c_out == 0 {
+        return;
+    }
     for t in 0..n_frames {
-        let out_row = &mut out[t * c_out..(t + 1) * c_out];
-        out_row.copy_from_slice(bias);
-        for k in 0..kernel_size {
-            let ti = t as isize + (k * dilation) as isize - pad as isize;
-            if ti < 0 || ti >= t_max {
-                continue;
+        out[t * c_out..(t + 1) * c_out].copy_from_slice(bias);
+    }
+    if c_in == 0 || kernel_size == 0 {
+        return;
+    }
+
+    let w_k = &mut w_k_scratch[..wk_len];
+    let n_i = n_frames as isize;
+
+    for k in 0..kernel_size {
+        let shift = (k * dilation) as isize - pad as isize;
+        let t_start = (-shift).max(0) as usize;
+        let t_end = (n_i - shift).min(n_i).max(0) as usize;
+        if t_start >= t_end {
+            continue;
+        }
+        let ti_start = (t_start as isize + shift) as usize;
+        let m_valid = t_end - t_start;
+
+        // Pack single kernel tap `[c_out, c_in]` contiguously for GEMM/NEON.
+        for co in 0..c_out {
+            let src_co = &weight[co * c_in * kernel_size..(co + 1) * c_in * kernel_size];
+            let dst_co = &mut w_k[co * c_in..(co + 1) * c_in];
+            for ci in 0..c_in {
+                dst_co[ci] = src_co[ci * kernel_size + k];
             }
-            let x_row = &x[ti as usize * c_in..(ti as usize + 1) * c_in];
+        }
+
+        let x_slice = &x[ti_start * c_in..(ti_start + m_valid) * c_in];
+        let o_slice = &mut out[t_start * c_out..t_end * c_out];
+
+        #[cfg(target_os = "macos")]
+        if try_amx_gemm_nt_accum_f32(x_slice, w_k, m_valid, c_out, c_in, o_slice) {
+            continue;
+        }
+
+        for tm in 0..m_valid {
+            let x_row = &x_slice[tm * c_in..(tm + 1) * c_in];
+            let o_row = &mut o_slice[tm * c_out..(tm + 1) * c_out];
             for co in 0..c_out {
-                let w_co = &weight[co * c_in * kernel_size..(co + 1) * c_in * kernel_size];
-                let mut acc = 0.0_f32;
-                for ci in 0..c_in {
-                    acc += w_co[ci * kernel_size + k] * x_row[ci];
-                }
-                out_row[co] += acc;
+                o_row[co] += dot_f32(&w_k[co * c_in..(co + 1) * c_in], x_row);
             }
         }
     }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -3072,6 +3246,369 @@ mod tests {
         let (bytes_small, _) = build_synthetic_ursspk01(8, 8, 8, 4);
         let small = Ursspk01ModelFile::from_bytes(&bytes_small).expect("valid small URSSPK01");
         assert!(small.infer_embedding(&vec![0.1; 8 * 4], 4).is_err());
+    }
+
+    #[inline]
+    fn ecapa_gelu_approx_scalar(x: f32) -> f32 {
+        const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+        let inner = SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x);
+        0.5 * x * (1.0 + inner.tanh())
+    }
+
+    #[inline]
+    fn linear_vec_scalar(
+        x: &[f32],
+        in_dim: usize,
+        out_dim: usize,
+        weight: &[f32],
+        bias: &[f32],
+        out: &mut [f32],
+    ) {
+        for o in 0..out_dim {
+            let w_row = &weight[o * in_dim..(o + 1) * in_dim];
+            let mut acc = bias[o];
+            for i in 0..in_dim {
+                acc += w_row[i] * x[i];
+            }
+            out[o] = acc;
+        }
+    }
+
+    fn linear_frames_scalar(
+        x: &[f32],
+        n_frames: usize,
+        in_dim: usize,
+        out_dim: usize,
+        weight: &[f32],
+        bias: &[f32],
+        out: &mut [f32],
+    ) {
+        for t in 0..n_frames {
+            linear_vec_scalar(
+                &x[t * in_dim..(t + 1) * in_dim],
+                in_dim,
+                out_dim,
+                weight,
+                bias,
+                &mut out[t * out_dim..(t + 1) * out_dim],
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_same_cl_scalar(
+        x: &[f32],
+        n_frames: usize,
+        c_in: usize,
+        c_out: usize,
+        kernel_size: usize,
+        dilation: usize,
+        pad: usize,
+        weight: &[f32],
+        bias: &[f32],
+    ) -> Vec<f32> {
+        let mut out = vec![0.0_f32; n_frames * c_out];
+        let t_max = n_frames as isize;
+        for t in 0..n_frames {
+            let out_row = &mut out[t * c_out..(t + 1) * c_out];
+            out_row.copy_from_slice(bias);
+            for k in 0..kernel_size {
+                let ti = t as isize + (k * dilation) as isize - pad as isize;
+                if ti < 0 || ti >= t_max {
+                    continue;
+                }
+                let x_row = &x[ti as usize * c_in..(ti as usize + 1) * c_in];
+                for co in 0..c_out {
+                    let w_co = &weight[co * c_in * kernel_size..(co + 1) * c_in * kernel_size];
+                    let mut acc = 0.0_f32;
+                    for ci in 0..c_in {
+                        acc += w_co[ci * kernel_size + k] * x_row[ci];
+                    }
+                    out_row[co] += acc;
+                }
+            }
+        }
+        out
+    }
+
+    fn infer_embedding_scalar(
+        model: &Ursspk01ModelFile,
+        mel_n_by_t: &[f32],
+        n_frames: usize,
+    ) -> [f32; VOICE_DNA_DIM] {
+        let n_mels = model.header.n_mels as usize;
+        let ch = model.header.channels as usize;
+        let mfa = model.header.mfa_dim as usize;
+        let emb_dim = model.header.emb_dim as usize;
+        let width = model.header.width();
+        let se_dim = model.header.se_dim();
+        let asp = URSSPK01_ASP_HIDDEN;
+        let n_blocks = URSSPK01_DILATIONS.len();
+
+        let mut x_in = vec![0.0_f32; n_mels * n_frames];
+        for m in 0..n_mels {
+            let src_row = &mel_n_by_t[m * n_frames..(m + 1) * n_frames];
+            for (t, &val) in src_row.iter().enumerate() {
+                x_in[t * n_mels + m] = val;
+            }
+        }
+        let stem_w = model.required_tensor("stem.weight").unwrap();
+        let stem_b = model.required_tensor("stem.bias").unwrap();
+        let stem_nw = model.required_tensor("stem_norm.weight").unwrap();
+        let stem_nb = model.required_tensor("stem_norm.bias").unwrap();
+        let mut x = conv1d_same_cl_scalar(&x_in, n_frames, n_mels, ch, 5, 1, 2, stem_w, stem_b);
+        layer_norm_inplace(&mut x, n_frames, ch, stem_nw, stem_nb);
+        for v in &mut x {
+            *v = ecapa_gelu_approx_scalar(*v);
+        }
+
+        let mut mfa_in = vec![0.0_f32; n_frames * ch * n_blocks];
+        let mut h = vec![0.0_f32; n_frames * ch];
+        let mut h2 = vec![0.0_f32; n_frames * ch];
+        let mut branch_in = vec![0.0_f32; n_frames * width];
+        let mut prev_branch = vec![0.0_f32; n_frames * width];
+        let mut se_mean = vec![0.0_f32; ch];
+        let mut se_hid = vec![0.0_f32; se_dim];
+        let mut se_gate = vec![0.0_f32; ch];
+
+        for (b, &dil) in URSSPK01_DILATIONS.iter().enumerate() {
+            let pw1_w = model.required_tensor(&format!("blocks.{b}.pw1.weight")).unwrap();
+            let pw1_b = model.required_tensor(&format!("blocks.{b}.pw1.bias")).unwrap();
+            let n1_w = model.required_tensor(&format!("blocks.{b}.norm1.weight")).unwrap();
+            let n1_b = model.required_tensor(&format!("blocks.{b}.norm1.bias")).unwrap();
+            linear_frames_scalar(&x, n_frames, ch, ch, pw1_w, pw1_b, &mut h);
+            layer_norm_inplace(&mut h, n_frames, ch, n1_w, n1_b);
+            for v in &mut h {
+                *v = ecapa_gelu_approx_scalar(*v);
+            }
+            for t in 0..n_frames {
+                h2[t * ch..t * ch + width].copy_from_slice(&h[t * ch..t * ch + width]);
+            }
+            for s in 0..(URSSPK01_SCALE - 1) {
+                let c_off = (s + 1) * width;
+                for t in 0..n_frames {
+                    let dst = &mut branch_in[t * width..(t + 1) * width];
+                    let src = &h[t * ch + c_off..t * ch + c_off + width];
+                    if s == 0 {
+                        dst.copy_from_slice(src);
+                    } else {
+                        let prev = &prev_branch[t * width..(t + 1) * width];
+                        for j in 0..width {
+                            dst[j] = src[j] + prev[j];
+                        }
+                    }
+                }
+                let br_w = model
+                    .required_tensor(&format!("blocks.{b}.branches.{s}.weight"))
+                    .unwrap();
+                let br_b = model
+                    .required_tensor(&format!("blocks.{b}.branches.{s}.bias"))
+                    .unwrap();
+                let bn_w = model
+                    .required_tensor(&format!("blocks.{b}.branch_norms.{s}.weight"))
+                    .unwrap();
+                let bn_b = model
+                    .required_tensor(&format!("blocks.{b}.branch_norms.{s}.bias"))
+                    .unwrap();
+                let mut sp = conv1d_same_cl_scalar(
+                    &branch_in, n_frames, width, width, 3, dil, dil, br_w, br_b,
+                );
+                layer_norm_inplace(&mut sp, n_frames, width, bn_w, bn_b);
+                for v in &mut sp {
+                    *v = ecapa_gelu_approx_scalar(*v);
+                }
+                for t in 0..n_frames {
+                    h2[t * ch + c_off..t * ch + c_off + width]
+                        .copy_from_slice(&sp[t * width..(t + 1) * width]);
+                }
+                prev_branch.copy_from_slice(&sp);
+            }
+            let pw2_w = model.required_tensor(&format!("blocks.{b}.pw2.weight")).unwrap();
+            let pw2_b = model.required_tensor(&format!("blocks.{b}.pw2.bias")).unwrap();
+            let n2_w = model.required_tensor(&format!("blocks.{b}.norm2.weight")).unwrap();
+            let n2_b = model.required_tensor(&format!("blocks.{b}.norm2.bias")).unwrap();
+            linear_frames_scalar(&h2, n_frames, ch, ch, pw2_w, pw2_b, &mut h);
+            layer_norm_inplace(&mut h, n_frames, ch, n2_w, n2_b);
+
+            se_mean.fill(0.0);
+            for t in 0..n_frames {
+                let row = &h[t * ch..(t + 1) * ch];
+                for c in 0..ch {
+                    se_mean[c] += row[c];
+                }
+            }
+            let inv_t = 1.0 / n_frames as f32;
+            for v in &mut se_mean {
+                *v *= inv_t;
+            }
+            let se1_w = model.required_tensor(&format!("blocks.{b}.se1.weight")).unwrap();
+            let se1_b = model.required_tensor(&format!("blocks.{b}.se1.bias")).unwrap();
+            let se2_w = model.required_tensor(&format!("blocks.{b}.se2.weight")).unwrap();
+            let se2_b = model.required_tensor(&format!("blocks.{b}.se2.bias")).unwrap();
+            linear_vec_scalar(&se_mean, ch, se_dim, se1_w, se1_b, &mut se_hid);
+            for v in &mut se_hid {
+                *v = v.max(0.0);
+            }
+            linear_vec_scalar(&se_hid, se_dim, ch, se2_w, se2_b, &mut se_gate);
+            for v in &mut se_gate {
+                *v = 1.0 / (1.0 + (-*v).exp());
+            }
+            let mfa_stride = ch * n_blocks;
+            for t in 0..n_frames {
+                let x_row = &mut x[t * ch..(t + 1) * ch];
+                let h_row = &h[t * ch..(t + 1) * ch];
+                for c in 0..ch {
+                    x_row[c] += h_row[c] * se_gate[c];
+                }
+                mfa_in[t * mfa_stride + b * ch..t * mfa_stride + (b + 1) * ch]
+                    .copy_from_slice(x_row);
+            }
+        }
+
+        let mfa_w = model.required_tensor("mfa.weight").unwrap();
+        let mfa_b = model.required_tensor("mfa.bias").unwrap();
+        let mfa_nw = model.required_tensor("mfa_norm.weight").unwrap();
+        let mfa_nb = model.required_tensor("mfa_norm.bias").unwrap();
+        let mut mfa_out = vec![0.0_f32; n_frames * mfa];
+        linear_frames_scalar(&mfa_in, n_frames, ch * n_blocks, mfa, mfa_w, mfa_b, &mut mfa_out);
+        layer_norm_inplace(&mut mfa_out, n_frames, mfa, mfa_nw, mfa_nb);
+        for v in &mut mfa_out {
+            *v = ecapa_gelu_approx_scalar(*v);
+        }
+
+        let inv_t = 1.0 / n_frames as f64;
+        let mut mu_g = vec![0.0_f64; mfa];
+        for t in 0..n_frames {
+            let row = &mfa_out[t * mfa..(t + 1) * mfa];
+            for c in 0..mfa {
+                mu_g[c] += row[c] as f64;
+            }
+        }
+        for v in &mut mu_g {
+            *v *= inv_t;
+        }
+        let mut var_g = vec![0.0_f64; mfa];
+        for t in 0..n_frames {
+            let row = &mfa_out[t * mfa..(t + 1) * mfa];
+            for c in 0..mfa {
+                let d = row[c] as f64 - mu_g[c];
+                var_g[c] += d * d;
+            }
+        }
+        let mu_gf: Vec<f32> = mu_g.iter().map(|&v| v as f32).collect();
+        let std_gf: Vec<f32> = var_g
+            .iter()
+            .map(|&v| ((v * inv_t + 1e-6).sqrt()) as f32)
+            .collect();
+
+        let asp1_w = model.required_tensor("asp_fc1.weight").unwrap();
+        let asp1_b = model.required_tensor("asp_fc1.bias").unwrap();
+        let asp2_w = model.required_tensor("asp_fc2.weight").unwrap();
+        let asp2_b = model.required_tensor("asp_fc2.bias").unwrap();
+        let mut ctx = vec![0.0_f32; mfa * 3];
+        ctx[mfa..mfa * 2].copy_from_slice(&mu_gf);
+        ctx[mfa * 2..mfa * 3].copy_from_slice(&std_gf);
+        let mut asp_h = vec![0.0_f32; asp];
+        let mut attn = vec![0.0_f32; n_frames * mfa];
+        for t in 0..n_frames {
+            ctx[..mfa].copy_from_slice(&mfa_out[t * mfa..(t + 1) * mfa]);
+            linear_vec_scalar(&ctx, mfa * 3, asp, asp1_w, asp1_b, &mut asp_h);
+            for v in &mut asp_h {
+                *v = v.tanh();
+            }
+            linear_vec_scalar(
+                &asp_h,
+                asp,
+                mfa,
+                asp2_w,
+                asp2_b,
+                &mut attn[t * mfa..(t + 1) * mfa],
+            );
+        }
+
+        let mut pooled = vec![0.0_f32; mfa * 2];
+        let mut w_col = vec![0.0_f64; n_frames];
+        for c in 0..mfa {
+            let mut max_l = f32::NEG_INFINITY;
+            for t in 0..n_frames {
+                max_l = max_l.max(attn[t * mfa + c]);
+            }
+            let mut sum_e = 0.0_f64;
+            for t in 0..n_frames {
+                let e = ((attn[t * mfa + c] - max_l) as f64).exp();
+                w_col[t] = e;
+                sum_e += e;
+            }
+            let inv_sum = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+            let mut w_mu = 0.0_f64;
+            for t in 0..n_frames {
+                let a = w_col[t] * inv_sum;
+                w_col[t] = a;
+                w_mu += a * (mfa_out[t * mfa + c] as f64);
+            }
+            let mut w_var = 0.0_f64;
+            for t in 0..n_frames {
+                let d = mfa_out[t * mfa + c] as f64 - w_mu;
+                w_var += w_col[t] * d * d;
+            }
+            pooled[c] = w_mu as f32;
+            pooled[mfa + c] = (w_var.max(0.0) + 1e-6).sqrt() as f32;
+        }
+        let pool_nw = model.required_tensor("pool_norm.weight").unwrap();
+        let pool_nb = model.required_tensor("pool_norm.bias").unwrap();
+        layer_norm_inplace(&mut pooled, 1, mfa * 2, pool_nw, pool_nb);
+        let proj_w = model.required_tensor("proj.weight").unwrap();
+        let proj_b = model.required_tensor("proj.bias").unwrap();
+        let mut emb = vec![0.0_f32; emb_dim];
+        linear_vec_scalar(&pooled, mfa * 2, emb_dim, proj_w, proj_b, &mut emb);
+        let mut sq = 0.0_f64;
+        for &v in &emb {
+            let d = v as f64;
+            sq += d * d;
+        }
+        let inv = 1.0 / (sq + 1e-12).sqrt().max(1e-12);
+        let mut out = [0.0_f32; VOICE_DNA_DIM];
+        for i in 0..VOICE_DNA_DIM {
+            out[i] = ((emb[i] as f64) * inv) as f32;
+        }
+        out
+    }
+
+    #[test]
+    fn test_ursspk01_fast_matches_scalar_under_1e5() {
+        // 1. Small synthetic model (exercises NEON/fallback paths & edge frames).
+        for (n_mels, ch, mfa, n_frames) in [(8u32, 8u32, 8u32, 12usize), (80, 256, 512, 64)] {
+            let (bytes, _) = build_synthetic_ursspk01(n_mels, ch, mfa, 256);
+            let model = Ursspk01ModelFile::from_bytes(&bytes).expect("valid URSSPK01 decode");
+            let mut mel = vec![0.0_f32; n_mels as usize * n_frames];
+            for m in 0..n_mels as usize {
+                for t in 0..n_frames {
+                    mel[m * n_frames + t] = ((m as f32 * 0.37 + t as f32 * 0.19).sin()) * 0.6
+                        + ((m as f32 * 0.13 - t as f32 * 0.29).cos()) * 0.3;
+                }
+            }
+
+            let t_sc = Instant::now();
+            let emb_scalar = infer_embedding_scalar(&model, &mel, n_frames);
+            let scalar_ms = t_sc.elapsed().as_secs_f64() * 1000.0;
+
+            let t_fa = Instant::now();
+            let emb_fast = model.infer_embedding(&mel, n_frames).expect("fast infer");
+            let fast_ms = t_fa.elapsed().as_secs_f64() * 1000.0;
+
+            let mut max_diff = 0.0_f32;
+            for i in 0..VOICE_DNA_DIM {
+                max_diff = max_diff.max((emb_fast[i] - emb_scalar[i]).abs());
+            }
+            eprintln!(
+                "URSSPK01 ({n_mels},{ch},{mfa},256) T={n_frames}: scalar={scalar_ms:.2} ms fast={fast_ms:.2} ms ({:.1}x) max_abs_diff={max_diff:.2e}",
+                scalar_ms / fast_ms.max(1e-6),
+            );
+            assert!(
+                max_diff < 1e-5,
+                "URSSPK01 fast vs scalar drift {max_diff:.3e} >= 1e-5 for ({n_mels},{ch},{mfa}) T={n_frames}"
+            );
+        }
     }
 
     #[test]

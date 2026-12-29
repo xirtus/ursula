@@ -50,7 +50,11 @@ jobs:
             scripts/train_speech_flow_128_overfit.py \
             scripts/test_train_speech_flow_128_overfit.py \
             scripts/export_spkflow1.py \
-            scripts/test_export_spkflow1.py
+            scripts/test_export_spkflow1.py \
+            python/talk_lexicon.py \
+            scripts/npc_voices.py \
+            scripts/test_npc_voices.py
+          bash -n scripts/train_npc_voices.sh
 
       - name: Run stdlib Stage C3 unit tests
         run: |
@@ -60,8 +64,9 @@ jobs:
 
       - name: Run torch/numpy Stage C3 unit tests
         run: |
-          pip install --quiet numpy torch --extra-index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet numpy torch pocketsphinx --extra-index-url https://download.pytorch.org/whl/cpu
           python3 -m unittest \
             python/test_ursula_uni_speech_cuda.py \
             scripts/test_train_speech_flow_128_overfit.py \
-            scripts/test_export_spkflow1.py
+            scripts/test_export_spkflow1.py \
+            scripts/test_npc_voices.py

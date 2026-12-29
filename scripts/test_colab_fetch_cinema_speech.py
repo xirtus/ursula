@@ -937,6 +937,38 @@ class TestColabFetchCinemaSpeech(unittest.TestCase):
             self.assertTrue(all(fetcher.needs_whisper_transcript(r["text"]) for r in multi_recs))
             self.assertEqual([r["text"] for r in single_recs], ["One short sentence."])
 
+    def test_probe_audio_native_sr_uses_soundfile_before_ffprobe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            flac = Path(td) / "clip.flac"
+            flac.write_bytes(b"fLaC")
+            fake_sf = types.SimpleNamespace(
+                info=lambda _p: types.SimpleNamespace(samplerate=24000),
+            )
+            with mock.patch.dict(sys.modules, {"soundfile": fake_sf}):
+                with mock.patch.object(
+                    fetcher.subprocess,
+                    "run",
+                    side_effect=AssertionError("ffprobe must not run when soundfile.info succeeds"),
+                ):
+                    self.assertEqual(fetcher._probe_audio_native_sr_hz(flac, default_sr=48000), 24000)
+
+            broken_sf = types.SimpleNamespace(
+                info=mock.Mock(side_effect=RuntimeError("unreadable header")),
+            )
+            fake_proc = types.SimpleNamespace(returncode=0, stdout="16000\n")
+            with mock.patch.dict(sys.modules, {"soundfile": broken_sf}):
+                with mock.patch.object(fetcher.shutil, "which", return_value="/usr/bin/ffprobe"):
+                    with mock.patch.object(fetcher.subprocess, "run", return_value=fake_proc) as run_mock:
+                        self.assertEqual(fetcher._probe_audio_native_sr_hz(flac, default_sr=48000), 16000)
+                        run_mock.assert_called_once()
+
+            zero_sf = types.SimpleNamespace(
+                info=lambda _p: types.SimpleNamespace(samplerate=0),
+            )
+            with mock.patch.dict(sys.modules, {"soundfile": zero_sf}):
+                with mock.patch.object(fetcher.shutil, "which", return_value=None):
+                    self.assertEqual(fetcher._probe_audio_native_sr_hz(flac, default_sr=44100), 44100)
+
 
 if __name__ == "__main__":
     unittest.main()

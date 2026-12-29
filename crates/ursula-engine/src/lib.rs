@@ -3,6 +3,7 @@
 
 pub mod bench;
 pub mod causal_wavehax;
+pub mod cmudict;
 pub mod expression;
 pub mod f16;
 pub mod ffi;
@@ -21,11 +22,15 @@ pub mod oscore;
 pub mod osing;
 pub mod physics;
 pub mod presets;
+pub mod q8_0;
 pub mod shell;
+pub mod speak;
 pub mod speech_flow;
 pub mod speech_prosody;
+pub mod stream_speak;
 pub mod svc;
 pub mod synth_dsp;
+pub mod text_norm;
 pub mod verify;
 pub mod vocos;
 pub mod voice_dna;

@@ -14,8 +14,16 @@ Sampling (reusing the velocity-prediction flow design of `train_flow2_conformer.
     (`--warmup-steps`, `--min-lr`), full multi-speaker training (`--max-utts 0`),
     held-out evaluation (`--eval-manifest`), checkpoint resume (`--resume-ckpt`),
     `--eval-only`, OOF mel export (`--export-oof-mels`), pitch-preserving
-    `--speaking-rate`, CFG (`--cfg-scale`), optional `--ckpt-fp16`, and per-utterance
-    RTF latency reporting.
+    `--speaking-rate`, CFG (`--cfg-scale`), per-channel Matcha/Voicebox
+    conditioning dropout (`--p-drop-energy`, `--p-drop-f0vuv`), optional
+    `--ckpt-fp16`, and per-utterance RTF latency reporting.
+
+CT13b warm-start preset (48/48 pass, 2.64% WER with `npc_voices.py say --zero-f0ve --cfg-scale 3.0`):
+  python3 scripts/train_speech_flow_128_overfit.py \\
+      --aligned-manifest data/train.jsonl --eval-manifest data/val.jsonl \\
+      --resume-ckpt speech_flow_128.pt --steps 12000 --batch-size 8 \\
+      --max-crop-frames 400 --lr 1e-4 --min-lr 1e-5 --warmup-steps 300 \\
+      --ema-decay 0.998 --cfg-dropout 0.1 --p-drop-energy 1.0 --p-drop-f0vuv 0.25
 
 Example:
   python3 scripts/train_speech_flow_128_overfit.py \\
@@ -398,6 +406,8 @@ class SpeechFlow128Conformer(nn.Module):
         valid_mask: torch.Tensor,
         sway_coef: float = DEFAULT_SWAY_COEF,
         cfg_dropout: float = 0.1,
+        p_drop_energy: float = 0.0,
+        p_drop_f0vuv: float = 0.0,
         meanflow_weight: float = 0.0,
         meanflow_dt: float = 0.5,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
@@ -416,6 +426,21 @@ class SpeechFlow128Conformer(nn.Module):
         v_tgt = x1 - x0
 
         cond = self.build_cond(frame_ph, frame_st, speaker_emb, f0_hz, vuv, energy)
+        # Per-channel Matcha/Voicebox dropout BEFORE whole-cond CFG dropout.
+        # Last 3 channels: [-3]=log2_f0, [-2]=vuv, [-1]=e_norm.
+        if p_drop_energy > 0.0:
+            if p_drop_energy >= 1.0:
+                cond[:, :, -1] = 0.0
+            else:
+                de = torch.rand((B, 1), device=x1.device) < float(p_drop_energy)
+                cond[:, :, -1] = torch.where(de, torch.zeros_like(cond[:, :, -1]), cond[:, :, -1])
+        if p_drop_f0vuv > 0.0:
+            if p_drop_f0vuv >= 1.0:
+                cond[:, :, -3:-1] = 0.0
+            else:
+                df = torch.rand((B, 1), device=x1.device) < float(p_drop_f0vuv)
+                cond[:, :, -3] = torch.where(df, torch.zeros_like(cond[:, :, -3]), cond[:, :, -3])
+                cond[:, :, -2] = torch.where(df, torch.zeros_like(cond[:, :, -2]), cond[:, :, -2])
         if cfg_dropout > 0.0:
             keep = (torch.rand((B, 1, 1), device=x1.device) >= float(cfg_dropout)).to(cond.dtype)
             cond = cond * keep
@@ -798,20 +823,42 @@ def load_aligned_utterances(
         stem = Path(wp_raw).stem if wp_raw else _sanitize_name(uid)
         sha256 = str(ent.get("sha256") or "").strip().lower()
         speaker_id = str(ent.get("speaker_id") or ent.get("speaker") or "")
+        mel: Optional[np.ndarray] = None
+        f0: Optional[np.ndarray] = None
+        npz_raw = ent.get("frame_phoneme_ids_path")
+        if npz_raw:
+            npz_path = Path(str(npz_raw))
+            if not npz_path.is_absolute() and not npz_path.is_file() and ent.get("_manifest_dir"):
+                cand = Path(str(ent["_manifest_dir"])) / npz_path
+                if cand.is_file():
+                    npz_path = cand
+            if npz_path.is_file():
+                with np.load(npz_path, allow_pickle=False) as z:
+                    if "mel_128" in z:
+                        m_arr = np.asarray(z["mel_128"], dtype=np.float32)
+                        if m_arr.ndim == 2 and m_arr.shape[0] == n_mels:
+                            mel = m_arr
+                    if "f0" in z:
+                        f0_arr = np.asarray(z["f0"], dtype=np.float32).reshape(-1)
+                        if f0_arr.size > 0:
+                            f0 = f0_arr
         aligned = _load_aligned_frame_targets(ent, frame_dt=frame_dt, require_aligned=True)
         assert aligned is not None
         frame_ph, frame_st, _frame_dur = aligned
         speaker_emb = _resolve_speaker_emb(
             ent, dim=DEFAULT_SPEAKER_DIM, require_speaker_emb=require_speaker_emb
         )
-        loaded = _read_entry_wav_f32(ent)
-        if loaded is None:
-            raise FileNotFoundError(f"Could not read WAV for entry {uid}")
-        wav, sr = loaded
-        if sr != SAMPLE_RATE:
-            wav = resample_to_48k_np(wav, sr, SAMPLE_RATE)
-        mel = mel_fn.extract_np(wav)
-        f0 = extract_f0_yin_fast(wav)
+        if mel is None or f0 is None:
+            loaded = _read_entry_wav_f32(ent)
+            if loaded is None:
+                raise FileNotFoundError(f"Could not read WAV for entry {uid}")
+            wav, sr = loaded
+            if sr != SAMPLE_RATE:
+                wav = resample_to_48k_np(wav, sr, SAMPLE_RATE)
+            if mel is None:
+                mel = mel_fn.extract_np(wav)
+            if f0 is None:
+                f0 = extract_f0_yin_fast(wav)
         T = min(mel.shape[1], len(f0), len(frame_ph))
         if T <= 0:
             raise ValueError(f"Zero overlapping frames for entry {uid}")
@@ -1200,6 +1247,67 @@ def _multi_res_stft_loss(pred: torch.Tensor, target: torch.Tensor, windows: Dict
     return loss / float(max(1, len(windows)))
 
 
+def _probe_wav_48k_samples(wp: Path) -> Tuple[int, str]:
+    """Return `(n_samples_at_48k, read_mode)` without decoding full audio into RAM."""
+    try:
+        import soundfile as sf  # type: ignore
+
+        info = sf.info(str(wp))
+        if int(info.samplerate) == SAMPLE_RATE and int(info.frames) > 0:
+            return int(info.frames), "sf"
+    except Exception:
+        pass
+    try:
+        import wave
+
+        with wave.open(str(wp), "rb") as wf:
+            if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == SAMPLE_RATE:
+                return int(wf.getnframes()), "wave"
+    except Exception:
+        pass
+    loaded = _read_entry_wav_f32({"path": str(wp)})
+    if loaded is None:
+        return 0, "missing"
+    wav, sr = loaded
+    n = int(round(len(wav) * float(SAMPLE_RATE) / float(sr))) if sr != SAMPLE_RATE and sr > 0 else len(wav)
+    return n, "fallback"
+
+
+def _read_wav_crop_48k(wp: Path, start_sample: int, n_samples: int, mode: str) -> np.ndarray:
+    """Read a `[start_sample : start_sample + n_samples]` mono float32 crop lazily from disk."""
+    if mode == "sf":
+        import soundfile as sf  # type: ignore
+
+        with sf.SoundFile(str(wp), mode="r") as f:
+            f.seek(int(start_sample))
+            data = f.read(int(n_samples), dtype="float32", always_2d=False)
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+        if len(data) < n_samples:
+            data = np.pad(data, (0, n_samples - len(data)))
+        return np.ascontiguousarray(data[:n_samples], dtype=np.float32)
+    if mode == "wave":
+        import wave
+
+        with wave.open(str(wp), "rb") as wf:
+            wf.setpos(int(start_sample))
+            raw = wf.readframes(int(n_samples))
+        data = np.frombuffer(raw, dtype="<i2").astype(np.float32) * np.float32(1.0 / 32768.0)
+        if len(data) < n_samples:
+            data = np.pad(data, (0, n_samples - len(data)))
+        return np.ascontiguousarray(data[:n_samples], dtype=np.float32)
+    loaded = _read_entry_wav_f32({"path": str(wp)})
+    if loaded is None:
+        raise FileNotFoundError(f"Could not read WAV crop from {wp}")
+    wav, sr = loaded
+    if sr != SAMPLE_RATE:
+        wav = resample_to_48k_np(wav, sr, SAMPLE_RATE)
+    seg = wav[int(start_sample) : int(start_sample + n_samples)]
+    if len(seg) < n_samples:
+        seg = np.pad(seg, (0, n_samples - len(seg)))
+    return np.ascontiguousarray(seg[:n_samples], dtype=np.float32)
+
+
 def fit_causal_wavehax128(
     utts: Sequence[Dict[str, Any]],
     out_ckpt: Path,
@@ -1212,24 +1320,23 @@ def fit_causal_wavehax128(
     dim: int = 256,
     n_blocks: int = 6,
 ) -> CausalWavehax128Vocoder:
-    """Fit a compact strictly causal 128-mel ConvNeXt-iSTFT vocoder on the same training WAVs."""
+    """Fit a compact strictly causal 128-mel ConvNeXt-iSTFT vocoder via lazy disk crops."""
     rng = np.random.default_rng(int(seed))
     torch.manual_seed(int(seed))
     mel_fn = MelSpectrogramTorch(n_mels=N_MELS_128, sr=SAMPLE_RATE, n_fft=2048, hop_length=HOP_LENGTH).to(device)
-    wav_pool: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    wav_pool: List[Tuple[Path, str, np.ndarray, np.ndarray]] = []
+    min_frames_needed = max(32, crop_frames // 2)
     for u in utts:
-        loaded = None
-        wp = str(u.get("wav_path") or "")
-        if wp and Path(wp).is_file():
-            loaded = _read_entry_wav_f32({"path": wp})
-        if loaded is None:
+        wp_raw = str(u.get("wav_path") or "")
+        if not wp_raw:
             continue
-        wav, sr = loaded
-        if sr != SAMPLE_RATE:
-            wav = resample_to_48k_np(wav, sr, SAMPLE_RATE)
-        T = min(u["mel"].shape[1], len(u["f0_hz"]), len(wav) // HOP_LENGTH)
-        if T >= max(32, crop_frames // 2):
-            wav_pool.append((wav[: T * HOP_LENGTH], u["mel"][:, :T], u["f0_hz"][:T]))
+        wp = Path(wp_raw)
+        if not wp.is_file():
+            continue
+        n_samp, mode = _probe_wav_48k_samples(wp)
+        T = min(u["mel"].shape[1], len(u["f0_hz"]), n_samp // HOP_LENGTH)
+        if T >= min_frames_needed and mode != "missing":
+            wav_pool.append((wp, mode, u["mel"][:, :T], u["f0_hz"][:T]))
     if not wav_pool:
         raise RuntimeError("No readable training WAVs found to fit CausalWavehax128 vocoder")
 
@@ -1245,18 +1352,19 @@ def fit_causal_wavehax128(
     }
     opt = torch.optim.AdamW(voc.parameters(), lr=float(lr), weight_decay=1e-4)
     voc.train()
-    eff_crop = max(32, min(int(crop_frames), min(m.shape[1] for _, m, _ in wav_pool)))
+    eff_crop = max(32, min(int(crop_frames), min(m.shape[1] for _, _, m, _ in wav_pool)))
+    crop_samples = eff_crop * HOP_LENGTH
     for step in range(1, max(1, int(steps)) + 1):
-        b_wav = np.zeros((batch_size, eff_crop * HOP_LENGTH), dtype=np.float32)
+        b_wav = np.zeros((batch_size, crop_samples), dtype=np.float32)
         b_mel = np.zeros((batch_size, N_MELS_128, eff_crop), dtype=np.float32)
         b_f0 = np.zeros((batch_size, eff_crop), dtype=np.float32)
         for i in range(batch_size):
-            w, m, f = wav_pool[int(rng.integers(0, len(wav_pool)))]
+            wp, mode, m, f = wav_pool[int(rng.integers(0, len(wav_pool)))]
             T = m.shape[1]
             s = 0 if T <= eff_crop else int(rng.integers(0, T - eff_crop + 1))
             b_mel[i] = m[:, s : s + eff_crop]
             b_f0[i] = f[s : s + eff_crop]
-            b_wav[i] = w[s * HOP_LENGTH : (s + eff_crop) * HOP_LENGTH]
+            b_wav[i] = _read_wav_crop_48k(wp, s * HOP_LENGTH, crop_samples, mode)
         wt = torch.from_numpy(b_wav).to(device)
         mt = torch.from_numpy(b_mel).to(device)
         ft = torch.from_numpy(b_f0).to(device)
@@ -1368,6 +1476,7 @@ def evaluate_and_render(
     seed: int = 1234,
     speaking_rate: float = 1.0,
     cfg_scale: float = 1.0,
+    peak_norm: float = 0.0,
     label: str = "Seen Train",
 ) -> Dict[str, Any]:
     """Run Sway/MeanFlow ODE synthesis on utterances, vocode to WAV, report RTF & PASS/FAIL table."""
@@ -1456,6 +1565,13 @@ def evaluate_and_render(
                 _sync_device(device)
                 voc_ms = (time.perf_counter() - tv0) * 1000.0
                 wav_gt = voc(gt_mel_t.float(), gt_f0_t.float(), seed=seed + i)[0].cpu().numpy()
+            if float(peak_norm) > 0.0:
+                p_pred = float(np.max(np.abs(wav_pred))) if wav_pred.size else 0.0
+                if p_pred > 1e-6:
+                    wav_pred = wav_pred * (float(peak_norm) / p_pred)
+                p_gt = float(np.max(np.abs(wav_gt))) if wav_gt.size else 0.0
+                if p_gt > 1e-6:
+                    wav_gt = wav_gt * (float(peak_norm) / p_gt)
             pw = wavs_dir / f"pred_{i:02d}_{uid}.wav"
             gw = wavs_dir / f"gt_copy_{i:02d}_{uid}.wav"
             write_wav_pcm16(pw, wav_pred, sr=SAMPLE_RATE)
@@ -1692,7 +1808,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--grad-clip", type=float, default=5.0)
     p.add_argument("--cfg-dropout", type=float, default=0.1, help="Conditioning dropout probability during training for CFG")
+    p.add_argument(
+        "--p-drop-energy",
+        type=float,
+        default=0.0,
+        help="Per-sample probability of zeroing normalized energy channel (CT13b preset: 1.0)",
+    )
+    p.add_argument(
+        "--p-drop-f0vuv",
+        type=float,
+        default=0.0,
+        help="Per-sample probability of zeroing log2_f0 and vuv channels (CT13b preset: 0.25)",
+    )
     p.add_argument("--cfg-scale", type=float, default=1.0, help="Inference Classifier-Free Guidance scale (1.0 = no extra pass)")
+    p.add_argument("--peak-norm", type=float, default=0.0, help="Optional peak amplitude target for rendered WAVs (e.g. 0.95; 0 = disabled)")
     p.add_argument("--meanflow-weight", type=float, default=0.0, help="Weight for 2-step MeanFlow/midpoint straightening loss")
     p.add_argument("--meanflow-dt", type=float, default=0.5, help="Lookahead step span for MeanFlow/midpoint teacher")
     p.add_argument("--speaking-rate", type=float, default=1.0, help="Inference speaking rate (>1.0 = faster, zero pitch shift)")
@@ -1749,7 +1878,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"device={device} bf16={bool(args.bf16)} max_utts={args.max_utts} eval_utts={args.eval_utts} "
         f"steps={args.steps} ema_decay={args.ema_decay} warmup={args.warmup_steps} min_lr={args.min_lr} "
         f"ode_steps={args.ode_steps} solver={args.solver} sway_coef={args.sway_coef} "
-        f"cfg_dropout={args.cfg_dropout} cfg_scale={args.cfg_scale} "
+        f"cfg_dropout={args.cfg_dropout} p_drop_e={args.p_drop_energy} p_drop_f0vuv={args.p_drop_f0vuv} cfg_scale={args.cfg_scale} "
         f"mf_weight={args.meanflow_weight} voc_backend={args.vocoder_backend} "
         f"speaking_rate={args.speaking_rate} ckpt_fp16={bool(args.ckpt_fp16)} "
         f"eval_only={bool(args.eval_only)} require_speaker_emb={require_spk}",
@@ -1866,6 +1995,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     valid_mask=batch["valid_mask"],
                     sway_coef=float(args.sway_coef),
                     cfg_dropout=float(args.cfg_dropout),
+                    p_drop_energy=float(args.p_drop_energy),
+                    p_drop_f0vuv=float(args.p_drop_f0vuv),
                     meanflow_weight=float(args.meanflow_weight),
                     meanflow_dt=float(args.meanflow_dt),
                 )
@@ -1964,6 +2095,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seed=int(args.seed) + 1000,
         speaking_rate=float(args.speaking_rate),
         cfg_scale=float(args.cfg_scale),
+        peak_norm=float(args.peak_norm),
         label="Seen Train (EMA)",
     )
 
@@ -1987,6 +2119,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             seed=int(args.seed) + 2000,
             speaking_rate=float(args.speaking_rate),
             cfg_scale=float(args.cfg_scale),
+            peak_norm=float(args.peak_norm),
             label="Held-Out Eval (EMA)",
         )
 
