@@ -1792,15 +1792,24 @@ def _clip_uid(rec: Dict[str, Any], wav_path: Path, idx: int) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", uid)
 
 
-def _default_extract_48k_features(wav_path: Path, device: str = "auto") -> Tuple[Any, int, Any, Any]:
+def _default_extract_48k_features(
+    wav_path: Path,
+    device: str = "auto",
+    mel_fn: Optional[Any] = None,
+    resolved_device: Optional[Any] = None,
+) -> Tuple[Any, int, Any, Any]:
     """Load WAV, resample to 48 kHz, extract `(wav_48k, orig_sr, mel_128[128,T], f0[T])`."""
     trainer = _import_trainer()
     wav, orig_sr = trainer.read_wav_mono_f32(wav_path)
     wav_48k = trainer.resample_to_48k_np(wav, orig_sr, SAMPLE_RATE) if orig_sr != SAMPLE_RATE else wav
-    dev = trainer.resolve_device(device)
-    mel_fn = trainer.MelSpectrogramTorch(n_mels=N_MELS_ACOUSTIC, sr=SAMPLE_RATE, hop_length=HOP_LENGTH).to(dev)
+    dev = resolved_device if resolved_device is not None else trainer.resolve_device(device)
+    if mel_fn is None:
+        mel_fn = trainer.MelSpectrogramTorch(n_mels=N_MELS_ACOUSTIC, sr=SAMPLE_RATE, hop_length=HOP_LENGTH).to(dev)
     mel_128 = mel_fn.extract_np(wav_48k)
-    f0 = trainer.extract_f0_yin_fast(wav_48k, sr=SAMPLE_RATE, hop=HOP_LENGTH)
+    if hasattr(trainer, "extract_f0_yin_torch"):
+        f0 = trainer.extract_f0_yin_torch(wav_48k, sr=SAMPLE_RATE, hop=HOP_LENGTH, device=dev)
+    else:
+        f0 = trainer.extract_f0_yin_fast(wav_48k, sr=SAMPLE_RATE, hop=HOP_LENGTH)
     T = min(int(mel_128.shape[1]), int(len(f0)))
     if T <= 0:
         raise AlignmentError(f"Audio produced zero 48 kHz mel/f0 frames: {wav_path}")
@@ -1869,7 +1878,13 @@ def align_and_embed_corpus(
             verify_sidecar=verify_speaker_sidecar,
         )
 
-    feat_fn = feature_extractor or (lambda p: _default_extract_48k_features(p, device=device))
+    if feature_extractor is not None:
+        feat_fn = feature_extractor
+    else:
+        trainer = _import_trainer()
+        _dev = trainer.resolve_device(device)
+        _mel_fn = trainer.MelSpectrogramTorch(n_mels=N_MELS_ACOUSTIC, sr=SAMPLE_RATE, hop_length=HOP_LENGTH).to(_dev)
+        feat_fn = lambda p: _default_extract_48k_features(p, device=device, mel_fn=_mel_fn, resolved_device=_dev)
 
     active_ctc = ctc_aligner
     if aligner in ("mms_fa", "torchaudio_ctc") and active_ctc is None:

@@ -310,11 +310,24 @@ def sound_faults(wav: np.ndarray, sr: int) -> List[str]:
     return out
 
 
+def _load_whisper_16k(path: Path) -> np.ndarray:
+    import soundfile as sf
+    import torch
+    import torchaudio.functional as AF
+
+    wav, sr = sf.read(str(path), dtype="float32", always_2d=False)
+    if wav.ndim > 1:
+        wav = wav.mean(axis=1)
+    if sr != 16000:
+        wav = AF.resample(torch.from_numpy(wav), sr, 16000).numpy()
+    return np.ascontiguousarray(wav, dtype=np.float32)
+
+
 def _whisper(model_name: str, device: str) -> Callable[[Path], str]:
     from faster_whisper import WhisperModel  # type: ignore
 
     m = WhisperModel(model_name, device=device, compute_type="int8" if device == "cpu" else "float16")
-    return lambda p: " ".join(s.text for s in m.transcribe(str(p), language="en", beam_size=5)[0])
+    return lambda p: " ".join(s.text for s in m.transcribe(_load_whisper_16k(p), language="en", beam_size=5)[0])
 
 
 def judge(

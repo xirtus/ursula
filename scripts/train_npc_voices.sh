@@ -47,9 +47,29 @@ step() { # step <name> <function>
 }
 
 do_setup() {
-  python3 -m venv "$WORK/venv"
+  local host_py="${HOST_PY:-}"
+  if [ -z "$host_py" ]; then
+    for cand in python3.12 python3.13 python3.11 python3; do
+      if command -v "$cand" >/dev/null 2>&1; then host_py="$cand"; break; fi
+    done
+  fi
+  if ! "$host_py" -m venv "$WORK/venv"; then
+    rm -rf "$WORK/venv"
+    if command -v uv >/dev/null 2>&1; then
+      echo "[voices] $host_py -m venv failed; falling back to uv venv --python 3.12 --seed"
+      uv venv --python 3.12 --seed "$WORK/venv"
+    else
+      echo "[voices] $host_py -m venv failed and uv is not installed"
+      return 1
+    fi
+  fi
+  if [ ! -x "$PY" ] && [ -x "$WORK/venv/bin/python" ]; then PY="$WORK/venv/bin/python"; fi
   "$PY" -m pip install -q --upgrade pip
   "$PY" -m pip install -q numpy torch torchaudio soundfile datasets huggingface_hub pyarrow pocketsphinx faster-whisper
+  # Torch CUDA 13 wheels don't ship cu12 libs required by ctranslate2/faster-whisper.
+  if "$PY" -c 'import torch, sys; sys.exit(not str(getattr(torch.version, "cuda", "") or "").startswith("13."))' 2>/dev/null; then
+    "$PY" -m pip install -q --no-deps nvidia-cublas-cu12 nvidia-cudnn-cu12
+  fi
 }
 do_fetch() {
   "$PY" "$ROOT/scripts/colab_fetch_cinema_speech.py" --out-root "$WORK/speech" --public-only --skip-archive \
@@ -95,14 +115,40 @@ do_say() {
 }
 do_check() {
   # Voices that fail are listed, not hidden, and don't stop the export.
-  "$PY" "$ROOT/scripts/npc_voices.py" check --cast "$WORK/cast/npc_voices.json" --takes "$WORK/takes" \
-    --speaker-bin "$WORK/models/speaker.bin" --whisper "$WHISPER" --out "$WORK/cast/check.json" || echo "Some voices need more work: $WORK/cast/check.json"
+  # Still fail loudly if the check command crashed without writing check.json.
+  rm -f "$WORK/cast/check.json"
+  if ! "$PY" "$ROOT/scripts/npc_voices.py" check --cast "$WORK/cast/npc_voices.json" --takes "$WORK/takes" \
+    --speaker-bin "$WORK/models/speaker.bin" --whisper "$WHISPER" --out "$WORK/cast/check.json"; then
+    [ -s "$WORK/cast/check.json" ] || { echo "npc_voices.py check crashed without writing $WORK/cast/check.json"; return 1; }
+    echo "Some voices need more work: $WORK/cast/check.json"
+  fi
 }
 do_export() { "$PY" "$ROOT/scripts/export_spkflow1.py" --ckpt "$WORK/flow/speech_flow_128.pt" --out "$WORK/models/flow.bin"; }
 
 step setup do_setup
+if [ ! -x "$PY" ] && [ -x "$WORK/venv/bin/python" ]; then PY="$WORK/venv/bin/python"; fi
 [ -x "$PY" ] || PY=python3
 if "$PY" -c 'import torch,sys; sys.exit(not (torch.cuda.is_available() and torch.cuda.is_bf16_supported()))' 2>/dev/null; then BF16="--bf16"; fi
+# Wire pip-installed cu12 libs for ctranslate2/faster-whisper when torch uses CUDA 13.
+CU12_LIBS="$("$PY" -c '
+import importlib.util, os, sys
+try:
+    import torch
+except Exception:
+    sys.exit(0)
+if not str(getattr(torch.version, "cuda", "") or "").startswith("13."):
+    sys.exit(0)
+dirs = []
+for pkg in ("nvidia.cublas.lib", "nvidia.cudnn.lib"):
+    spec = importlib.util.find_spec(pkg)
+    for loc in (spec.submodule_search_locations if spec and spec.submodule_search_locations else ()):
+        if os.path.isdir(loc):
+            dirs.append(loc)
+print(":".join(dirs))
+' 2>/dev/null || true)"
+if [ -n "$CU12_LIBS" ]; then
+  export LD_LIBRARY_PATH="${CU12_LIBS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 step fetch do_fetch
 step speaker do_speaker
 step align do_align
