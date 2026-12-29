@@ -241,6 +241,20 @@ def limit_peak(wav: np.ndarray, max_peak: float = 0.95) -> np.ndarray:
     return (arr * (float(max_peak) / peak)).astype(np.float32, copy=False)
 
 
+def resolve_say_conditioning(
+    fr: Dict[str, np.ndarray],
+    *,
+    energy_mean: float,
+    zero_f0ve: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return `(f0_hz, vuv, energy)` for flow inference; `--zero-f0ve` drops noisy prosody."""
+    if not zero_f0ve:
+        return fr["f0_hz"], fr["vuv"], fr["energy"]
+    t_len = len(fr["frame_ph"])
+    zeros = np.zeros(t_len, dtype=np.float32)
+    return zeros, zeros.copy(), np.full(t_len, float(energy_mean), dtype=np.float32)
+
+
 def cmd_say(a: argparse.Namespace) -> int:
     import torch
 
@@ -275,11 +289,14 @@ def cmd_say(a: argparse.Namespace) -> int:
                 o = pros(T(ph), T(st), torch.tensor([kind], device=dev), T(em, torch.float32), emb, return_logits=True)
                 o = {q: o[q][0].float().cpu().numpy() for q in ("duration_s", "log_f0", "vuv_logit", "energy")}
                 fr = spread_over_frames(ph, st, o["duration_s"], o["log_f0"], 1 / (1 + np.exp(-o["vuv_logit"])), o["energy"], v["f0_hz"])
+                f0_in, vuv_in, e_in = resolve_say_conditioning(
+                    fr, energy_mean=float(model.energy_mean.item()), zero_f0ve=bool(a.zero_f0ve)
+                )
                 mel = model.sample_sway(
-                    T(fr["frame_ph"]), T(fr["frame_st"]), emb, T(fr["f0_hz"]), T(fr["vuv"]), T(fr["energy"]),
+                    T(fr["frame_ph"]), T(fr["frame_st"]), emb, T(f0_in), T(vuv_in), T(e_in),
                     steps=a.ode_steps, seed=1234 + k, cfg_scale=a.cfg_scale,
                 )
-                wav = voc(mel.float(), T(fr["f0_hz"]).float(), seed=k)[0].cpu().numpy()
+                wav = voc(mel.float(), T(f0_in).float(), seed=k)[0].cpu().numpy()
             wav = limit_peak(wav, a.peak_limit)
             t.write_wav_pcm16(a.out / v["slug"] / f"{k:02d}.wav", wav, sr=t.SAMPLE_RATE)
     print(f"[say] {len(voices)} voices x {len(lines)} lines -> {a.out}")
@@ -417,7 +434,7 @@ def cmd_check(a: argparse.Namespace) -> int:
     return 0 if rep["good"] == rep["voices"] else 1
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     x = sub.add_parser("split")
@@ -444,12 +461,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     s.add_argument("--wavehax-ckpt", type=Path)
     s.add_argument("--lines", type=Path)
     s.add_argument("--emotion", default="neutral")
-    s.add_argument("--ode-steps", type=int, default=32, help="ODE steps (CT10c/CT11 best: 32)")
+    s.add_argument("--ode-steps", type=int, default=32, help="ODE steps (CT10c/CT11/CT13b best: 32)")
     s.add_argument(
         "--cfg-scale",
         type=float,
-        default=6.0,
-        help="CFG scale (CT10c/CT11 best: 6.0; 3.0 gives peak speaker margin)",
+        default=3.0,
+        help="CFG scale (CT13b --zero-f0ve best: 3.0; CT10c/CT11 legacy best: 6.0)",
+    )
+    s.add_argument(
+        "--zero-f0ve",
+        action="store_true",
+        help="zero f0/vuv and fill energy=flow.energy_mean (CT13b: 48/48 pass, 2.64%% WER with cfg=3.0)",
     )
     s.add_argument(
         "--peak-limit",
@@ -469,7 +491,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     k.add_argument("--device", default="auto")
     k.add_argument("--out", type=Path, required=True)
     k.set_defaults(fn=cmd_check)
-    a = p.parse_args(argv)
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    a = build_parser().parse_args(argv)
     return a.fn(a)
 
 
