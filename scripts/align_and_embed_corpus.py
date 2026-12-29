@@ -1180,6 +1180,10 @@ def _normalize_text_for_ctc(text: str, labels: Sequence[str]) -> Tuple[List[str]
     return words, sep
 
 
+def _is_vowel_label(label: str) -> bool:
+    return _import_trainer()._ARPABET_TO_ID.get(label) in _VOWEL_IDS
+
+
 def _word_to_phones_with_stress(word: str) -> List[Tuple[str, int, int]]:
     """Convert an English word to `(canonical_arpabet, phoneme_id, stress)` tuples."""
     trainer = _import_trainer()
@@ -1387,6 +1391,110 @@ class TorchaudioCTCAligner:
         char_spans = ctc_viterbi_align(log_probs, target_ids, blank_id=blank_id)
         word_times = _char_spans_to_word_times_s(words, char_spans, bool(sep), frame_dur_s)
         return word_spans_to_phone_intervals(words, word_times, wav_48k=wav_48k, sr=SAMPLE_RATE)
+
+
+class SphinxPhoneAligner:
+    """Places every single sound, not only every word, with PocketSphinx (MIT/BSD, CPU).
+
+    The CTC aligners above find where each *word* sits and then split the word by rule
+    of thumb. This one listens for each sound, so the talking model is taught the right
+    sound at the right moment. Its model and dictionary may be used commercially, which
+    is not true of the `mms_fa` weights (CC BY-NC).
+    """
+
+    FRAME_S = 0.01
+    PADS = (3200, 4800, 1600, 6400, 2400, 8000, 800, 0, 3240, 3280, 4000, 5600, 1200, 2000, 7200, 9600)  # silence around the clip, 16 kHz samples
+
+    def __init__(self) -> None:
+        self._dec = None
+
+    def _decoder(self):
+        if self._dec is None:
+            try:
+                from pocketsphinx import Decoder  # type: ignore
+            except ImportError as exc:
+                raise RuntimeError("--aligner sphinx requires `pip install pocketsphinx`") from exc
+            self._dec = Decoder(lm=None, loglevel="FATAL", samprate=16000)
+        return self._dec
+
+    @staticmethod
+    def _stressed(word: str, phones: Sequence[str]) -> List[Tuple[str, int]]:
+        """Give the heard sounds of `word` the stress its dictionary entry has."""
+        ref = [(canon.rstrip("012"), st) for canon, _pid, st in _word_to_phones_with_stress(word)]
+        if [r[0] for r in ref] == list(phones):
+            return [(p, st) for p, (_r, st) in zip(phones, ref)]
+        ref_v = [st for r, st in ref if _is_vowel_label(r)]
+        out: List[Tuple[str, int]] = []
+        k = 0
+        for p in phones:
+            if _is_vowel_label(p):
+                out.append((p, ref_v[k] if k < len(ref_v) else 0))
+                k += 1
+            else:
+                out.append((p, 0))
+        return out
+
+    def align(self, wav_48k: Any, text: str) -> List[PhoneInterval]:
+        np_mod = _try_import_numpy()
+        trainer = _import_trainer()
+        dec = self._decoder()
+        words = [w.strip("'") for w in re.findall(r"[a-z']+", text.lower().replace("\u2019", "'"))]
+        words = [w for w in words if w]
+        if not words:
+            raise AlignmentError(f"Text has no alignable words: {text!r}")
+        for w in words:
+            if dec.lookup_word(w) is None:
+                phones = [canon.rstrip("012") for canon, _pid, _st in _word_to_phones_with_stress(w)]
+                if not phones:
+                    raise AlignmentError(f"No pronunciation for word {w!r}")
+                dec.add_word(w, " ".join(phones), True)
+        y = trainer.resample_to_48k_np(wav_48k, SAMPLE_RATE, 16000) * 32767.0
+        rng = np_mod.random.default_rng(0)
+        segs = None
+        used_pad = 0
+        for pad in self.PADS:
+            noise = [rng.normal(0.0, 4.0, pad) for _ in range(2)]
+            pcm = np_mod.concatenate([noise[0], y, noise[1]]).clip(-32768, 32767).astype("<i2").tobytes()
+            try:
+                dec.set_align_text(" ".join(words))
+                for second in (False, True):
+                    if second:
+                        dec.set_alignment()
+                    dec.start_utt()
+                    dec.process_raw(pcm, full_utt=True)
+                    dec.end_utt()
+                ali = dec.get_alignment()
+            except RuntimeError:
+                continue
+            if ali is not None:
+                segs = [(w.name, [(p.name, p.start, p.duration) for p in w]) for w in ali]
+                used_pad = pad
+                break
+        if segs is None:
+            raise AlignmentError(f"Could not place the sounds of {text!r}")
+        shift = used_pad / 16000.0
+        total = len(wav_48k) / float(SAMPLE_RATE)
+        out: List[PhoneInterval] = []
+        cur = 0.0
+        heard = 0
+        for name, phones in segs:
+            word = re.sub(r"\(\d+\)$", "", name)
+            silent = word.startswith("<") or word.startswith("[") or phones[0][0] == "SIL"
+            heard += 0 if silent else 1
+            labels = [("SIL", 0)] * len(phones) if silent else self._stressed(word, [p[0] for p in phones])
+            for (_n, start, dur), (label, stress) in zip(phones, labels):
+                end = min(total, max(cur, (start + dur) * self.FRAME_S - shift))
+                if end - cur < 1e-6:
+                    continue
+                canon = f"{label}{stress}" if _is_vowel_label(label) else label
+                base, pid, st = map_arpabet_phone(canon)
+                out.append(
+                    PhoneInterval(xmin=cur, xmax=end, label=canon, arpabet=base, phoneme_id=pid, stress=st)
+                )
+                cur = end
+        if heard != len(words) or not out:
+            raise AlignmentError(f"Placed {heard} of {len(words)} words of {text!r}")
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1684,15 +1792,24 @@ def _clip_uid(rec: Dict[str, Any], wav_path: Path, idx: int) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", uid)
 
 
-def _default_extract_48k_features(wav_path: Path, device: str = "auto") -> Tuple[Any, int, Any, Any]:
+def _default_extract_48k_features(
+    wav_path: Path,
+    device: str = "auto",
+    mel_fn: Optional[Any] = None,
+    resolved_device: Optional[Any] = None,
+) -> Tuple[Any, int, Any, Any]:
     """Load WAV, resample to 48 kHz, extract `(wav_48k, orig_sr, mel_128[128,T], f0[T])`."""
     trainer = _import_trainer()
     wav, orig_sr = trainer.read_wav_mono_f32(wav_path)
     wav_48k = trainer.resample_to_48k_np(wav, orig_sr, SAMPLE_RATE) if orig_sr != SAMPLE_RATE else wav
-    dev = trainer.resolve_device(device)
-    mel_fn = trainer.MelSpectrogramTorch(n_mels=N_MELS_ACOUSTIC, sr=SAMPLE_RATE, hop_length=HOP_LENGTH).to(dev)
+    dev = resolved_device if resolved_device is not None else trainer.resolve_device(device)
+    if mel_fn is None:
+        mel_fn = trainer.MelSpectrogramTorch(n_mels=N_MELS_ACOUSTIC, sr=SAMPLE_RATE, hop_length=HOP_LENGTH).to(dev)
     mel_128 = mel_fn.extract_np(wav_48k)
-    f0 = trainer.extract_f0_yin_fast(wav_48k, sr=SAMPLE_RATE, hop=HOP_LENGTH)
+    if hasattr(trainer, "extract_f0_yin_torch"):
+        f0 = trainer.extract_f0_yin_torch(wav_48k, sr=SAMPLE_RATE, hop=HOP_LENGTH, device=dev)
+    else:
+        f0 = trainer.extract_f0_yin_fast(wav_48k, sr=SAMPLE_RATE, hop=HOP_LENGTH)
     T = min(int(mel_128.shape[1]), int(len(f0)))
     if T <= 0:
         raise AlignmentError(f"Audio produced zero 48 kHz mel/f0 frames: {wav_path}")
@@ -1735,7 +1852,7 @@ def align_and_embed_corpus(
     ctc_aligner: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Run real forced alignment + C1 speaker embedding across a manifest corpus."""
-    if aligner not in ("mfa", "mms_fa", "torchaudio_ctc", "textgrid"):
+    if aligner not in ("mfa", "mms_fa", "torchaudio_ctc", "textgrid", "sphinx"):
         raise ValueError(f"Unsupported --aligner {aligner!r}")
 
     in_path = Path(in_manifest)
@@ -1761,11 +1878,19 @@ def align_and_embed_corpus(
             verify_sidecar=verify_speaker_sidecar,
         )
 
-    feat_fn = feature_extractor or (lambda p: _default_extract_48k_features(p, device=device))
+    if feature_extractor is not None:
+        feat_fn = feature_extractor
+    else:
+        trainer = _import_trainer()
+        _dev = trainer.resolve_device(device)
+        _mel_fn = trainer.MelSpectrogramTorch(n_mels=N_MELS_ACOUSTIC, sr=SAMPLE_RATE, hop_length=HOP_LENGTH).to(_dev)
+        feat_fn = lambda p: _default_extract_48k_features(p, device=device, mel_fn=_mel_fn, resolved_device=_dev)
 
     active_ctc = ctc_aligner
     if aligner in ("mms_fa", "torchaudio_ctc") and active_ctc is None:
         active_ctc = TorchaudioCTCAligner(backend=aligner, device=device)
+    if aligner == "sphinx" and active_ctc is None:
+        active_ctc = SphinxPhoneAligner()
 
     aligned_records: List[Dict[str, Any]] = []
     failed: List[Dict[str, str]] = []
@@ -1877,7 +2002,7 @@ def align_and_embed_corpus(
     rate_basis = (
         str(aligned_records[0].get("rate_metric_basis") or "speech_only")
         if aligned_records
-        else ("speech_span_ctc" if aligner in ("torchaudio_ctc", "mms_fa") else "speech_only")
+        else ("speech_span_ctc" if aligner in ("torchaudio_ctc", "mms_fa", "sphinx") else "speech_only")
     )
     rate_counts = {"slow": 0, "normal": 0, "fast": 0}
     for r in aligned_records:
@@ -1919,7 +2044,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--cache-dir", required=True, type=str, help="Directory for per-clip aligned .npz files")
     p.add_argument(
         "--aligner",
-        choices=["mfa", "mms_fa", "torchaudio_ctc", "textgrid"],
+        choices=["sphinx", "mfa", "mms_fa", "torchaudio_ctc", "textgrid"],
         default="torchaudio_ctc",
         help="Alignment backend (never fabricates loudness-weighted durations)",
     )

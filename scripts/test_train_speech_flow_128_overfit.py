@@ -651,6 +651,41 @@ class TestSpeechFlow128Trainer(unittest.TestCase):
             self.assertEqual(w_tiny.shape, (1, 2 * HOP_LENGTH))
             self.assertTrue(torch.isfinite(w_tiny).all())
 
+    def test_ct13b_channel_dropout_flags_and_invariance(self) -> None:
+        parser = sf.build_arg_parser()
+        dflt = parser.parse_args(["--aligned-manifest", "a.jsonl"])
+        self.assertEqual(dflt.p_drop_energy, 0.0)
+        self.assertEqual(dflt.p_drop_f0vuv, 0.0)
+        ct13b = parser.parse_args([
+            "--aligned-manifest", "a.jsonl", "--p-drop-energy", "1.0", "--p-drop-f0vuv", "0.25",
+        ])
+        self.assertEqual(ct13b.p_drop_energy, 1.0)
+        self.assertEqual(ct13b.p_drop_f0vuv, 0.25)
+
+        torch.manual_seed(0)
+        model = sf.SpeechFlow128Conformer(
+            n_mels=128, d_model=32, n_heads=2, ff_dim=64, conv_k=5, n_layers=1
+        ).eval()
+        B, T = 2, 12
+        mel = torch.randn(B, 128, T)
+        ph = torch.randint(0, 40, (B, T))
+        st = torch.zeros(B, T, dtype=torch.long)
+        spk = torch.randn(B, 256)
+        mask = torch.ones(B, T, dtype=torch.bool)
+        torch.manual_seed(123)
+        loss_a, _ = model.flow_loss(
+            mel, ph, st, spk, torch.full((B, T), 120.0), torch.ones(B, T),
+            torch.full((B, T), -4.0), mask, cfg_dropout=0.0,
+            p_drop_energy=1.0, p_drop_f0vuv=1.0,
+        )
+        torch.manual_seed(123)
+        loss_b, _ = model.flow_loss(
+            mel, ph, st, spk, torch.full((B, T), 350.0), torch.zeros(B, T),
+            torch.full((B, T), -11.0), mask, cfg_dropout=0.0,
+            p_drop_energy=1.0, p_drop_f0vuv=1.0,
+        )
+        torch.testing.assert_close(loss_a, loss_b, atol=1e-6, rtol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

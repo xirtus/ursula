@@ -46,6 +46,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import atexit
 from contextlib import nullcontext
 import hashlib
 import io
@@ -56,6 +57,7 @@ import re
 import struct
 import sys
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -66,6 +68,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import talk_lexicon  # noqa: E402  (needs data/cmudict.dict.gz beside it)
 
 # ---------------------------------------------------------------------------
 # Locked Ursula Unified Speech & Speaker Binary Contracts
@@ -222,7 +227,9 @@ def _word_to_arpabet_stress(word_raw: str) -> List[Tuple[int, int]]:
     w = word_raw.lower().strip("'")
     if not w:
         return []
-    lex = _MINI_EN_LEXICON.get(w)
+    # The small table keeps unstressed function words; everything else comes from the
+    # full pronouncing dictionary. The letter rules below are only for made-up words.
+    lex = _MINI_EN_LEXICON.get(w) or talk_lexicon.pronounce(w)
     if lex is not None:
         out: List[Tuple[int, int]] = []
         for sym in lex:
@@ -989,6 +996,111 @@ def extract_f0_yin_fast(
     return _clamp_f0_edge_slides(f0_out)
 
 
+def extract_f0_yin_torch(
+    wav: Union[np.ndarray, torch.Tensor],
+    sr: int = SAMPLE_RATE,
+    hop: int = HOP_LENGTH,
+    win: int = 2048,
+    fmin: float = 55.0,
+    fmax: float = 1200.0,
+    threshold: float = 0.15,
+    device: Optional[Union[str, torch.device]] = None,
+    chunk_frames: int = 512,
+) -> np.ndarray:
+    """Batched PyTorch (CUDA/MPS/CPU) YIN matching `extract_f0_yin_fast` numerically."""
+    n_samples = int(wav.shape[0]) if hasattr(wav, "shape") else len(wav)
+    n_frames = n_samples // hop
+    if n_frames <= 0:
+        return np.zeros(0, dtype=np.float32)
+
+    dev = torch.device(device) if device is not None else (
+        wav.device if isinstance(wav, torch.Tensor) else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    tau_min = max(2, int(sr / fmax))
+    half_len = win // 2
+    tau_max = min(half_len - 2, int(sr / fmin))
+    b_len = half_len + tau_max + 2
+    pad = b_len // 2
+    n_fft = 1 << int(math.ceil(math.log2(half_len + b_len)))
+    n_taus = tau_max + 2
+
+    if isinstance(wav, torch.Tensor):
+        x_raw = wav.detach().to(device=dev, dtype=torch.float32).reshape(-1)
+    else:
+        x_raw = torch.from_numpy(np.ascontiguousarray(wav, dtype=np.float32)).to(device=dev)
+    x = F.pad(x_raw, (pad, pad), mode="constant", value=0.0)
+    frames = x.unfold(0, b_len, hop)
+    if frames.shape[0] > n_frames:
+        frames = frames[:n_frames]
+    eff_frames = int(frames.shape[0])
+    if eff_frames <= 0:
+        return np.zeros(0, dtype=np.float32)
+
+    # Keep cumsum/energy math in float64 on CUDA/CPU (float32 fallback on MPS, which lacks fp64).
+    acc_dtype = torch.float32 if dev.type == "mps" else torch.float64
+    lag_idx = torch.arange(1, n_taus, device=dev, dtype=acc_dtype)[None, :]
+    tau_arange = torch.arange(0, n_taus, device=dev, dtype=torch.long)
+    f0_out = torch.zeros(n_frames, device=dev, dtype=torch.float32)
+    step = max(1, int(chunk_frames))
+
+    with torch.no_grad():
+        for s0 in range(0, eff_frames, step):
+            e0_idx = min(eff_frames, s0 + step)
+            b = frames[s0:e0_idx]
+            a = b[:, :half_len]
+            e0 = (a * a).sum(dim=-1)
+            active = e0 >= (1e-5 * half_len)
+            if not bool(active.any().item()):
+                continue
+
+            fa = torch.fft.rfft(a, n=n_fft, dim=-1)
+            fb = torch.fft.rfft(b, n=n_fft, dim=-1)
+            r_ab = torch.fft.irfft(torch.conj(fa) * fb, n=n_fft, dim=-1)[:, :n_taus]
+
+            b_acc = b.to(acc_dtype)
+            csum = torch.zeros((b.shape[0], b_len + 1), device=dev, dtype=acc_dtype)
+            csum[:, 1:] = torch.cumsum(b_acc * b_acc, dim=-1)
+            e1 = csum[:, tau_arange + half_len] - csum[:, tau_arange]
+            d = torch.clamp(e0.to(acc_dtype)[:, None] + e1 - 2.0 * r_ab.to(acc_dtype), min=0.0)
+            d[:, 0] = 0.0
+
+            cmndf = torch.ones_like(d)
+            d_tail = d[:, 1:]
+            run_sum = torch.cumsum(d_tail, dim=-1)
+            cmndf[:, 1:] = d_tail * lag_idx / torch.clamp(run_sum, min=1e-12)
+
+            sub = cmndf[:, tau_min : tau_max + 1]
+            # First local minimum below threshold matches the scalar walk identically.
+            next_ge = torch.ones_like(sub, dtype=torch.bool)
+            if sub.shape[1] > 1:
+                next_ge[:, :-1] = sub[:, 1:] >= sub[:, :-1]
+            is_dip = (sub < threshold) & next_ge
+            has_dip = is_dip.any(dim=-1)
+            dip_tau = is_dip.to(torch.int64).argmax(dim=-1) + tau_min
+
+            min_tau = sub.argmin(dim=-1) + tau_min
+            min_val = cmndf.gather(1, min_tau[:, None]).squeeze(1)
+            voiced = active & (has_dip | (min_val <= 0.42))
+            tau = torch.where(has_dip, dip_tau, min_tau)
+
+            can_interp = (tau >= 1) & (tau < n_taus - 1)
+            tau_safe = tau.clamp(1, n_taus - 2)
+            y0 = cmndf.gather(1, (tau_safe - 1)[:, None]).squeeze(1)
+            y1 = cmndf.gather(1, tau_safe[:, None]).squeeze(1)
+            y2 = cmndf.gather(1, (tau_safe + 1)[:, None]).squeeze(1)
+            den = y0 - 2.0 * y1 + y2
+            tau_f = tau.to(acc_dtype)
+            interp_ok = can_interp & (den.abs() > 1e-12)
+            delta = torch.where(interp_ok, 0.5 * (y0 - y2) / torch.where(interp_ok, den, torch.ones_like(den)), torch.zeros_like(den))
+            tau_f = tau_f + delta
+
+            hz = float(sr) / torch.clamp(tau_f, min=1.0)
+            valid = voiced & (hz >= fmin) & (hz <= fmax)
+            f0_out[s0:e0_idx] = torch.where(valid, hz.to(torch.float32), torch.zeros_like(f0_out[s0:e0_idx]))
+
+    return _clamp_f0_edge_slides(f0_out.detach().cpu().numpy().astype(np.float32, copy=False))
+
+
 # ---------------------------------------------------------------------------
 # Held-Out Fresh-Clip Guard, WAV Dirs, JSONL & WebDataset Shard Manifest Loader
 # ---------------------------------------------------------------------------
@@ -1518,6 +1630,104 @@ def _load_records_from_tar_shards(
     }
 
 
+class _RawMemmapWriter:
+    """Stream `[T_i, n_mels]` float32 chunks straight to disk without host-RAM `np.concatenate`."""
+
+    def __init__(self, n_mels: int, backing_dir: Optional[Path] = None) -> None:
+        self.n_mels = int(n_mels)
+        self.total_frames = 0
+        if backing_dir is not None:
+            backing_dir.mkdir(parents=True, exist_ok=True)
+        fd, path_str = tempfile.mkstemp(prefix="ursula_spk_mel_", suffix=".f32", dir=str(backing_dir) if backing_dir else None)
+        self.path = Path(path_str)
+        self._fp = os.fdopen(fd, "wb")
+        self._closed = False
+        atexit.register(self.cleanup)
+
+    def append(self, mel_t: np.ndarray) -> int:
+        arr = np.ascontiguousarray(mel_t, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != self.n_mels:
+            raise ValueError(f"Expected [T, {self.n_mels}] mel chunk, got {arr.shape}")
+        self._fp.write(arr.tobytes())
+        self.total_frames += int(arr.shape[0])
+        return int(arr.shape[0])
+
+    def finish(self) -> np.memmap:
+        if not self._closed:
+            self._fp.flush()
+            self._fp.close()
+            self._closed = True
+        if self.total_frames <= 0:
+            raise RuntimeError("No frames written to speaker memmap")
+        return np.memmap(self.path, dtype=np.float32, mode="r", shape=(self.total_frames, self.n_mels))
+
+    def cleanup(self) -> None:
+        if not self._closed:
+            try:
+                self._fp.close()
+            except Exception:
+                pass
+            self._closed = True
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _build_speaker_dataset_from_manifest(
+    manifest_path: Path,
+    n_mels: int = DEFAULT_SPEECH_MELS,
+    min_frames: int = 16,
+    min_clips: int = 2,
+    cache_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Clips grouped by the person who speaks (`source_dataset` + `speaker_id`).
+
+    Streams mel frames straight into a disk-backed `np.memmap` so large corpora
+    never double host RAM in `np.concatenate`.
+    """
+    people: Dict[str, List[Dict[str, Any]]] = {}
+    for ent in scan_manifest_guard(manifest_path)["train"]:
+        who = str(ent.get("speaker_id") or ent.get("speaker") or "").strip()
+        if who:
+            people.setdefault(f"{ent.get('source_dataset') or ''}/{who}", []).append(ent)
+    people = {k: v for k, v in people.items() if len(v) >= int(min_clips)}
+    if len(people) < 2:
+        raise RuntimeError(f"Need at least 2 people with {min_clips}+ clips in {manifest_path}, got {len(people)}")
+    mel_fn = MelSpectrogramTorch(n_mels=n_mels, sr=SAMPLE_RATE, hop_length=HOP_LENGTH)
+    writer = _RawMemmapWriter(n_mels=n_mels, backing_dir=cache_dir)
+    ids: List[int] = []
+    off = [0]
+    try:
+        for i, who in enumerate(sorted(people)):
+            for ent in people[who]:
+                loaded = _read_entry_wav_f32(ent)
+                if loaded is None:
+                    continue
+                wav, sr = loaded
+                if sr != SAMPLE_RATE:
+                    wav = resample_to_48k_np(wav, sr, SAMPLE_RATE)
+                mel = mel_fn.extract_np(wav)
+                if mel.shape[1] < min_frames:
+                    continue
+                n_fr = writer.append(mel.T)
+                ids.append(i)
+                off.append(off[-1] + n_fr)
+        if not ids:
+            raise RuntimeError(f"No readable clips in {manifest_path}")
+        mel_mmap = writer.finish()
+    except Exception:
+        writer.cleanup()
+        raise
+    return {
+        "mel_all": mel_mmap,
+        "spk_ids": np.asarray(ids, dtype=np.int64),
+        "num_speakers": len(people),
+        "fr_offsets": np.asarray(off, dtype=np.int64),
+        "_mmap_path": str(writer.path),
+    }
+
+
 def _build_speaker_dataset_from_dirs(
     speech_dirs: Sequence[Path],
     n_mels: int = DEFAULT_SPEECH_MELS,
@@ -1525,7 +1735,7 @@ def _build_speaker_dataset_from_dirs(
     min_frames: int = 16,
     resample: bool = True,
 ) -> Dict[str, Any]:
-    """Load speech WAVs (resampling non-48 kHz to 48 kHz when enabled) with optional disk NPZ cache."""
+    """Load speech WAVs into disk-backed `np.memmap` with optional disk NPZ cache."""
     cache_file = None
     if cache_dir is not None:
         key_raw = (
@@ -1535,49 +1745,55 @@ def _build_speaker_dataset_from_dirs(
         key = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:12]
         cache_file = cache_dir / f"speaker_mel_{n_mels}_{key}.npz"
         if cache_file.is_file():
-            z = np.load(cache_file)
-            return {
-                "mel_all": z["mel_all"],
-                "spk_ids": z["spk_ids"],
-                "num_speakers": int(z["num_speakers"][0]),
-                "fr_offsets": z["fr_offsets"],
-            }
+            with np.load(cache_file) as z:
+                return {
+                    "mel_all": z["mel_all"],
+                    "spk_ids": z["spk_ids"],
+                    "num_speakers": int(z["num_speakers"][0]),
+                    "fr_offsets": z["fr_offsets"],
+                }
 
     mel_fn = MelSpectrogramTorch(n_mels=n_mels, sr=SAMPLE_RATE, hop_length=HOP_LENGTH)
     entries, spk_map = _scan_speaker_wav_dirs(speech_dirs)
-    mel_chunks: List[np.ndarray] = []
+    writer = _RawMemmapWriter(n_mels=n_mels, backing_dir=cache_dir)
     spk_ids: List[int] = []
     fr_off = [0]
 
-    for wav_p, spk_id in entries:
-        try:
-            wav, sr = read_wav_mono_f32(wav_p)
-        except ValueError:
-            continue
-        if sr != SAMPLE_RATE:
-            if not resample:
+    try:
+        for wav_p, spk_id in entries:
+            try:
+                wav, sr = read_wav_mono_f32(wav_p)
+            except ValueError:
                 continue
-            wav = resample_to_48k_np(wav, sr, SAMPLE_RATE)
-        n_frames = len(wav) // HOP_LENGTH
-        if n_frames < min_frames:
-            continue
-        wav = wav[: n_frames * HOP_LENGTH]
-        peak = float(np.max(np.abs(wav)))
-        if peak > 0.999:
-            wav = wav * (0.99 / peak)
-        mel = mel_fn.extract_np(wav)
-        mel_chunks.append(mel.T)
-        spk_ids.append(spk_id)
-        fr_off.append(fr_off[-1] + mel.shape[1])
+            if sr != SAMPLE_RATE:
+                if not resample:
+                    continue
+                wav = resample_to_48k_np(wav, sr, SAMPLE_RATE)
+            n_frames = len(wav) // HOP_LENGTH
+            if n_frames < min_frames:
+                continue
+            wav = wav[: n_frames * HOP_LENGTH]
+            peak = float(np.max(np.abs(wav)))
+            if peak > 0.999:
+                wav = wav * (0.99 / peak)
+            mel = mel_fn.extract_np(wav)
+            n_fr = writer.append(mel.T)
+            spk_ids.append(spk_id)
+            fr_off.append(fr_off[-1] + n_fr)
 
-    if not mel_chunks:
-        raise RuntimeError(f"No valid 48 kHz WAVs found under speech dirs: {list(speech_dirs)}")
+        if not spk_ids:
+            raise RuntimeError(f"No valid 48 kHz WAVs found under speech dirs: {list(speech_dirs)}")
+        mel_mmap = writer.finish()
+    except Exception:
+        writer.cleanup()
+        raise
 
     data = {
-        "mel_all": np.concatenate(mel_chunks, axis=0).astype(np.float32),
+        "mel_all": mel_mmap,
         "spk_ids": np.asarray(spk_ids, dtype=np.int64),
         "num_speakers": len(spk_map),
         "fr_offsets": np.asarray(fr_off, dtype=np.int64),
+        "_mmap_path": str(writer.path),
     }
     if cache_file is not None:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1591,10 +1807,12 @@ def _build_speaker_dataset_from_dirs(
     return data
 
 
-def _merge_speaker_datasets(parts: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+def _merge_speaker_datasets(parts: Sequence[Dict[str, Any]], cache_dir: Optional[Path] = None) -> Dict[str, Any]:
     if len(parts) == 1:
         return parts[0]
-    mel_all = np.concatenate([p["mel_all"] for p in parts], axis=0)
+    n_mels = int(parts[0]["mel_all"].shape[1])
+    total_bytes = sum(int(p["mel_all"].size) * 4 for p in parts)
+    use_mmap = any(isinstance(p["mel_all"], np.memmap) for p in parts) or total_bytes > (64 * 1024 * 1024)
     spk_list: List[np.ndarray] = []
     fr_list: List[int] = [0]
     spk_offset = 0
@@ -1603,8 +1821,27 @@ def _merge_speaker_datasets(parts: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         spk_offset += int(p["num_speakers"])
         prev_fr = fr_list[-1]
         fr_list.extend(int(prev_fr + x) for x in p["fr_offsets"][1:])
+    if use_mmap:
+        writer = _RawMemmapWriter(n_mels=n_mels, backing_dir=cache_dir)
+        chunk_rows = 4096
+        try:
+            for p in parts:
+                m = p["mel_all"]
+                for off in range(0, int(m.shape[0]), chunk_rows):
+                    writer.append(m[off : off + chunk_rows])
+            mel_all: Any = writer.finish()
+        except Exception:
+            writer.cleanup()
+            raise
+        return {
+            "mel_all": mel_all,
+            "spk_ids": np.concatenate(spk_list, axis=0),
+            "num_speakers": spk_offset,
+            "fr_offsets": np.asarray(fr_list, dtype=np.int64),
+            "_mmap_path": str(writer.path),
+        }
     return {
-        "mel_all": mel_all,
+        "mel_all": np.concatenate([p["mel_all"] for p in parts], axis=0),
         "spk_ids": np.concatenate(spk_list, axis=0),
         "num_speakers": spk_offset,
         "fr_offsets": np.asarray(fr_list, dtype=np.int64),
@@ -2406,14 +2643,18 @@ def voxspeech_loss_fn(
     vuv_logit = out["vuv_logit"].float()
     eng = out["energy"].float()
 
+    # Phone batches mark padding with a duration of zero. Frame batches have none, so
+    # for them every mean below is over all positions, as before.
+    real = (target_duration_s.float() > 0.0).float()
+    n_real = torch.sum(real).clamp(min=1.0)
     t_dur = torch.clamp(target_duration_s.float(), min=1e-4)
     t_vuv = target_vuv.float()
-    voiced_mask = (t_vuv > 0.5).float()
+    voiced_mask = (t_vuv > 0.5).float() * real
 
-    l_dur = torch.mean(torch.abs(torch.log(dur) - torch.log(t_dur)))
+    l_dur = torch.sum(real * torch.abs(torch.log(dur) - torch.log(t_dur))) / n_real
     l_f0 = torch.sum(voiced_mask * torch.abs(lf0 - target_log_f0.float())) / (torch.sum(voiced_mask) + 1e-5)
-    l_vuv = F.binary_cross_entropy_with_logits(vuv_logit, t_vuv)
-    l_eng = torch.mean(torch.abs(eng - target_energy.float()))
+    l_vuv = torch.sum(real * F.binary_cross_entropy_with_logits(vuv_logit, t_vuv, reduction="none")) / n_real
+    l_eng = torch.sum(real * torch.abs(eng - target_energy.float())) / n_real
     mel_w = float(mel_loss_weight)
     total = 2.0 * l_dur + 3.0 * l_f0 + 1.0 * l_vuv + 1.5 * l_eng
     if mel_w > 0.0:
@@ -3129,6 +3370,133 @@ def validate_speech_entries(
             _resolve_speaker_emb(ent, dim=DEFAULT_SPEAKER_DIM, require_speaker_emb=True)
 
 
+def phone_targets_from_frames(
+    frame_ph: np.ndarray,
+    frame_st: np.ndarray,
+    f0_hz: np.ndarray,
+    energy: np.ndarray,
+    frame_dt: float,
+) -> Dict[str, np.ndarray]:
+    """One row per spoken sound: how long it lasts, its pitch, voicing and loudness."""
+    T = min(len(frame_ph), len(frame_st), len(f0_hz), len(energy))
+    ph = np.asarray(frame_ph[:T], dtype=np.int64)
+    st = np.asarray(frame_st[:T], dtype=np.int64)
+    cuts = np.flatnonzero((np.diff(ph) != 0) | (np.diff(st) != 0)) + 1
+    starts = np.concatenate([[0], cuts]).astype(np.int64)
+    ends = np.concatenate([cuts, [T]]).astype(np.int64)
+    voiced = np.asarray(f0_hz[:T]) > 40.0
+    lf0 = np.zeros(len(starts), dtype=np.float32)
+    vuv = np.zeros(len(starts), dtype=np.float32)
+    eng = np.zeros(len(starts), dtype=np.float32)
+    for i, (a, b) in enumerate(zip(starts, ends)):
+        v = voiced[a:b]
+        eng[i] = float(np.mean(energy[a:b]))
+        if np.mean(v) >= 0.5:
+            vuv[i] = 1.0
+            lf0[i] = float(np.mean(np.log(f0_hz[a:b][v])))
+    return {
+        "ph": ph[starts],
+        "st": st[starts],
+        "dur": ((ends - starts) * float(frame_dt)).astype(np.float32),
+        "lf0": lf0,
+        "vuv": vuv,
+        "energy": eng,
+    }
+
+
+def _make_phone_manifest_batch_fn(
+    entries: List[Dict[str, Any]],
+    batch_size: int,
+    max_phones: int,
+    rng: np.random.Generator,
+    n_mels: int = DEFAULT_SPEECH_MELS,
+    require_speaker_emb: bool = True,
+):
+    """Batches with one token per spoken sound, which is how the model is asked to speak.
+
+    `Voxspk01ModelFile::infer_phrase` is given "P AH L IY S": five tokens. Training on
+    5 ms frames, where the same word is some eighty tokens, taught it a rhythm that never
+    comes up when it speaks. Features are measured once and kept in memory.
+    """
+    mel_fn = MelSpectrogramTorch(n_mels=n_mels, sr=SAMPLE_RATE, hop_length=HOP_LENGTH)
+    frame_dt = float(HOP_LENGTH) / float(SAMPLE_RATE)
+    ready: Dict[int, Dict[str, Any]] = {}
+
+    def _get(i: int) -> Dict[str, Any]:
+        if i not in ready:
+            ent = entries[i]
+            cached_f0: Optional[np.ndarray] = None
+            cached_energy: Optional[np.ndarray] = None
+            npz_raw = ent.get("frame_phoneme_ids_path")
+            if npz_raw:
+                npz_path = _resolve_entry_path(ent, str(npz_raw))
+                if npz_path.is_file():
+                    with np.load(npz_path, allow_pickle=False) as z:
+                        if "f0" in z:
+                            f0_cand = np.asarray(z["f0"], dtype=np.float32).reshape(-1)
+                            if f0_cand.size > 0:
+                                cached_f0 = f0_cand
+                        if "mel_128" in z:
+                            m_arr = z["mel_128"]
+                            if m_arr.ndim == 2 and m_arr.shape[0] == n_mels and m_arr.shape[1] > 0:
+                                cached_energy = np.asarray(m_arr.mean(axis=0), dtype=np.float32)
+            aligned = _load_aligned_frame_targets(ent, frame_dt=frame_dt, require_aligned=True)
+            assert aligned is not None
+            if cached_f0 is not None and cached_energy is not None:
+                f0_arr = cached_f0
+                energy_arr = cached_energy
+            else:
+                loaded = _read_entry_wav_f32(ent)
+                if loaded is None:
+                    raise FileNotFoundError(f"Could not read WAV for entry {ent.get('uid') or ent.get('path')}")
+                wav, sr = loaded
+                if sr != SAMPLE_RATE:
+                    wav = resample_to_48k_np(wav, sr, SAMPLE_RATE)
+                f0_arr = cached_f0 if cached_f0 is not None else extract_f0_yin_fast(wav)
+                energy_arr = cached_energy if cached_energy is not None else mel_fn.extract_np(wav).mean(axis=0)
+            row: Dict[str, Any] = phone_targets_from_frames(
+                aligned[0], aligned[1], f0_arr, energy_arr, frame_dt
+            )
+            em_raw = ent.get("emotion_vec")
+            if em_raw is not None and len(em_raw) > 0:
+                em = np.asarray(em_raw, dtype=np.float32)[:DEFAULT_EMOTION_DIM]
+            else:
+                em = _emotion_to_vec(str(ent.get("emotion") or ""), ent.get("nonverbal_tags"))
+            row["em"] = em
+            row["sk"] = _infer_sentence_kind_id(ent)
+            row["sp"] = _resolve_speaker_emb(
+                ent, dim=DEFAULT_SPEAKER_DIM, require_speaker_emb=require_speaker_emb
+            )
+            ready[i] = row
+        return ready[i]
+
+    def _next(_step: int):
+        rows = [_get(int(rng.integers(0, len(entries)))) for _ in range(batch_size)]
+        # Always from the first sound: the model only looks back, and it always starts there.
+        n = min(int(max_phones), max(len(r["ph"]) for r in rows))
+        ints = {k: np.zeros((batch_size, n), dtype=np.int64) for k in ("ph", "st")}
+        ints["ph"][:] = _SIL_ID
+        flts = {k: np.zeros((batch_size, n), dtype=np.float32) for k in ("dur", "lf0", "vuv", "energy")}
+        for b, r in enumerate(rows):
+            m = min(n, len(r["ph"]))
+            for k, arr in {**ints, **flts}.items():
+                arr[b, :m] = r[k][:m]
+        return (
+            torch.from_numpy(ints["ph"]),
+            torch.from_numpy(np.clip(ints["st"], 0, DEFAULT_N_STRESS - 1)),
+            torch.tensor([r["sk"] for r in rows], dtype=torch.int64),
+            torch.from_numpy(np.stack([r["em"] for r in rows]).astype(np.float32)),
+            torch.from_numpy(np.stack([r["sp"] for r in rows]).astype(np.float32)),
+            torch.from_numpy(flts["dur"]),
+            torch.from_numpy(flts["lf0"]),
+            torch.from_numpy(flts["vuv"]),
+            torch.from_numpy(flts["energy"]),
+            torch.zeros((batch_size, n_mels, n), dtype=torch.float32),
+        )
+
+    return _next
+
+
 def _make_speech_manifest_batch_fn(
     entries: List[Dict[str, Any]],
     batch_size: int,
@@ -3437,7 +3805,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Model / Training hyperparams (Stage C3 safe defaults: 128-mel, prosody-only,
     # forced alignment required, real C1 speaker embedding required; acoustic 128-mel
     # uses Flow matching in scripts/train_speech_flow_128_overfit.py)
-    p.add_argument("--n-mels", type=int, default=DEFAULT_UNIFIED_MELS, choices=[80, 128])
+    p.add_argument(
+        "--n-mels",
+        type=int,
+        default=None,
+        choices=[80, 128],
+        help="Default: 80 for --mode speaker (the only size the aligner and engine accept), else 128",
+    )
+    p.add_argument(
+        "--tokens",
+        choices=["auto", "phone", "frame"],
+        default="auto",
+        help="What one step of the speech model is: a spoken sound (as when it speaks) or a 5 ms frame. "
+        "auto = phone, except for clips without alignment or when its mel head is trained too",
+    )
+    p.add_argument("--max-phones", type=int, default=160, help="Longest line in sounds for --tokens phone")
     p.add_argument(
         "--prosody-only",
         action=argparse.BooleanOptionalAction,
@@ -3492,6 +3874,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cache_dir = Path(args.cache_dir) if args.cache_dir else None
     resume_path = Path(args.resume) if args.resume else None
     modes = ["speaker", "speech"] if args.mode == "all" else [args.mode]
+    speaker_mels = args.n_mels or DEFAULT_SPEECH_MELS
+    args.n_mels = args.n_mels or DEFAULT_UNIFIED_MELS
     reports: List[Dict[str, Any]] = []
 
     for m in modes:
@@ -3502,7 +3886,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 parts.append(
                     _build_speaker_dataset_from_dirs(
                         dirs,
-                        n_mels=args.n_mels,
+                        n_mels=speaker_mels,
                         cache_dir=cache_dir,
                         resample=bool(args.allow_sr_resample),
                     )
@@ -3514,18 +3898,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 parts.append(
                     _load_records_from_tar_shards(
                         tars,
-                        n_mels=args.n_mels,
+                        n_mels=speaker_mels,
                         max_clips=args.max_clips,
                         resample=bool(args.allow_sr_resample),
                     )
                 )
+            if args.speech_manifest.strip() and args.mode == "speaker":
+                parts.append(_build_speaker_dataset_from_manifest(Path(args.speech_manifest), n_mels=speaker_mels, cache_dir=cache_dir))
             if not parts:
-                raise ValueError("--speech-dirs or --shard-manifest is required for --mode speaker")
-            data = _merge_speaker_datasets(parts)
+                raise ValueError(
+                    "--speech-manifest, --speech-dirs or --shard-manifest is required for --mode speaker"
+                )
+            data = _merge_speaker_datasets(parts, cache_dir=cache_dir)
 
-            n_fft, fmin, fmax = _get_mel_spec_params(args.n_mels)
+            n_fft, fmin, fmax = _get_mel_spec_params(speaker_mels)
             print(
-                f"[config] mode=speaker n_mels={args.n_mels} n_fft={n_fft} "
+                f"[config] mode=speaker n_mels={speaker_mels} n_fft={n_fft} "
                 f"fmin={fmin} fmax={fmax} hop={HOP_LENGTH} sr={SAMPLE_RATE}",
                 flush=True,
             )
@@ -3534,12 +3922,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             if init_bin:
                 enc = load_ursspk01_bin(init_bin, device=device)
-                if enc.n_mels != args.n_mels:
+                if enc.n_mels != speaker_mels:
                     raise ValueError(
-                        f"URSSPK01 init binary n_mels={enc.n_mels} mismatches --n-mels={args.n_mels}"
+                        f"URSSPK01 init binary n_mels={enc.n_mels} mismatches --n-mels={speaker_mels}"
                     )
             else:
-                enc = EcapaTinyTorch(n_mels=args.n_mels).to(device)
+                enc = EcapaTinyTorch(n_mels=speaker_mels).to(device)
             aam = AAMSoftmaxLossTorch(enc.emb_dim, max(2, int(data["num_speakers"]))).to(device)
 
             out_name = args.out_name or "ursula_ecapa_tiny.bin"
@@ -3593,9 +3981,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if args.mel_loss_weight is not None
                 else (0.0 if args.prosody_only else 10.0)
             )
+            tokens = args.tokens
+            if tokens == "auto":
+                tokens = "phone" if eff_mel_w == 0.0 and args.require_aligned else "frame"
+            if tokens == "phone" and eff_mel_w > 0.0:
+                raise ValueError("The mel head can only be trained with --tokens frame")
             n_fft, fmin, fmax = _get_mel_spec_params(args.n_mels)
             print(
-                f"[config] mode=speech n_mels={args.n_mels} n_fft={n_fft} "
+                f"[config] mode=speech tokens={tokens} n_mels={args.n_mels} n_fft={n_fft} "
                 f"fmin={fmin} fmax={fmax} hop={HOP_LENGTH} sr={SAMPLE_RATE} "
                 f"prosody_only={bool(args.prosody_only)} mel_loss_weight={eff_mel_w:.2f} "
                 f"require_aligned={bool(args.require_aligned)} "
@@ -3620,10 +4013,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 sp_model = VoxSpeechProsodyTorch(n_mels=args.n_mels).to(device)
 
-            out_name = args.out_name or "ursula_voxspeech_prosody.bin"
-            rep = train_speech_prosody(
-                sp_model,
-                _make_speech_manifest_batch_fn(
+            if tokens == "phone":
+                batch_fn = _make_phone_manifest_batch_fn(
+                    speech_entries,
+                    args.batch_size,
+                    args.max_phones,
+                    rng,
+                    n_mels=args.n_mels,
+                    require_speaker_emb=bool(args.require_speaker_emb),
+                )
+            else:
+                batch_fn = _make_speech_manifest_batch_fn(
                     speech_entries,
                     args.batch_size,
                     args.crop_frames,
@@ -3632,7 +4032,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     resample=bool(args.allow_sr_resample),
                     require_aligned=bool(args.require_aligned),
                     require_speaker_emb=bool(args.require_speaker_emb),
-                ),
+                )
+            out_name = args.out_name or "ursula_voxspeech_prosody.bin"
+            rep = train_speech_prosody(
+                sp_model,
+                batch_fn,
                 steps=args.steps,
                 lr=args.lr_speech,
                 log_every=args.log_every,
