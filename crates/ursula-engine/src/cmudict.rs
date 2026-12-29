@@ -218,7 +218,7 @@ impl CmuDict {
                 return Some(with_s(&p));
             }
         }
-        let w: String = trimmed.bytes().filter(|&b| b != b'\'').map(|b| b as char).collect();
+        let w: String = trimmed.chars().filter(|&c| c != '\'').collect();
         if w.is_empty() {
             return None;
         }
@@ -278,8 +278,8 @@ impl CmuDict {
             }
         }
 
-        // Compound two-word split (minimum 3 characters per side).
-        if w.len() >= 6 {
+        // Compound two-word split (minimum 3 ASCII characters per side).
+        if w.is_ascii() && w.len() >= 6 {
             for cut in (3..=w.len() - 3).rev() {
                 let a = &w[..cut];
                 let b = &w[cut..];
@@ -306,7 +306,7 @@ impl CmuDict {
             if let Some(p) = self.entries.get(base) {
                 return Some(p.as_slice());
             }
-            if base.len() >= 1 {
+            if base.is_ascii() && !base.is_empty() {
                 let mut y_form = String::with_capacity(base.len());
                 y_form.push_str(&base[..base.len() - 1]);
                 y_form.push('y');
@@ -329,7 +329,10 @@ impl CmuDict {
             return Some(p.as_slice());
         }
         let bytes = stem.as_bytes();
-        if bytes.len() > 2 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
+        if bytes.len() > 2
+            && bytes[bytes.len() - 1].is_ascii_alphabetic()
+            && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
+        {
             if let Some(p) = self.entries.get(&stem[..stem.len() - 1]) {
                 return Some(p.as_slice());
             }
@@ -1404,5 +1407,32 @@ knight N AY1 T
             matched += 1;
         }
         eprintln!("cmudict: talk_lexicon.py parity = {matched}/{}", expected.len());
+    }
+
+    #[test]
+    fn test_non_ascii_utf8_safety_no_panic() {
+        let dict = CmuDict::from_str("run R AH1 N\nstop S T AA1 P\ntry T R AY1\n").unwrap();
+        // Public lookup path (also guards multi-byte apostrophe stripping and compound splits).
+        for word in ["人ing", "人es", "人s", "cafés", "ααing", "αααα", "日本語"] {
+            assert_eq!(dict.lookup(word), None, "expected None for '{word}'");
+        }
+        // Direct stem helper calls bypass lookup_inner's ASCII early return.
+        assert_eq!(dict.find_s_stem("人e"), None);
+        assert_eq!(dict.find_s_stem("cafée"), None);
+        assert_eq!(dict.find_inflection_stem("人"), None);
+        assert_eq!(dict.find_inflection_stem("αα"), None);
+        // Existing ASCII inflections keep working.
+        assert_eq!(
+            fmt_phones(&dict.lookup("running").unwrap()),
+            vec!["R", "AH1", "N", "IH0", "NG"]
+        );
+        assert_eq!(
+            fmt_phones(&dict.lookup("stopped").unwrap()),
+            vec!["S", "T", "AA1", "P", "T"]
+        );
+        assert_eq!(
+            fmt_phones(&dict.lookup("tries").unwrap()),
+            vec!["T", "R", "AY1", "Z"]
+        );
     }
 }
