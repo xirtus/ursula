@@ -3,6 +3,7 @@
 
 pub mod bench;
 pub mod causal_wavehax;
+pub mod cmudict;
 pub mod expression;
 pub mod f16;
 pub mod ffi;

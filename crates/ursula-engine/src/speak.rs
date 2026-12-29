@@ -206,7 +206,10 @@ pub fn is_spk_unvoiced_id(id: u32) -> bool {
 }
 
 /// Convert raw English text into `(phoneme_ids, stress_ids)` in the exact
-/// `VOXSPK01`/`SPKFLOW1` token space, reusing `g2p::word_to_phonemes`.
+/// `VOXSPK01`/`SPKFLOW1` token space, preferring the 126k-word CMU Pronouncing
+/// Dictionary (`cmudict::lookup_global`, preserving exact `0`/`1`/`2` vowel stress)
+/// and falling back cleanly to `g2p::word_to_phonemes` for OOV words or when the
+/// dictionary file is absent.
 pub fn text_to_spk_tokens(text: &str) -> (Vec<u32>, Vec<u32>) {
     let normalized = crate::text_norm::normalize_for_speech(text);
     let trimmed = normalized.trim();
@@ -222,29 +225,52 @@ pub fn text_to_spk_tokens(text: &str) -> (Vec<u32>, Vec<u32>) {
     for raw_tok in trimmed.split_whitespace() {
         let lower_alpha: String = raw_tok
             .chars()
-            .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
-            .map(|c| c.to_ascii_lowercase())
+            .filter(|c| c.is_ascii_alphabetic() || *c == '\'' || *c == '\u{2019}')
+            .map(|c| {
+                if c == '\u{2019}' {
+                    '\''
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
             .collect();
         let is_func = g2p::is_reduced_function_word(&lower_alpha);
-        let word_phs = g2p::word_to_phonemes(raw_tok);
 
-        let mut assigned_primary = false;
-        for &sym in &word_phs {
-            let pid = arpabet_symbol_to_spk_id(sym);
-            let stress = if is_spk_vowel_id(pid) {
-                if is_func {
-                    0
-                } else if !assigned_primary {
-                    assigned_primary = true;
-                    1
+        if let Some(cmu_phs) = crate::cmudict::lookup_global(&lower_alpha) {
+            for ps in cmu_phs {
+                let pid = ps.spk_id();
+                let stress = if is_spk_vowel_id(pid) {
+                    if is_func {
+                        0
+                    } else {
+                        ps.stress() as u32
+                    }
                 } else {
-                    2
-                }
-            } else {
-                0
-            };
-            ph_ids.push(pid);
-            st_ids.push(stress);
+                    0
+                };
+                ph_ids.push(pid);
+                st_ids.push(stress);
+            }
+        } else {
+            let word_phs = g2p::word_to_phonemes(raw_tok);
+            let mut assigned_primary = false;
+            for &sym in &word_phs {
+                let pid = arpabet_symbol_to_spk_id(sym);
+                let stress = if is_spk_vowel_id(pid) {
+                    if is_func {
+                        0
+                    } else if !assigned_primary {
+                        assigned_primary = true;
+                        1
+                    } else {
+                        2
+                    }
+                } else {
+                    0
+                };
+                ph_ids.push(pid);
+                st_ids.push(stress);
+            }
         }
 
         let last_ch = raw_tok.chars().last();
@@ -1823,6 +1849,18 @@ mod tests {
         assert_eq!(parsed.emotion, "happy");
         assert_eq!(parsed.flags, 31);
         assert!(parsed.json_out);
+    }
+
+    #[test]
+    fn test_text_to_spk_tokens_uses_cmudict_with_stress() {
+        let (ph, st) = text_to_spk_tokens("police knife");
+        let syms: Vec<&str> = ph.iter().map(|&id| spk_id_to_arpabet(id)).collect();
+        // police = P AH0 L IY1 S, knife = N AY1 F (NOT old g2p letter fallback!)
+        assert_eq!(
+            syms,
+            vec!["sil", "p", "ah", "l", "iy", "s", "n", "ay", "f", "sil"]
+        );
+        assert_eq!(st, vec![0, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
     }
 
     fn make_unit_test_embedding() -> [f32; VOICE_DNA_DIM] {
