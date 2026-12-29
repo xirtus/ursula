@@ -230,6 +230,25 @@ def spread_over_frames(ph, st, dur_s, lf0, vuv, energy, f0_ref: Optional[float],
     }
 
 
+def sound_times(frame_ph: np.ndarray, dt: float = 0.005) -> str:
+    """When each sound of a take is heard, as `sound,start_s,end_s`: a game moves the mouth by it."""
+    names = {i: n.lower() for n, i in _trainer()._ARPABET_TO_ID.items()}
+    ph = np.asarray(frame_ph)
+    cuts = [0, *(np.flatnonzero(np.diff(ph)) + 1).tolist(), len(ph)]
+    rows = [f"{names[int(ph[a])]},{a * dt:.3f},{b * dt:.3f}" for a, b in zip(cuts, cuts[1:]) if b > a]
+    return "\n".join(["sound,start_s,end_s", *rows]) + "\n"
+
+
+def some_voices(voices: Sequence[Dict[str, Any]], count: int) -> List[Dict[str, Any]]:
+    """`count` of them, from the deepest to the highest at even steps (0: all)."""
+    if count <= 0 or count >= len(voices):
+        return list(voices)
+    by_pitch = sorted(voices, key=lambda v: float(v["f0_hz"]))
+    if count == 1:
+        return [by_pitch[len(by_pitch) // 2]]
+    return [by_pitch[round(i * (len(by_pitch) - 1) / (count - 1))] for i in range(count)]
+
+
 def limit_peak(wav: np.ndarray, max_peak: float = 0.95) -> np.ndarray:
     """Scale down only when abs peak exceeds max_peak (0 or negative disables)."""
     arr = np.asarray(wav, dtype=np.float32)
@@ -272,9 +291,12 @@ def cmd_say(a: argparse.Namespace) -> int:
     )
     lines = a.lines.read_text(encoding="utf-8").splitlines() if a.lines else list(LINES)
     lines = [x.strip() for x in lines if x.strip()]
-    voices = json.loads(a.cast.read_text())["voices"]
+    voices = some_voices(json.loads(a.cast.read_text())["voices"], a.voices)
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "lines.json").write_text(json.dumps(lines, indent=1), encoding="utf-8")
+    # For a game that gives each of its people one of these (`FP_VOICES` in Foreplay).
+    who = [{"slug": v["slug"], "f0_hz": v["f0_hz"]} for v in voices]
+    (a.out / "voices.json").write_text(json.dumps(who, indent=1), encoding="utf-8")
 
     def T(x, dtype=None):
         return torch.as_tensor(np.asarray(x), dtype=dtype, device=dev)[None]
@@ -299,6 +321,7 @@ def cmd_say(a: argparse.Namespace) -> int:
                 wav = voc(mel.float(), T(f0_in).float(), seed=k)[0].cpu().numpy()
             wav = limit_peak(wav, a.peak_limit)
             t.write_wav_pcm16(a.out / v["slug"] / f"{k:02d}.wav", wav, sr=t.SAMPLE_RATE)
+            (a.out / v["slug"] / f"{k:02d}.csv").write_text(sound_times(fr["frame_ph"]), encoding="utf-8")
     print(f"[say] {len(voices)} voices x {len(lines)} lines -> {a.out}")
     return 0
 
@@ -460,6 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--vocoder-bin", type=Path)
     s.add_argument("--wavehax-ckpt", type=Path)
     s.add_argument("--lines", type=Path)
+    s.add_argument("--voices", type=int, default=0, help="only this many voices, evenly from deep to high (0: all)")
     s.add_argument("--emotion", default="neutral")
     s.add_argument("--ode-steps", type=int, default=32, help="ODE steps (CT10c/CT11/CT13b best: 32)")
     s.add_argument(

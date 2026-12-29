@@ -172,6 +172,22 @@ class Verdict(unittest.TestCase):
         bad = np.array([float("inf"), 0.5], dtype=np.float32)
         np.testing.assert_array_equal(npc.limit_peak(bad, 0.95), bad)
 
+    def test_sounds_have_their_times(self):
+        ph, _st, _k = npc.line_to_sounds("Get out!")
+        n = np.arange(3, 3 + len(ph))
+        rows = [r.split(",") for r in npc.sound_times(np.repeat(ph, n)).splitlines()]
+        self.assertEqual(rows[0], ["sound", "start_s", "end_s"])
+        self.assertEqual([r[0] for r in rows[1:]], ["sil", "g", "eh", "t", "aw", "t", "sil"])
+        self.assertAlmostEqual(float(rows[-1][2]), n.sum() * 0.005, places=3)
+        for a, b in zip(rows[1:], rows[2:]):
+            self.assertEqual(a[2], b[1])
+
+    def test_some_voices_go_from_deep_to_high(self):
+        voices = [{"slug": str(i), "f0_hz": h} for i, h in enumerate([200, 90, 150, 110, 230, 130])]
+        self.assertEqual([v["f0_hz"] for v in npc.some_voices(voices, 3)], [90, 130, 230])
+        self.assertEqual(npc.some_voices(voices, 0), voices)
+        self.assertEqual(npc.build_parser().parse_args(["say", "--cast", "c", "--prosody-bin", "p", "--flow-ckpt", "f", "--out", "o"]).voices, 0)
+
     def test_zero_f0ve_flag_and_conditioning(self):
         fr = {
             "frame_ph": np.array([1, 2, 3, 4], dtype=np.int64),
