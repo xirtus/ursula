@@ -17,8 +17,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 /// Embedded raw CMU Pronouncing Dictionary (`BSD-2-Clause`, see `studio/anatomy/vendor/CMU-LICENSE`).
-const CMUDICT_GZ: &[u8] = include_bytes!("../../../studio/anatomy/vendor/cmudict.gz");
-const CMUDICT_MAX_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const CMUDICT_GZ: &[u8] = include_bytes!("../../../studio/anatomy/vendor/cmudict.gz");
+pub(crate) const CMUDICT_MAX_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Exact 42-phoneme table matching VOXFLOW1 (`n_phonemes = 42`).
 pub const PHONEMES: [&str; 42] = [
@@ -162,7 +162,7 @@ fn strip_variant_suffix(token: &str) -> &str {
     token
 }
 
-fn inflate_gzip_rfc1952(gz: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn inflate_gzip_rfc1952(gz: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     if gz.len() < 18 || gz[0] != 0x1f || gz[1] != 0x8b || gz[2] != 8 {
         return Err("invalid gzip header".to_string());
     }

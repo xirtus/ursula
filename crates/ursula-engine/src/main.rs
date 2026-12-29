@@ -67,6 +67,7 @@ use ursula_engine::presets::{
     compile_prompt_to_sliders, PresetVault, SliderState,
 };
 use ursula_engine::shell::{clone_shell_from_wav, load_shell};
+use ursula_engine::speak;
 use ursula_engine::speech_prosody::{
     plan_speech_phrase, synthesize_nonverbal_pcm, NonVerbalType, SpeechProsodyConfig,
 };
@@ -617,8 +618,10 @@ fn print_usage() {
                Parse a Standard MIDI File (SMF 0/1) and emit tempo, track count, duration, and melody notes.\n\
            ursula svc <in.wav> <vox_vocoder.bin> <out.wav> [--pitch-shift ST] [--formant-shift ST] [--carrier default|flat|lf|brass|bowed|reed] [--phase-mod-noise] [--physics PRESET] [--shell FILE] [--prompt TEXT] [--seed N] [--wav-format pcm16|pcm24|f32] [--json]\n\
                Zero-sample Hum-to-Sing / Voice-to-Voice / Hum-to-Instrument transfer via VOXVOC02.\n\
+           ursula speak --text \"<text>\" --out <out.wav> --prosody-bin <c3.bin> --flow-bin <flow.bin> --vocoder-bin <voc.bin> [--ref <wav>] [--sounds <csv>] [--speaker-bin <c1.bin>] [--default-speaker] [--speaking-rate 1.0] [--ode-steps 8] [--solver euler|rk2] [--cfg-scale 1.0] [--seed 42] [--emotion neutral] [--flags 0] [--ref-f0-hz HZ] [--json]\n\
+               Offline 48 kHz talking-voice CLI chaining URSSPK01 (C1) + VOXSPK01 (C3) + SPKFLOW1 (Flow) + VOXVOC (Vocoder).\n\
            ursula --mcp | ursula mcp\n\
-               Start the built-in zero-dependency JSON-RPC 2.0 MCP stdio server (7 live Ursula tools).\n\
+               Start the built-in zero-dependency JSON-RPC 2.0 MCP stdio server (11 live Ursula tools).\n\
          \n\
          LEGACY USAGE:\n\
            ursula sing <vox_flow.bin> <vox_vocoder.bin> <singer_name_or_id> \"<lyrics>\" <midi_csv> <out.wav> [OPTIONS]\n\
@@ -5311,6 +5314,7 @@ fn main() {
         "midi-inspect" => cmd_midi_inspect(&args[2..]),
         "svc" => cmd_svc(&args[2..]),
         "npc" => cmd_npc(&args[2..]),
+        "speak" => speak::cmd_speak(&args[2..]),
         "voice-dna" => cmd_voice_dna(&args[2..]),
         "causal-npc" => cmd_causal_npc(&args[2..]),
         "mcp" | "--mcp" => run_mcp_stdio(),
