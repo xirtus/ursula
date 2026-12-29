@@ -64,3 +64,19 @@ causes above are real. It does not show how real voices will sound: only the rea
 `scripts/npc_voices.py check` fails a voice when more than 10% of its words are misheard,
 when it sounds more like another voice of the cast than like itself, or when a take is
 clipped, too quiet, or has a long gap. Failed voices stay in the report by name.
+
+## Into a game
+
+`say` writes each line as a sound file with the times of its sounds beside it, and names the
+voices by their pitch in `voices.json`. Foreplay lists what its people can say, one sentence to
+a line, and takes the folder as it is:
+
+```sh
+# in Foreplay
+cargo run -p foreplay-eris --example sentences > sentences.txt
+# here: sixteen voices are enough for sixteen people
+python3 scripts/npc_voices.py say --cast cast/npc_voices.json --prosody-bin ... --flow-ckpt ... \
+    --zero-f0ve --voices 16 --lines sentences.txt --out town-voices
+# in Foreplay
+FP_VOICES=town-voices cargo run --release -p foreplay-showcase
+```
