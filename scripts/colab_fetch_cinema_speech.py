@@ -802,12 +802,60 @@ def validate_manifest_record(rec: dict[str, Any]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python Audio Primitives (DSP, VAD, Metrics, WAV I/O, ffmpeg bridge)
+# Vectorized Audio Primitives (NumPy/SciPy/SoundFile fast paths + stdlib fallback)
 # ---------------------------------------------------------------------------
-def _apply_highpass_1st_order(samples: list[float], sr: int, cutoff_hz: float) -> list[float]:
+def _apply_highpass_1st_order_np(arr: Any, sr: int, cutoff_hz: float) -> Any:
+    """Exact vectorized 1st-order RC high-pass filter matching the scalar recurrence."""
+    import numpy as np  # type: ignore
+
+    x = np.asarray(arr, dtype=np.float64)
+    if cutoff_hz <= 0.0 or sr <= 0 or x.size == 0:
+        return x.astype(np.float32, copy=False)
+    rc = 1.0 / (2.0 * math.pi * cutoff_hz)
+    dt = 1.0 / float(sr)
+    alpha = rc / (rc + dt)
+    dx = np.empty_like(x)
+    dx[0] = 0.0
+    if x.size > 1:
+        dx[1:] = x[1:] - x[:-1]
+    try:
+        from scipy.signal import lfilter  # type: ignore
+
+        y = lfilter([alpha], [1.0, -alpha], dx)
+        return y.astype(np.float32, copy=False)
+    except ImportError:
+        pass
+    # Exact block-wise FFT recurrence using only non-negative powers of alpha in (0, 1].
+    n = x.size
+    blk = 4096
+    n_fft = 1 << int(math.ceil(math.log2(2 * blk)))
+    h = alpha * (alpha ** np.arange(blk, dtype=np.float64))
+    h_fft = np.fft.rfft(h, n=n_fft)
+    decay = alpha ** np.arange(1, blk + 1, dtype=np.float64)
+    y = np.empty(n, dtype=np.float64)
+    prev_y = 0.0
+    for off in range(0, n, blk):
+        end = min(n, off + blk)
+        m = end - off
+        chunk = dx[off:end]
+        conv = np.fft.irfft(np.fft.rfft(chunk, n=n_fft) * h_fft, n=n_fft)[:m]
+        if prev_y != 0.0:
+            conv += decay[:m] * prev_y
+        y[off:end] = conv
+        prev_y = float(conv[-1])
+    return y.astype(np.float32, copy=False)
+
+
+def _apply_highpass_1st_order(samples: Sequence[float], sr: int, cutoff_hz: float) -> list[float]:
     """Gentle 1st-order RC high-pass filter for 50/60 Hz hum & rumble removal."""
-    if cutoff_hz <= 0.0 or sr <= 0 or not samples:
+    if cutoff_hz <= 0.0 or sr <= 0 or len(samples) == 0:
         return list(samples)
+    try:
+        import numpy as np  # type: ignore
+
+        return _apply_highpass_1st_order_np(np.asarray(samples, dtype=np.float64), sr, cutoff_hz).astype(np.float64).tolist()
+    except ImportError:
+        pass
     rc = 1.0 / (2.0 * math.pi * cutoff_hz)
     dt = 1.0 / float(sr)
     alpha = rc / (rc + dt)
@@ -822,9 +870,31 @@ def _apply_highpass_1st_order(samples: list[float], sr: int, cutoff_hz: float) -
     return out
 
 
-def _resample_linear(samples: list[float], src_sr: int, dst_sr: int) -> list[float]:
-    if src_sr == dst_sr or src_sr <= 0 or not samples:
+def _resample_linear_np(arr: Any, src_sr: int, dst_sr: int) -> Any:
+    """Vectorized linear resampler matching ``_resample_linear`` index positions."""
+    import numpy as np  # type: ignore
+
+    x = np.asarray(arr, dtype=np.float64)
+    if src_sr == dst_sr or src_sr <= 0 or x.size == 0:
+        return x.astype(np.float32, copy=False)
+    out_len = max(1, int(round(x.size * float(dst_sr) / float(src_sr))))
+    if x.size == 1:
+        return np.full(out_len, float(x[0]), dtype=np.float32)
+    ratio = float(x.size - 1) / float(max(out_len - 1, 1))
+    pos = np.arange(out_len, dtype=np.float64) * ratio
+    xp = np.arange(x.size, dtype=np.float64)
+    return np.interp(pos, xp, x).astype(np.float32, copy=False)
+
+
+def _resample_linear(samples: Sequence[float], src_sr: int, dst_sr: int) -> list[float]:
+    if src_sr == dst_sr or src_sr <= 0 or len(samples) == 0:
         return list(samples)
+    try:
+        import numpy as np  # type: ignore
+
+        return _resample_linear_np(np.asarray(samples, dtype=np.float64), src_sr, dst_sr).astype(np.float64).tolist()
+    except ImportError:
+        pass
     out_len = max(1, int(round(len(samples) * float(dst_sr) / float(src_sr))))
     if len(samples) == 1:
         return [samples[0]] * out_len
@@ -841,8 +911,8 @@ def _resample_linear(samples: list[float], src_sr: int, dst_sr: int) -> list[flo
     return out
 
 
-def read_wav_mono_f32(path: Path) -> tuple[list[float], int]:
-    """Read a PCM WAV (8/16/24/32-bit or float32) into mono floats in [-1.0, 1.0]."""
+def _read_wav_mono_f32_np(path: Path) -> tuple[Any, int]:
+    """Read PCM WAV (8/16/24/32-bit or float32) into mono float32 ndarray (or list fallback)."""
     with path.open("rb") as f:
         riff = f.read(12)
         if len(riff) < 12 or riff[:4] != b"RIFF" or riff[8:12] != b"WAVE":
@@ -872,8 +942,42 @@ def read_wav_mono_f32(path: Path) -> tuple[list[float], int]:
         subfmt is not None and subfmt == b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
     )
     if channels <= 0 or block_align <= 0 or not data:
-        return [], sr
+        try:
+            import numpy as np  # type: ignore
+
+            return np.zeros(0, dtype=np.float32), sr
+        except ImportError:
+            return [], sr
     n_frames = len(data) // block_align
+    try:
+        import numpy as np  # type: ignore
+
+        if is_float and bits == 32:
+            arr = np.frombuffer(data, dtype="<f4", count=n_frames * channels).reshape(n_frames, channels)
+            mono_np = arr.mean(axis=1) if channels > 1 else arr[:, 0]
+            return np.ascontiguousarray(mono_np, dtype=np.float32), sr
+        if bits == 16:
+            arr = np.frombuffer(data, dtype="<i2", count=n_frames * channels).reshape(n_frames, channels)
+            mono_np = arr.mean(axis=1, dtype=np.float32) if channels > 1 else arr[:, 0].astype(np.float32)
+            return np.ascontiguousarray(mono_np * np.float32(1.0 / 32768.0), dtype=np.float32), sr
+        if bits == 8:
+            arr = np.frombuffer(data, dtype=np.uint8, count=n_frames * channels).reshape(n_frames, channels)
+            mono_np = arr.mean(axis=1, dtype=np.float32) if channels > 1 else arr[:, 0].astype(np.float32)
+            return np.ascontiguousarray((mono_np - 128.0) * np.float32(1.0 / 128.0), dtype=np.float32), sr
+        if bits == 24:
+            raw = np.frombuffer(data, dtype=np.uint8, count=n_frames * channels * 3).reshape(n_frames, channels, 3)
+            vals = raw[:, :, 0].astype(np.int32) | (raw[:, :, 1].astype(np.int32) << 8) | (raw[:, :, 2].astype(np.int32) << 16)
+            vals = np.where(vals & 0x800000, vals - 0x1000000, vals)
+            mono_np = vals.mean(axis=1, dtype=np.float32) if channels > 1 else vals[:, 0].astype(np.float32)
+            return np.ascontiguousarray(mono_np * np.float32(1.0 / 8388608.0), dtype=np.float32), sr
+        if bits == 32:
+            arr = np.frombuffer(data, dtype="<i4", count=n_frames * channels).reshape(n_frames, channels)
+            mono_np = arr.mean(axis=1, dtype=np.float64) if channels > 1 else arr[:, 0].astype(np.float64)
+            return np.ascontiguousarray(mono_np * (1.0 / 2147483648.0), dtype=np.float32), sr
+        raise ValueError(f"Unsupported WAV format (tag={fmt_tag}, bits={bits}): {path}")
+    except ImportError:
+        pass
+
     mono = [0.0] * n_frames
     if is_float and bits == 32:
         vals = array.array("f")
@@ -924,18 +1028,31 @@ def read_wav_mono_f32(path: Path) -> tuple[list[float], int]:
     return mono, sr
 
 
+def read_wav_mono_f32(path: Path) -> tuple[list[float], int]:
+    """Read a PCM WAV (8/16/24/32-bit or float32) into mono floats in [-1.0, 1.0]."""
+    samples, sr = _read_wav_mono_f32_np(path)
+    return samples if isinstance(samples, list) else samples.tolist(), sr
+
+
 def write_wav_pcm16(path: Path, samples: Sequence[float], sr: int = TARGET_SAMPLE_RATE) -> None:
     """Write mono float samples in [-1.0, 1.0] atomically as PCM16 WAV."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    pcm = array.array("h", (max(-32768, min(32767, int(round(x * 32767.0)))) for x in samples))
-    if sys.byteorder != "little":
-        pcm.byteswap()
+    try:
+        import numpy as np  # type: ignore
+
+        arr = np.asarray(samples, dtype=np.float64).reshape(-1)
+        pcm_bytes = np.clip(np.rint(arr * 32767.0), -32768.0, 32767.0).astype("<i2").tobytes()
+    except ImportError:
+        pcm = array.array("h", (max(-32768, min(32767, int(round(x * 32767.0)))) for x in samples))
+        if sys.byteorder != "little":
+            pcm.byteswap()
+        pcm_bytes = pcm.tobytes()
     tmp = path.with_suffix(path.suffix + ".tmp")
     with wave.open(str(tmp), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(int(sr))
-        wf.writeframes(pcm.tobytes())
+        wf.writeframes(pcm_bytes)
     tmp.replace(path)
 
 
@@ -985,17 +1102,13 @@ def estimate_hf_ratio(samples: Sequence[float], sr: int = TARGET_SAMPLE_RATE, hf
 
         arr = np.asarray(samples, dtype=np.float32)
         win = np.asarray(hann, dtype=np.float32)
-        hf_e = 0.0
-        tot_e = 0.0
-        for fi in range(n_frames):
-            off = fi * step
-            seg = arr[off : off + fft_n]
-            if len(seg) < fft_n:
-                break
-            spec = np.fft.rfft(seg * win)
-            pwr = (spec.real * spec.real + spec.imag * spec.imag)
-            tot_e += float(pwr[1 : nyquist_bin + 1].sum())
-            hf_e += float(pwr[start_bin : nyquist_bin + 1].sum())
+        offs = np.arange(n_frames, dtype=np.int64) * step
+        idx = offs[:, None] + np.arange(fft_n, dtype=np.int64)[None, :]
+        segs = arr[idx] * win[None, :]
+        spec = np.fft.rfft(segs, axis=1)
+        pwr = spec.real * spec.real + spec.imag * spec.imag
+        tot_e = float(pwr[:, 1 : nyquist_bin + 1].sum())
+        hf_e = float(pwr[:, start_bin : nyquist_bin + 1].sum())
         return hf_e / tot_e if tot_e > 1e-12 else 0.0
     except ImportError:
         pass
@@ -1032,28 +1145,45 @@ def compute_audio_metrics(
     n = len(samples)
     if n == 0:
         return {"duration_s": 0.0, "rms": 0.0, "clip_ratio": 0.0, "snr_est_db": 0.0, "hf_ratio": 0.0, "noise_floor": 0.0}
-    sq_sum = 0.0
-    clips = 0
-    for x in samples:
-        ax = abs(x)
-        sq_sum += x * x
-        if ax >= 0.999:
-            clips += 1
-    rms = math.sqrt(sq_sum / float(n))
-    clip_ratio = clips / float(n)
-
     frame_len = max(1, int(sr * 0.025))
-    frame_rms: list[float] = []
-    for off in range(0, n - frame_len + 1, frame_len):
-        fsq = 0.0
-        for x in samples[off : off + frame_len]:
-            fsq += x * x
-        frame_rms.append(math.sqrt(fsq / float(frame_len)))
-    if not frame_rms:
-        frame_rms = [rms]
-    frame_rms.sort()
-    p10 = frame_rms[max(0, min(len(frame_rms) - 1, int(0.10 * (len(frame_rms) - 1))))]
-    p90 = frame_rms[max(0, min(len(frame_rms) - 1, int(0.90 * (len(frame_rms) - 1))))]
+    try:
+        import numpy as np  # type: ignore
+
+        arr = np.asarray(samples, dtype=np.float64)
+        rms = float(math.sqrt(float(np.dot(arr, arr)) / float(n)))
+        clip_ratio = float(np.count_nonzero(np.abs(arr) >= 0.999)) / float(n)
+        n_f = n // frame_len
+        if n_f > 0:
+            frames = arr[: n_f * frame_len].reshape(n_f, frame_len)
+            frame_rms = np.sort(np.sqrt(np.mean(frames * frames, axis=1)))
+        else:
+            frame_rms = np.asarray([rms], dtype=np.float64)
+        last_i = len(frame_rms) - 1
+        p10 = float(frame_rms[max(0, min(last_i, int(0.10 * last_i)))])
+        p90 = float(frame_rms[max(0, min(last_i, int(0.90 * last_i)))])
+    except ImportError:
+        sq_sum = 0.0
+        clips = 0
+        for x in samples:
+            ax = abs(x)
+            sq_sum += x * x
+            if ax >= 0.999:
+                clips += 1
+        rms = math.sqrt(sq_sum / float(n))
+        clip_ratio = clips / float(n)
+
+        frame_rms_list: list[float] = []
+        for off in range(0, n - frame_len + 1, frame_len):
+            fsq = 0.0
+            for x in samples[off : off + frame_len]:
+                fsq += x * x
+            frame_rms_list.append(math.sqrt(fsq / float(frame_len)))
+        if not frame_rms_list:
+            frame_rms_list = [rms]
+        frame_rms_list.sort()
+        last_i = len(frame_rms_list) - 1
+        p10 = frame_rms_list[max(0, min(last_i, int(0.10 * last_i)))]
+        p90 = frame_rms_list[max(0, min(last_i, int(0.90 * last_i)))]
     noise_floor = ref_noise_floor if ref_noise_floor is not None else p10
     # Speech has dynamic peaks vs background noise floor; constant noise/music beds score ~0-4 dB.
     snr_est_db = 20.0 * math.log10(max(p90, 1e-7) / max(noise_floor, 1e-6))
@@ -1086,12 +1216,22 @@ def segment_by_rms_vad(
         return []
     frame_len = max(1, int(round(sr * frame_ms / 1000.0)))
     n_frames = max(1, n // frame_len)
-    energies: list[float] = []
-    for i in range(n_frames):
-        off = i * frame_len
-        chunk = samples[off : off + frame_len]
-        sq = sum(x * x for x in chunk)
-        energies.append(math.sqrt(sq / float(max(len(chunk), 1))))
+    try:
+        import numpy as np  # type: ignore
+
+        arr = np.asarray(samples, dtype=np.float64)
+        if n >= frame_len:
+            frames = arr[: n_frames * frame_len].reshape(n_frames, frame_len)
+            energies = np.sqrt(np.mean(frames * frames, axis=1)).tolist()
+        else:
+            energies = [float(math.sqrt(float(np.mean(arr * arr))))]
+    except ImportError:
+        energies = []
+        for i in range(n_frames):
+            off = i * frame_len
+            chunk = samples[off : off + frame_len]
+            sq = sum(x * x for x in chunk)
+            energies.append(math.sqrt(sq / float(max(len(chunk), 1))))
 
     sorted_e = sorted(energies)
     noise_floor = sorted_e[max(0, min(len(sorted_e) - 1, int(0.15 * (len(sorted_e) - 1))))]
@@ -1167,6 +1307,15 @@ def _probe_audio_native_sr_hz(src_path: Path, default_sr: int = 0) -> int:
                     return int(sr)
             except Exception:
                 pass
+    if src_path.is_file():
+        try:
+            import soundfile as sf  # type: ignore
+
+            sr = int(sf.info(str(src_path)).samplerate)
+            if sr > 0:
+                return sr
+        except Exception:
+            pass
     ffprobe_bin = shutil.which("ffprobe")
     if ffprobe_bin and src_path.is_file():
         try:
@@ -1204,7 +1353,30 @@ def decode_to_48k_mono_wav(
     highpass_hz: float = 0.0,
     prefer_ffmpeg: bool = True,
 ) -> bool:
-    """Convert any audio/video file to 48 kHz mono PCM16 WAV via ffmpeg (with WAV fallback)."""
+    """Convert any audio/video file to 48 kHz mono PCM16 WAV (soundfile/torchaudio fast path, ffmpeg fallback)."""
+    suffix = src_path.suffix.lower()
+    if suffix in (".wav", ".flac", ".ogg"):
+        try:
+            import numpy as np  # type: ignore
+            import soundfile as sf  # type: ignore
+
+            wav_np, sr = sf.read(str(src_path), dtype="float32", always_2d=True)
+            if wav_np.shape[0] > 0 and sr > 0:
+                mono = wav_np.mean(axis=1, dtype=np.float32) if wav_np.shape[1] > 1 else wav_np[:, 0]
+                if sr != TARGET_SAMPLE_RATE:
+                    try:
+                        import torch  # type: ignore
+                        import torchaudio.functional as AF  # type: ignore
+
+                        mono = AF.resample(torch.from_numpy(np.ascontiguousarray(mono)), int(sr), TARGET_SAMPLE_RATE).numpy()
+                    except ImportError:
+                        mono = _resample_linear_np(mono, int(sr), TARGET_SAMPLE_RATE)
+                if highpass_hz > 0.0:
+                    mono = _apply_highpass_1st_order_np(mono, TARGET_SAMPLE_RATE, highpass_hz)
+                write_wav_pcm16(dst_wav, mono, TARGET_SAMPLE_RATE)
+                return dst_wav.is_file() and dst_wav.stat().st_size > 44
+        except Exception:
+            pass
     ffmpeg_bin = shutil.which("ffmpeg") if prefer_ffmpeg else None
     if ffmpeg_bin:
         cmd = [
@@ -1226,14 +1398,20 @@ def decode_to_48k_mono_wav(
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode == 0 and dst_wav.is_file() and dst_wav.stat().st_size > 44:
             return True
-    if src_path.suffix.lower() == ".wav":
-        samples, sr = read_wav_mono_f32(src_path)
-        if not samples:
+    if suffix == ".wav":
+        samples, sr = _read_wav_mono_f32_np(src_path)
+        if len(samples) == 0:
             return False
-        if sr != TARGET_SAMPLE_RATE:
-            samples = _resample_linear(samples, sr, TARGET_SAMPLE_RATE)
-        if highpass_hz > 0.0:
-            samples = _apply_highpass_1st_order(samples, TARGET_SAMPLE_RATE, highpass_hz)
+        if isinstance(samples, list):
+            if sr != TARGET_SAMPLE_RATE:
+                samples = _resample_linear(samples, sr, TARGET_SAMPLE_RATE)
+            if highpass_hz > 0.0:
+                samples = _apply_highpass_1st_order(samples, TARGET_SAMPLE_RATE, highpass_hz)
+        else:
+            if sr != TARGET_SAMPLE_RATE:
+                samples = _resample_linear_np(samples, sr, TARGET_SAMPLE_RATE)
+            if highpass_hz > 0.0:
+                samples = _apply_highpass_1st_order_np(samples, TARGET_SAMPLE_RATE, highpass_hz)
         write_wav_pcm16(dst_wav, samples, TARGET_SAMPLE_RATE)
         return True
     return False
@@ -1316,9 +1494,9 @@ def clean_and_segment_audio(
         if not ok:
             rejects["decode_failed"] = 1
             return [], rejects
-        samples, sr = read_wav_mono_f32(norm_wav)
+        samples, sr = _read_wav_mono_f32_np(norm_wav)
 
-    if not samples:
+    if len(samples) == 0:
         rejects["empty_audio"] = 1
         return [], rejects
 
@@ -2688,8 +2866,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.transcribe_missing:
         transcribe_missing_manifest(manifest_path, model_name=args.whisper_model)
 
-    print(f"[FETCH] COMPLETE: +{total_added} new segments, manifest={manifest_path}")
-    return 0
+    print(f"[FETCH] COMPLETE: +{total_added} new segments, manifest={manifest_path}", flush=True)
+    # Streaming HF/pyarrow threads can hang interpreter shutdown after all rows
+    # and manifest writes are complete. Flush stdio and exit immediately.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":

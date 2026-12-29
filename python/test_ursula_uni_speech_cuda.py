@@ -900,7 +900,8 @@ class TestUrsulaUniSpeechCUDA(unittest.TestCase):
 
         # 1. Safe CLI defaults enforce all 5 C3 fixes without extra flags
         defaults = build_arg_parser().parse_args([])
-        self.assertEqual(defaults.n_mels, 128)
+        self.assertIsNone(defaults.n_mels)  # 80 for the speaker model, 128 for speech
+        self.assertEqual(defaults.tokens, "auto")
         self.assertTrue(defaults.prosody_only)
         self.assertTrue(defaults.require_aligned)
         self.assertTrue(defaults.require_speaker_emb)
