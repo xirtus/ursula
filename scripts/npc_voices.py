@@ -230,6 +230,17 @@ def spread_over_frames(ph, st, dur_s, lf0, vuv, energy, f0_ref: Optional[float],
     }
 
 
+def limit_peak(wav: np.ndarray, max_peak: float = 0.95) -> np.ndarray:
+    """Scale down only when abs peak exceeds max_peak (0 or negative disables)."""
+    arr = np.asarray(wav, dtype=np.float32)
+    if max_peak <= 0.0 or arr.size == 0:
+        return arr
+    peak = float(np.max(np.abs(arr)))
+    if not np.isfinite(peak) or peak <= max_peak:
+        return arr
+    return (arr * (float(max_peak) / peak)).astype(np.float32, copy=False)
+
+
 def cmd_say(a: argparse.Namespace) -> int:
     import torch
 
@@ -269,6 +280,7 @@ def cmd_say(a: argparse.Namespace) -> int:
                     steps=a.ode_steps, seed=1234 + k, cfg_scale=a.cfg_scale,
                 )
                 wav = voc(mel.float(), T(fr["f0_hz"]).float(), seed=k)[0].cpu().numpy()
+            wav = limit_peak(wav, a.peak_limit)
             t.write_wav_pcm16(a.out / v["slug"] / f"{k:02d}.wav", wav, sr=t.SAMPLE_RATE)
     print(f"[say] {len(voices)} voices x {len(lines)} lines -> {a.out}")
     return 0
@@ -432,8 +444,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     s.add_argument("--wavehax-ckpt", type=Path)
     s.add_argument("--lines", type=Path)
     s.add_argument("--emotion", default="neutral")
-    s.add_argument("--ode-steps", type=int, default=16)
-    s.add_argument("--cfg-scale", type=float, default=1.0)
+    s.add_argument("--ode-steps", type=int, default=32, help="ODE steps (CT10c/CT11 best: 32)")
+    s.add_argument(
+        "--cfg-scale",
+        type=float,
+        default=6.0,
+        help="CFG scale (CT10c/CT11 best: 6.0; 3.0 gives peak speaker margin)",
+    )
+    s.add_argument(
+        "--peak-limit",
+        type=float,
+        default=0.95,
+        help="scale down only when abs peak exceeds this (0 disables)",
+    )
     s.add_argument("--device", default="auto")
     s.add_argument("--out", type=Path, required=True)
     s.set_defaults(fn=cmd_say)
