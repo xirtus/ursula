@@ -172,6 +172,30 @@ class Verdict(unittest.TestCase):
         bad = np.array([float("inf"), 0.5], dtype=np.float32)
         np.testing.assert_array_equal(npc.limit_peak(bad, 0.95), bad)
 
+    def test_zero_f0ve_flag_and_conditioning(self):
+        fr = {
+            "frame_ph": np.array([1, 2, 3, 4], dtype=np.int64),
+            "frame_st": np.zeros(4, dtype=np.int64),
+            "f0_hz": np.array([110.0, 120.0, 0.0, 130.0], dtype=np.float32),
+            "vuv": np.array([1.0, 1.0, 0.0, 1.0], dtype=np.float32),
+            "energy": np.array([-4.0, -5.0, -8.0, -6.0], dtype=np.float32),
+        }
+        f0, vuv, en = npc.resolve_say_conditioning(fr, energy_mean=-5.7716, zero_f0ve=False)
+        np.testing.assert_array_equal(f0, fr["f0_hz"])
+        np.testing.assert_array_equal(vuv, fr["vuv"])
+        np.testing.assert_array_equal(en, fr["energy"])
+        f0z, vuvz, enz = npc.resolve_say_conditioning(fr, energy_mean=-5.7716, zero_f0ve=True)
+        np.testing.assert_array_equal(f0z, np.zeros(4, dtype=np.float32))
+        np.testing.assert_array_equal(vuvz, np.zeros(4, dtype=np.float32))
+        np.testing.assert_allclose(enz, np.full(4, -5.7716, dtype=np.float32), atol=1e-6)
+        args = npc.build_parser().parse_args([
+            "say", "--cast", "c.json", "--prosody-bin", "p.bin",
+            "--flow-ckpt", "f.pt", "--out", "o", "--zero-f0ve",
+        ])
+        self.assertTrue(args.zero_f0ve)
+        self.assertEqual(args.cfg_scale, 3.0)
+        self.assertEqual(args.ode_steps, 32)
+
 
 @unittest.skipUnless(__import__("importlib").util.find_spec("pocketsphinx"), "pocketsphinx not installed")
 class SphinxAligner(unittest.TestCase):

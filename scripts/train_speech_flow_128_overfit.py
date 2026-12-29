@@ -14,8 +14,16 @@ Sampling (reusing the velocity-prediction flow design of `train_flow2_conformer.
     (`--warmup-steps`, `--min-lr`), full multi-speaker training (`--max-utts 0`),
     held-out evaluation (`--eval-manifest`), checkpoint resume (`--resume-ckpt`),
     `--eval-only`, OOF mel export (`--export-oof-mels`), pitch-preserving
-    `--speaking-rate`, CFG (`--cfg-scale`), optional `--ckpt-fp16`, and per-utterance
-    RTF latency reporting.
+    `--speaking-rate`, CFG (`--cfg-scale`), per-channel Matcha/Voicebox
+    conditioning dropout (`--p-drop-energy`, `--p-drop-f0vuv`), optional
+    `--ckpt-fp16`, and per-utterance RTF latency reporting.
+
+CT13b warm-start preset (48/48 pass, 2.64% WER with `npc_voices.py say --zero-f0ve --cfg-scale 3.0`):
+  python3 scripts/train_speech_flow_128_overfit.py \\
+      --aligned-manifest data/train.jsonl --eval-manifest data/val.jsonl \\
+      --resume-ckpt speech_flow_128.pt --steps 12000 --batch-size 8 \\
+      --max-crop-frames 400 --lr 1e-4 --min-lr 1e-5 --warmup-steps 300 \\
+      --ema-decay 0.998 --cfg-dropout 0.1 --p-drop-energy 1.0 --p-drop-f0vuv 0.25
 
 Example:
   python3 scripts/train_speech_flow_128_overfit.py \\
@@ -398,6 +406,8 @@ class SpeechFlow128Conformer(nn.Module):
         valid_mask: torch.Tensor,
         sway_coef: float = DEFAULT_SWAY_COEF,
         cfg_dropout: float = 0.1,
+        p_drop_energy: float = 0.0,
+        p_drop_f0vuv: float = 0.0,
         meanflow_weight: float = 0.0,
         meanflow_dt: float = 0.5,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
@@ -416,6 +426,21 @@ class SpeechFlow128Conformer(nn.Module):
         v_tgt = x1 - x0
 
         cond = self.build_cond(frame_ph, frame_st, speaker_emb, f0_hz, vuv, energy)
+        # Per-channel Matcha/Voicebox dropout BEFORE whole-cond CFG dropout.
+        # Last 3 channels: [-3]=log2_f0, [-2]=vuv, [-1]=e_norm.
+        if p_drop_energy > 0.0:
+            if p_drop_energy >= 1.0:
+                cond[:, :, -1] = 0.0
+            else:
+                de = torch.rand((B, 1), device=x1.device) < float(p_drop_energy)
+                cond[:, :, -1] = torch.where(de, torch.zeros_like(cond[:, :, -1]), cond[:, :, -1])
+        if p_drop_f0vuv > 0.0:
+            if p_drop_f0vuv >= 1.0:
+                cond[:, :, -3:-1] = 0.0
+            else:
+                df = torch.rand((B, 1), device=x1.device) < float(p_drop_f0vuv)
+                cond[:, :, -3] = torch.where(df, torch.zeros_like(cond[:, :, -3]), cond[:, :, -3])
+                cond[:, :, -2] = torch.where(df, torch.zeros_like(cond[:, :, -2]), cond[:, :, -2])
         if cfg_dropout > 0.0:
             keep = (torch.rand((B, 1, 1), device=x1.device) >= float(cfg_dropout)).to(cond.dtype)
             cond = cond * keep
@@ -1783,6 +1808,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--grad-clip", type=float, default=5.0)
     p.add_argument("--cfg-dropout", type=float, default=0.1, help="Conditioning dropout probability during training for CFG")
+    p.add_argument(
+        "--p-drop-energy",
+        type=float,
+        default=0.0,
+        help="Per-sample probability of zeroing normalized energy channel (CT13b preset: 1.0)",
+    )
+    p.add_argument(
+        "--p-drop-f0vuv",
+        type=float,
+        default=0.0,
+        help="Per-sample probability of zeroing log2_f0 and vuv channels (CT13b preset: 0.25)",
+    )
     p.add_argument("--cfg-scale", type=float, default=1.0, help="Inference Classifier-Free Guidance scale (1.0 = no extra pass)")
     p.add_argument("--peak-norm", type=float, default=0.0, help="Optional peak amplitude target for rendered WAVs (e.g. 0.95; 0 = disabled)")
     p.add_argument("--meanflow-weight", type=float, default=0.0, help="Weight for 2-step MeanFlow/midpoint straightening loss")
@@ -1841,7 +1878,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"device={device} bf16={bool(args.bf16)} max_utts={args.max_utts} eval_utts={args.eval_utts} "
         f"steps={args.steps} ema_decay={args.ema_decay} warmup={args.warmup_steps} min_lr={args.min_lr} "
         f"ode_steps={args.ode_steps} solver={args.solver} sway_coef={args.sway_coef} "
-        f"cfg_dropout={args.cfg_dropout} cfg_scale={args.cfg_scale} "
+        f"cfg_dropout={args.cfg_dropout} p_drop_e={args.p_drop_energy} p_drop_f0vuv={args.p_drop_f0vuv} cfg_scale={args.cfg_scale} "
         f"mf_weight={args.meanflow_weight} voc_backend={args.vocoder_backend} "
         f"speaking_rate={args.speaking_rate} ckpt_fp16={bool(args.ckpt_fp16)} "
         f"eval_only={bool(args.eval_only)} require_speaker_emb={require_spk}",
@@ -1958,6 +1995,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     valid_mask=batch["valid_mask"],
                     sway_coef=float(args.sway_coef),
                     cfg_dropout=float(args.cfg_dropout),
+                    p_drop_energy=float(args.p_drop_energy),
+                    p_drop_f0vuv=float(args.p_drop_f0vuv),
                     meanflow_weight=float(args.meanflow_weight),
                     meanflow_dt=float(args.meanflow_dt),
                 )
