@@ -278,7 +278,10 @@ fn stem_candidates(stem: &str, is_s_suffix: bool) -> Vec<String> {
     }
     out.push(format!("{stem}e"));
     let bytes = stem.as_bytes();
-    if bytes.len() > 2 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
+    if bytes.len() > 2
+        && bytes[bytes.len() - 1].is_ascii_alphabetic()
+        && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
+    {
         out.push(stem[..stem.len() - 1].to_string());
     }
     if let Some(no_i) = stem.strip_suffix('i') {
@@ -2824,5 +2827,20 @@ knight N AY1 T
         let last = bad_crc.len() - 5;
         bad_crc[last] ^= 0x01;
         assert!(inflate_gzip_rfc1952(&bad_crc, CMUDICT_MAX_UNCOMPRESSED_BYTES).is_err());
+
+        // Non-ASCII stems whose trailing UTF-8 bytes repeat (e.g. '人' = E4 BA BA)
+        // must never panic inside doubled-consonant restoration.
+        assert_eq!(lookup_cmudict("人ing"), None);
+        assert_eq!(lookup_cmudict("人ed"), None);
+        assert_eq!(d.lookup_with_inflections("人ing"), None);
+        let inflect = CmuDict::from_text("run R AH1 N\nstop S T AA1 P\n");
+        assert_eq!(
+            inflect.lookup_with_inflections("running"),
+            Some(vec!["r", "ah", "n", "ih", "ng"])
+        );
+        assert_eq!(
+            inflect.lookup_with_inflections("stopped"),
+            Some(vec!["s", "t", "aa", "p", "t"])
+        );
     }
 }
