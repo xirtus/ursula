@@ -446,7 +446,6 @@ const CBLAS_ROW_MAJOR: i32 = 101;
 const CBLAS_NO_TRANS: i32 = 111;
 #[cfg(target_os = "macos")]
 const CBLAS_TRANS: i32 = 112;
-#[cfg(target_os = "macos")]
 const AMX_MIN_MACS: usize = 65_536;
 
 /// Fast `< 1 ULP` AArch64 NEON 4-lane `exp(x)` matching `nn::fast_exp_f32x4`.
